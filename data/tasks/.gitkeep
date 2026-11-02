@@ -1,0 +1,1 @@
+# Preserves data/tasks directory structure in Git while ignoring runtime task json files.

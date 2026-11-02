@@ -1,0 +1,90 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "version": "1.0.0",
+  "policy_name": "CFO_MILO_MODEL_ROUTING_POLICY",
+  "budget_and_permissions": {
+    "auto_spend_api_money": false,
+    "require_permission_for_paid_tier": true,
+    "configured_budget_limit_usd": 0.00
+  },
+  "quota_tracking": {
+    "track_five_hour_quota": true,
+    "track_weekly_quota": true,
+    "track_task_success": true,
+    "track_retries": true,
+    "track_time_spent_ms": true
+  },
+  "verification_policy": {
+    "require_tests": true,
+    "require_lint": true,
+    "require_build": true,
+    "require_review": true,
+    "consensus_is_proof": false
+  },
+  "tiers": {
+    "tier_1_default": {
+      "model_id": "gemini-3.8-flash-medium",
+      "display_name": "Gemini 3.8 Flash (Medium)",
+      "role": "Default execution engine",
+      "use_cases": [
+        "research",
+        "repository inspection",
+        "documentation",
+        "routine coding",
+        "test generation",
+        "ordinary debugging"
+      ],
+      "cost_tier": "standard/free/default"
+    },
+    "tier_2_advanced_reasoning": {
+      "model_id": "claude-sonnet-thinking",
+      "display_name": "Claude Sonnet Thinking",
+      "role": "Escalation & high-complexity reasoning",
+      "escalation_conditions": [
+        "difficult architecture",
+        "multi-file debugging",
+        "important code review",
+        "complex reasoning where Gemini failed",
+        "high residual uncertainty"
+      ],
+      "cost_tier": "elevated"
+    },
+    "tier_3_critical_escalation": {
+      "model_id": "claude-opus-thinking",
+      "display_name": "Claude Opus Thinking",
+      "role": "Last-resort critical escalation",
+      "escalation_conditions": [
+        "exceptional unresolved problems",
+        "critical architecture review",
+        "security reviews",
+        "high-impact disagreements"
+      ],
+      "restricted_from": [
+        "routine work",
+        "ordinary coding"
+      ],
+      "cost_tier": "maximum"
+    },
+    "independent_reviewer_fallback": {
+      "model_id": "gpt-oss-120b-medium",
+      "display_name": "GPT-OSS 120B Medium",
+      "role": "Independent reviewer & fallback",
+      "use_cases": [
+        "alternative independent code review",
+        "provider fallback"
+      ],
+      "default_review": false,
+      "review_trigger": "high_risk_or_uncertainty_only"
+    }
+  },
+  "escalation_protocol": {
+    "prune_unnecessary_context": true,
+    "payload_fields": [
+      "relevant_task_summary",
+      "concrete_evidence",
+      "isolated_error_logs",
+      "changed_files_diff"
+    ]
+  }
+}
+

@@ -1,0 +1,81 @@
+{
+  "benchmark_id": "BENCH-PROP-2026-001",
+  "proposal_id": "PROP-2026-001",
+  "executed_at": "2026-11-03T01:33:09+05:30",
+  "host": "Windows 11 Home Single Language (AMD64)",
+  "python_version": "3.14.3",
+  "results": [
+    {
+      "dataset_size": 100,
+      "unfiltered_query": {
+        "old_time_ms": 19.65,
+        "new_time_ms": 18.93,
+        "old_peak_ram_kb": 275.78,
+        "new_peak_ram_kb": 273.49
+      },
+      "filtered_query_25pct_running": {
+        "old_time_ms": 18.81,
+        "new_time_ms": 18.04,
+        "old_peak_ram_kb": 272.99,
+        "new_peak_ram_kb": 193.22,
+        "speedup_pct": 4.1,
+        "ram_reduction_pct": 29.2
+      },
+      "existence_check": {
+        "old_time_ms": 0.7259,
+        "new_time_ms": 0.4631,
+        "speedup_pct": 36.2
+      }
+    },
+    {
+      "dataset_size": 1000,
+      "unfiltered_query": {
+        "old_time_ms": 181.78,
+        "new_time_ms": 179.10,
+        "old_peak_ram_kb": 1496.18,
+        "new_peak_ram_kb": 1480.21
+      },
+      "filtered_query_25pct_running": {
+        "old_time_ms": 186.45,
+        "new_time_ms": 171.95,
+        "old_peak_ram_kb": 1479.70,
+        "new_peak_ram_kb": 708.01,
+        "speedup_pct": 7.8,
+        "ram_reduction_pct": 52.2
+      },
+      "existence_check": {
+        "old_time_ms": 0.5931,
+        "new_time_ms": 0.4703,
+        "speedup_pct": 20.7
+      }
+    },
+    {
+      "dataset_size": 10000,
+      "unfiltered_query": {
+        "old_time_ms": 2185.00,
+        "new_time_ms": 2118.77,
+        "old_peak_ram_kb": 13817.18,
+        "new_peak_ram_kb": 13809.82
+      },
+      "filtered_query_25pct_running": {
+        "old_time_ms": 1976.05,
+        "new_time_ms": 1682.49,
+        "old_peak_ram_kb": 13824.58,
+        "new_peak_ram_kb": 6030.89,
+        "speedup_pct": 14.9,
+        "ram_reduction_pct": 56.4
+      },
+      "existence_check": {
+        "old_time_ms": 0.6080,
+        "new_time_ms": 0.4129,
+        "speedup_pct": 32.1
+      }
+    }
+  ],
+  "architectural_notes": [
+    "Peak RAM reduction scales from 29.2% to 56.4% on filtered queries due to skipping TaskRecord dataclass creation.",
+    "Disk I/O remains O(N) full-directory scanning because storage_dir.glob('*.json') and json.load() still execute on every file.",
+    "True sub-linear pagination will require an indexed metadata store or partitioned directory structure in a future milestone."
+  ]
+}
+

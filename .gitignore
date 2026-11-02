@@ -1,0 +1,93 @@
+# Secrets and Credentials
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.crt
+*.cert
+secrets/
+secrets.*
+credentials.json
+token.json
+auth.json
+
+# API Keys and Sensitive Configs
+*_apikey*
+*api_key*
+*.secret
+
+# Telemetry, Logs, and Local Run State
+logs/
+*.log
+telemetry/quota_tracker.json
+telemetry/local_state.json
+scratch/
+tmp/
+temp/
+*.sqlite3
+*.db
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+build/
+develop-eggs/
+dist/
+downloads/
+eggs/
+.eggs/
+lib/
+lib64/
+parts/
+sdist/
+var/
+wheels/
+share/python-wheels/
+*.egg-info/
+.installed.cfg
+*.egg
+MANIFEST
+
+# Virtual Environments
+venv/
+.venv/
+env/
+ENV/
+env.bak/
+venv.bak/
+
+# Testing & Coverage
+.pytest_cache/
+.coverage
+.coverage.*
+.cache
+nosetests.xml
+coverage.xml
+*.cover
+*.py,cover
+.hypothesis/
+htmlcov/
+.ruff_cache/
+.mypy_cache/
+
+# OS & Editor
+.DS_Store
+Thumbs.db
+desktop.ini
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# Self-Development Isolated Workspaces
+dev_workspaces/
+
+# Ephemeral Runtime Task Records (Keep directory via .gitkeep)
+data/tasks/*.json
+!data/tasks/.gitkeep
+
+

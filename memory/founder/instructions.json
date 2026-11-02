@@ -1,0 +1,16 @@
+{
+  "instructions": [
+    {
+      "instruction_id": "INS-1793650064",
+      "timestamp": "2026-11-02T20:07:44.926165+00:00",
+      "source": "founder_explicit_instruction",
+      "directive": "APPROVED \u2014 MERGE PROP-2026-001. Merge the hardened TaskStore improvement into production.",
+      "category": "MILESTONE_2_1_MERGE",
+      "status": "ACTIVE",
+      "metadata": {
+        "proposal_id": "PROP-2026-001",
+        "approved_by": "Daksh"
+      }
+    }
+  ]
+}

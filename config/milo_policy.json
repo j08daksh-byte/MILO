@@ -1,0 +1,43 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "version": "1.0.0",
+  "policy_name": "MILO_OPERATIONAL_POLICY",
+  "workspace": {
+    "workspace_root": "E:\\MILO",
+    "allowed_roots": [
+      "E:\\MILO"
+    ]
+  },
+  "execution": {
+    "default_timeout_seconds": 120,
+    "max_timeout_seconds": 600,
+    "max_output_bytes": 10485760,
+    "antigravity_cli_path": "C:\\Users\\j08da\\AppData\\Local\\agy\\bin\\agy.exe",
+    "output_format": "json"
+  },
+  "safety": {
+    "allow_paid_apis": false,
+    "max_budget_usd": 0.00,
+    "forbidden_command_patterns": [
+      "\\bgit\\s+reset\\b.*?(?:^|\\s)(--hard(=[^\\s]+)?|--merge|--keep)\\b",
+      "\\bgit\\s+clean\\b",
+      "\\bgit\\s+restore\\b",
+      "\\bgit\\s+(checkout|switch)\\b.*?(?:^|\\s)(-f|--force)\\b",
+      "\\bgit\\s+branch\\b.*?(?:^|\\s)(-D|--delete\\s+--force)\\b",
+      "\\brm\\s+-[a-zA-Z]*r",
+      "\\b(rmdir|rd)\\s+.*?/s\\b",
+      "\\bdel\\s+.*?/s\\b",
+      "\\bformat\\s+[a-zA-Z]:",
+      "\\bdiskpart\\b",
+      "\\bshutdown\\b",
+      "\\brestart-computer\\b",
+      "\\bRemove-Item\\b.*?(?:^|\\s)-Recurse\\b"
+    ],
+    "preserve_uncommitted_work": true
+  },
+  "storage": {
+    "task_store_dir": "E:\\MILO\\data\\tasks",
+    "memory_dir": "E:\\MILO\\memory"
+  }
+}
+

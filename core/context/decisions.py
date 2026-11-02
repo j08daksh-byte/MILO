@@ -1,0 +1,140 @@
+"""
+MILO Core Context Engine — Append-Only Decision Logger (ADR/BDR Registry).
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+import tempfile
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+from ..antigravity import sanitize_text
+from .models import DecisionCategory, DecisionRecord
+
+logger = logging.getLogger("milo.context.decisions")
+
+
+class DecisionNotFoundError(Exception):
+    """Raised when a decision record cannot be found."""
+    pass
+
+
+class DecisionLogger:
+    """Manages append-only Architecture & Business Decision Records."""
+
+    def __init__(self, decisions_dir: str = r"E:\MILO\memory\decisions"):
+        self.decisions_dir = Path(decisions_dir)
+        self.decisions_dir.mkdir(parents=True, exist_ok=True)
+        self.index_path = self.decisions_dir / "index.json"
+        self._ensure_index()
+
+    def _ensure_index(self) -> None:
+        if not self.index_path.exists():
+            self._atomic_write(self.index_path, {"decisions": []})
+
+    def _atomic_write(self, path: Path, data: Dict[str, Any]) -> None:
+        temp_fd, temp_path = tempfile.mkstemp(dir=self.decisions_dir, prefix="dec_tmp_")
+        try:
+            with open(temp_fd, "w", encoding="utf-8") as f:
+                json.dump(data, f, indent=2)
+            os.replace(temp_path, path)
+        except Exception:
+            if os.path.exists(temp_path):
+                try:
+                    os.remove(temp_path)
+                except Exception:
+                    pass
+            raise
+
+    def log_decision(
+        self,
+        title: str,
+        decision: str,
+        rationale: str,
+        category: DecisionCategory = DecisionCategory.ARCHITECTURE,
+        proposer: str = "Antigravity Systems Lead",
+        context: str = "",
+        alternatives_considered: Optional[List[Dict[str, str]]] = None,
+        founder_approved: bool = True,
+        supersedes: Optional[str] = None,
+        decision_id: Optional[str] = None,
+    ) -> DecisionRecord:
+        """Create and atomically persist a new decision record."""
+        # Sanitize sensitive tokens from text fields
+        title = sanitize_text(title)
+        decision = sanitize_text(decision)
+        rationale = sanitize_text(rationale)
+        context = sanitize_text(context)
+
+        index_data = self._read_index()
+        existing_ids = [d["decision_id"] for d in index_data.get("decisions", [])]
+
+        if not decision_id:
+            next_num = len(existing_ids) + 1
+            decision_id = f"DEC-{next_num:04d}"
+            while decision_id in existing_ids:
+                next_num += 1
+                decision_id = f"DEC-{next_num:04d}"
+
+        now_iso = datetime.now(timezone.utc).isoformat()
+        record = DecisionRecord(
+            decision_id=decision_id,
+            timestamp=now_iso,
+            title=title,
+            category=category,
+            proposer=proposer,
+            context=context,
+            decision=decision,
+            rationale=rationale,
+            alternatives_considered=alternatives_considered or [],
+            founder_approved=founder_approved,
+            supersedes=supersedes,
+        )
+
+        # Write decision file
+        dec_file = self.decisions_dir / f"{decision_id}.json"
+        self._atomic_write(dec_file, record.to_dict())
+
+        # Update index
+        index_data["decisions"].append({
+            "decision_id": decision_id,
+            "timestamp": now_iso,
+            "title": title,
+            "category": record.category.value,
+            "supersedes": supersedes,
+        })
+        self._atomic_write(self.index_path, index_data)
+
+        logger.info(f"Recorded decision {decision_id}: '{title}'")
+        return record
+
+    def get_decision(self, decision_id: str) -> Optional[DecisionRecord]:
+        """Retrieve a specific decision by ID."""
+        safe_id = "".join(c for c in decision_id if c.isalnum() or c in ("-", "_"))
+        path = self.decisions_dir / f"{safe_id}.json"
+        if not path.exists():
+            return None
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            return DecisionRecord.from_dict(data)
+        except Exception as ex:
+            logger.error(f"Error reading decision '{decision_id}': {ex}")
+            return None
+
+    def list_decisions(self) -> List[Dict[str, Any]]:
+        """List summary of all decisions from the index."""
+        index_data = self._read_index()
+        return index_data.get("decisions", [])
+
+    def _read_index(self) -> Dict[str, Any]:
+        try:
+            with open(self.index_path, "r", encoding="utf-8") as f:
+                return json.load(f)
+        except Exception:
+            return {"decisions": []}
+
