@@ -289,6 +289,58 @@ def _apply_python_snippet(original: str, snippet: str, rel_path: str) -> str:
     )
 
 
+def _apply_structured_edit_spec(
+    original: str,
+    spec: Dict[str, Any],
+    rel_path: str,
+    baseline_sha: str,
+) -> str:
+    """Apply an explicit source-anchored structured edit contract without heuristic guessing."""
+    op = str(spec.get("operation") or "").strip()
+    if op not in ("create_file", "replace_anchor"):
+        raise PatchValidationError(f"Unsupported structured edit operation {op!r} for '{rel_path}'.")
+    existing_flag = spec.get("existing_file")
+    if type(existing_flag) is not bool:
+        raise PatchValidationError(f"Structured edit for '{rel_path}' requires boolean 'existing_file'.")
+    is_absent = baseline_sha == "__ABSENT__"
+    if existing_flag and is_absent:
+        raise PatchValidationError(f"Structured edit expects existing file '{rel_path}', but file is absent.")
+    if (not existing_flag) and (not is_absent):
+        raise PatchValidationError(f"Structured edit expects new file '{rel_path}', but file already exists.")
+
+    exp_sha = spec.get("baseline_sha256")
+    if not isinstance(exp_sha, str) or exp_sha != baseline_sha:
+        raise PatchValidationError(
+            f"Baseline SHA-256 mismatch for '{rel_path}': expected {exp_sha}, got {baseline_sha}."
+        )
+
+    if op == "create_file":
+        if not is_absent:
+            raise PatchValidationError(f"create_file cannot overwrite existing file '{rel_path}'.")
+        content = spec.get("content")
+        if not isinstance(content, str) or not content.strip():
+            raise PatchValidationError(f"create_file for '{rel_path}' requires non-empty string 'content'.")
+        return content
+
+    if is_absent:
+        raise PatchValidationError(f"replace_anchor requires an existing file '{rel_path}'.")
+    anchor = spec.get("anchor_text")
+    replacement = spec.get("replacement_text")
+    if not isinstance(anchor, str) or not anchor or not isinstance(replacement, str):
+        raise PatchValidationError(f"replace_anchor for '{rel_path}' requires non-empty 'anchor_text' and string 'replacement_text'.")
+    count = original.count(anchor)
+    if count != 1:
+        raise PatchValidationError(
+            f"Source anchor for '{rel_path}' must match uniquely (found {count} matches)."
+        )
+    target_symbol = spec.get("target_symbol")
+    if target_symbol and str(target_symbol) not in anchor and str(target_symbol) not in replacement:
+        raise PatchValidationError(
+            f"Target symbol '{target_symbol}' not found in anchor/replacement for '{rel_path}'."
+        )
+    return original.replace(anchor, replacement, 1)
+
+
 def _check_static_python(source: str, rel_path: str) -> Dict[str, Any]:
     """Run AST parse, duplicate-symbol verification, and compile-only check (zero execution)."""
     try:
@@ -442,14 +494,32 @@ class IsolatedPatchPipeline:
             else:
                 before_text = src_file.read_text(encoding="utf-8")
                 baseline_hashes[rel] = compute_sha256(src_file)
-            patch_payload = norm_diffs[rel]
-            if "@@" in patch_payload and ("--- " in patch_payload or "+++ " in patch_payload):
-                after_text = _apply_unified_diff_text(before_text, patch_payload)
-            else:
-                after_text = _apply_python_snippet(before_text, patch_payload, rel)
+            after_text, static_res = self._apply_payload_and_check(
+                before_text, norm_diffs[rel], rel, baseline_sha=baseline_hashes[rel]
+            )
+            if static_res is not None:
+                static_checks.append(static_res)
 
-            if rel.endswith(".py"):
-                static_checks.append(_check_static_python(after_text, rel))
+            # Red-line check on decoded post-edit content (catches secrets/violations inside JSON specs)
+            decoded_prop = SelfDevProposal(
+                proposal_id=proposal.proposal_id,
+                title=proposal.title,
+                description=proposal.description,
+                category=proposal.category,
+                target_files=[rel],
+                diffs={rel: after_text},
+                status=proposal.status,
+            )
+            try:
+                self.gate.verify_red_lines(decoded_prop)
+            except Exception as red_exc:
+                raise PatchValidationError(
+                    f"Decoded content red-line violation for '{rel}': {red_exc}"
+                ) from red_exc
+            if any(tok in after_text for tok in ("ghp_", "github_pat_", "-----BEGIN RSA PRIVATE KEY-----")):
+                raise PatchValidationError(
+                    f"Decoded content secret/red-line violation for '{rel}'"
+                )
 
             predicted_hashes[rel] = hashlib.sha256(after_text.encode("utf-8")).hexdigest()
             udiff = "".join(
@@ -656,8 +726,20 @@ class IsolatedPatchPipeline:
         )
 
     @staticmethod
-    def _apply_payload_and_check(before_text: str, patch_payload: str, rel: str) -> Tuple[str, Optional[Dict[str, Any]]]:
-        if "@@" in patch_payload and ("--- " in patch_payload or "+++ " in patch_payload):
+    def _apply_payload_and_check(
+        before_text: str, patch_payload: str, rel: str, *, baseline_sha: Optional[str] = None
+    ) -> Tuple[str, Optional[Dict[str, Any]]]:
+        parsed_spec = None
+        if isinstance(patch_payload, str) and patch_payload.lstrip().startswith("{"):
+            try:
+                parsed_spec = json.loads(patch_payload)
+            except json.JSONDecodeError:
+                pass
+        if isinstance(parsed_spec, dict) and "operation" in parsed_spec:
+            if baseline_sha is None:
+                raise PatchValidationError(f"Structured edit requires verified baseline for '{rel}'.")
+            after_text = _apply_structured_edit_spec(before_text, parsed_spec, rel, baseline_sha)
+        elif "@@" in patch_payload and ("--- " in patch_payload or "+++ " in patch_payload):
             after_text = _apply_unified_diff_text(before_text, patch_payload)
         else:
             after_text = _apply_python_snippet(before_text, patch_payload, rel)
@@ -735,7 +817,7 @@ class IsolatedPatchPipeline:
                     baseline_hashes[rel] = compute_sha256(target_in_snap)
                 baseline_texts[rel] = before_text
 
-                after_text, static_res = self._apply_payload_and_check(before_text, norm_diffs[rel], rel)
+                after_text, static_res = self._apply_payload_and_check(before_text, norm_diffs[rel], rel, baseline_sha=baseline_hashes[rel])
                 if static_res is not None:
                     static_checks.append(static_res)
 
@@ -1042,7 +1124,7 @@ class IsolatedPatchPipeline:
                 if _is_reparse_or_symlink(target_in_snap):
                     raise PatchValidationError(f"Repair target involves symlink/junction: '{rel}'")
                 before_snap_text = target_in_snap.read_text(encoding="utf-8")
-                after_text, static_res = self._apply_payload_and_check(before_snap_text, payload, rel)
+                after_text, static_res = self._apply_payload_and_check(before_snap_text, payload, rel, baseline_sha=compute_sha256(target_in_snap))
                 if static_res is not None:
                     static_map[rel] = static_res
                 target_in_snap.write_text(after_text, encoding="utf-8")

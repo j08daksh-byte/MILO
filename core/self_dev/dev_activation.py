@@ -187,7 +187,15 @@ class DevActivationWorkflow:
         self.workspace_root = Path(workspace_root or "E:/MILO/dev_workspaces/dev_candidate_p0").resolve()
         self.soak_file = self.workspace_root / "data" / "worker_jobs" / "soak_run_state.json"
         
-        # Prefer V7.7 Integrated Pipeline candidate manifest if available, fallback to V7.6..V1
+        # Prefer V8.3 / V8.2 / V8.1 / V8 Recovery Hardening candidate manifest if available, fallback to V7.7..V1
+        v8_3_dir = self.workspace_root / "release_candidates" / "RC_MILO_P3_RECOVERY_HARDENING_V8_3_20261130"
+        v8_3_manifest = v8_3_dir / "candidate_manifest.json"
+        v8_2_dir = self.workspace_root / "release_candidates" / "RC_MILO_P3_RECOVERY_HARDENING_V8_2_20261130"
+        v8_2_manifest = v8_2_dir / "candidate_manifest.json"
+        v8_1_dir = self.workspace_root / "release_candidates" / "RC_MILO_P3_RECOVERY_HARDENING_V8_1_20261130"
+        v8_1_manifest = v8_1_dir / "candidate_manifest.json"
+        v8_dir = self.workspace_root / "release_candidates" / "RC_MILO_P3_RECOVERY_HARDENING_V8_20261130"
+        v8_manifest = v8_dir / "candidate_manifest.json"
         v7_7_dir = self.workspace_root / "release_candidates" / "RC_MILO_P3_INTEGRATED_PIPELINE_V7_20261129"
         v7_7_manifest = v7_7_dir / "candidate_manifest.json"
         v7_6_dir = self.workspace_root / "release_candidates" / "RC_MILO_P3_TASK_IDENTITY_V7_20261129"
@@ -216,7 +224,19 @@ class DevActivationWorkflow:
         v2_manifest = v2_dir / "candidate_manifest.json"
         p0_dir = self.workspace_root / "release_candidates" / "RC_MILO_P0_AUTONOMOUS_V1_20261126"
         p0_manifest = p0_dir / "candidate_manifest.json"
-        if v7_7_manifest.exists():
+        if v8_3_manifest.exists():
+            self.rc_dir = v8_3_dir
+            self.manifest_file = v8_3_manifest
+        elif v8_2_manifest.exists():
+            self.rc_dir = v8_2_dir
+            self.manifest_file = v8_2_manifest
+        elif v8_1_manifest.exists():
+            self.rc_dir = v8_1_dir
+            self.manifest_file = v8_1_manifest
+        elif v8_manifest.exists():
+            self.rc_dir = v8_dir
+            self.manifest_file = v8_manifest
+        elif v7_7_manifest.exists():
             self.rc_dir = v7_7_dir
             self.manifest_file = v7_7_manifest
         elif v7_6_manifest.exists():
@@ -353,7 +373,11 @@ class DevActivationWorkflow:
     # -------------------------------------------------------------------------
     # 2. Release Candidate Manifest Validation
     # -------------------------------------------------------------------------
-    def validate_release_candidate(self, manifest_override: Optional[Path] = None) -> ManifestValidationResult:
+    def validate_release_candidate(
+        self,
+        manifest_override: Optional[Path] = None,
+        require_dependency_closure: Optional[bool] = None,
+    ) -> ManifestValidationResult:
         path = manifest_override or self.manifest_file
         if not path.exists():
             return ManifestValidationResult(
@@ -374,18 +398,50 @@ class DevActivationWorkflow:
         matched = 0
         mismatched = []
         missing = []
+        normalized_seen: Dict[str, str] = {}
+        normalized_keys: set[str] = set()
 
         for rel_path, meta in artifacts.items():
-            full_p = self.workspace_root / rel_path
+            norm_rel = str(rel_path).replace("\\", "/")
+            if norm_rel in normalized_seen:
+                mismatched.append(f"duplicate_normalized_path:{norm_rel}")
+                continue
+            normalized_seen[norm_rel] = rel_path
+            normalized_keys.add(norm_rel)
+
+            full_p = self.workspace_root / norm_rel
             if not full_p.exists():
-                missing.append(rel_path)
+                missing.append(norm_rel)
                 continue
             expected_hash = meta.get("sha256")
             actual_hash = sha256_file(full_p)
             if actual_hash == expected_hash:
                 matched += 1
             else:
-                mismatched.append(rel_path)
+                mismatched.append(norm_rel)
+
+        enforce_closure = (
+            require_dependency_closure
+            if require_dependency_closure is not None
+            else bool(data.get("require_dependency_closure", False))
+        )
+        if enforce_closure and artifacts:
+            if "config/remote_pilot_authorization.json" in normalized_keys:
+                mismatched.append("circular_auth_binding:config/remote_pilot_authorization.json")
+            missing.extend(self._find_missing_manifest_dependencies(normalized_keys))
+            required_inventory = [
+                "core/__init__.py",
+                "core/self_dev/__init__.py",
+                "scripts/run_milo_supervised_worker.py",
+                "scripts/self_dev_step.py",
+                "config/github_inbox.json",
+                "config/model_routing.json",
+                "config/milo_policy.json",
+                "pytest.ini",
+            ]
+            for req_rel in required_inventory:
+                if req_rel not in normalized_keys:
+                    missing.append(f"missing_required_inventory:{req_rel}")
 
         rollback_ok = "rollback_procedure" in data and len(data["rollback_procedure"].get("steps", [])) >= 3
         is_valid = (len(missing) == 0) and (len(mismatched) == 0) and (matched > 0) and rollback_ok
@@ -400,6 +456,50 @@ class DevActivationWorkflow:
             rollback_baseline_verified=rollback_ok,
             is_valid=is_valid,
         )
+
+    def _find_missing_manifest_dependencies(self, artifact_keys: set[str]) -> List[str]:
+        """Verify every local core.*/scripts.* import of manifest Python files is also in the manifest."""
+        import ast
+
+        norm_keys = {k.replace("\\", "/") for k in artifact_keys}
+        missing_deps: set[str] = set()
+        for rel in sorted(norm_keys):
+            if not rel.endswith(".py"):
+                continue
+            full_p = self.workspace_root / rel
+            if not full_p.is_file():
+                continue
+            try:
+                tree = ast.parse(full_p.read_text(encoding="utf-8"))
+            except Exception:
+                missing_deps.add(f"unparseable_python:{rel}")
+                continue
+            pkg = ".".join(Path(rel).with_suffix("").parts[:-1])
+            mods: set[str] = set()
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        if alias.name.startswith(("core.", "scripts.")) or alias.name in ("core", "scripts"):
+                            mods.add(alias.name)
+                elif isinstance(node, ast.ImportFrom):
+                    mod = node.module or ""
+                    if node.level > 0 and pkg:
+                        parts = pkg.split(".")
+                        base = ".".join(parts[: len(parts) - (node.level - 1)])
+                        mod = f"{base}.{mod}" if mod else base
+                    if mod.startswith(("core.", "scripts.")) or mod in ("core", "scripts"):
+                        mods.add(mod)
+                        for alias in node.names:
+                            mods.add(f"{mod}.{alias.name}")
+            for mod in mods:
+                parts = mod.split(".")
+                c1 = "/".join(parts) + ".py"
+                c2 = "/".join(parts) + "/__init__.py"
+                if (self.workspace_root / c1).is_file() and c1 not in norm_keys:
+                    missing_deps.add(f"missing_dependency:{c1}")
+                elif (self.workspace_root / c2).is_file() and c2 not in norm_keys:
+                    missing_deps.add(f"missing_dependency:{c2}")
+        return sorted(missing_deps)
 
     # -------------------------------------------------------------------------
     # 3. GitHub Auth, Executor Availability & Model Quota

@@ -93,15 +93,19 @@ def test_resident_dispatch_e2e_isolation_replay_and_budget_reconciliation(tmp_pa
         ),
         encoding="utf-8",
     )
+    import hashlib
+    from datetime import datetime, timedelta, timezone
     m_path = tmp_path / "candidate_manifest.json"
     m_path.write_text('{"candidate_id": "RC_TEST"}', encoding="utf-8")
+    m_sha = hashlib.sha256(m_path.read_bytes()).hexdigest()
     (cfg_dir / "remote_pilot_authorization.json").write_text(
         json.dumps(
             {
                 "authorization_id": "PILOT-E2E",
                 "authorized_candidate_id": "RC_TEST",
+                "authorized_manifest_sha256": m_sha,
                 "window_start": "2026-11-28T06:00:00+00:00",
-                "expires_at": "2026-11-29T18:00:00+05:30",
+                "expires_at": (datetime.now(timezone.utc) + timedelta(hours=4)).isoformat(),
                 "max_coding_calls": 5,
                 "max_aggregate_tokens": 75000,
                 "reserved_remaining_tokens": 60000,

@@ -149,13 +149,24 @@ def _extract_and_submit_proposal_from_receipt(
     if not isinstance(diffs, dict) or not diffs:
         raise ValueError(f"Extracted proposal '{pid}' contains no valid diffs dictionary.")
 
+    # Keep persisted proposal payloads in the existing string contract so
+    # red-line scanning, previews, staging and replay see identical content.
+    if any(not isinstance(v, (str, dict)) for v in diffs.values()):
+        raise ValueError("Proposal edit payload must be a string or structured edit object.")
+    diffs = {
+        k: json.dumps(v, ensure_ascii=False, sort_keys=True) if isinstance(v, dict) else v
+        for k, v in diffs.items()
+    }
+
     allowed_set = {t.replace("\\", "/").strip() for t in template.allowed_target_files}
     diff_keys = {str(k).replace("\\", "/").strip() for k in diffs.keys()}
     validation_failed = not (diff_keys.issubset(set(norm_targets)) and diff_keys.issubset(allowed_set))
 
     import hashlib
     from core.self_dev.goal_intake import _active_candidate_digest, _build_bounded_prompt
-    expected_prompt = _build_bounded_prompt(template, pid, json.dumps(list(template.allowed_target_files)))
+    expected_prompt = _build_bounded_prompt(
+        template, pid, json.dumps(list(template.allowed_target_files)), workspace_root=ws
+    )
     prompt_hash = hashlib.sha256(expected_prompt.encode("utf-8")).hexdigest()
     candidate_digest = _active_candidate_digest(ws)
 

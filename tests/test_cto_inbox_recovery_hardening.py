@@ -1,0 +1,609 @@
+"""Deterministic recovery checks; no provider calls, network, or production access."""
+from unittest.mock import MagicMock
+import json
+import pytest
+
+from core.self_dev.github_inbox import (
+    GitHubInboxManager, GitHubTaskRequest, InboxStateError, reserve_remote_pilot_budget,
+)
+
+
+def manager(tmp_path):
+    client = MagicMock()
+    client.list_issues.return_value = []
+    client.list_comments.return_value = []
+    return GitHubInboxManager(
+        workspace_root=tmp_path, client=client,
+        config={"enabled": True, "repository": "j08daksh-byte/MILO",
+                "authorized_users": ["j08daksh-byte"],
+                "allowed_task_types": ["status", "coding_task"],
+                "state_path": "data/github_inbox/processed_state.json"},
+    )
+
+
+def test_corrupt_state_blocks_all_dispatch_without_overwrite(tmp_path):
+    mgr = manager(tmp_path)
+    mgr.state_file.parent.mkdir(parents=True)
+    mgr.state_file.write_text("{broken", encoding="utf-8")
+    with pytest.raises(InboxStateError):
+        mgr.load_state()
+    result = mgr.poll_and_execute_once()
+    assert result["status"] == "BLOCKED_INBOX_STATE"
+    assert mgr.state_file.read_text(encoding="utf-8") == "{broken"
+    mgr.client.list_issues.assert_not_called()
+    mgr.client.post_comment.assert_not_called()
+
+
+def test_outbox_reconciles_existing_remote_receipt_without_resending(tmp_path):
+    mgr = manager(tmp_path)
+    tid = "GH-COMMENT-1-12345"
+    body = f"<!-- milo-task-receipt: {tid} -->\nCompleted"
+    state = mgr.load_state()
+    state["processed_tasks"][tid] = {"status": "COMPLETED", "receipt_post_pending": True}
+    mgr.save_state(state)
+    mgr._queue_pending_receipt(1, tid, body)
+    mgr.client.list_comments.return_value = [
+        {"id": 765, "body": body, "user": {"login": "j08daksh-byte"}}
+    ]
+    assert mgr._flush_pending_receipts() == 1
+    mgr.client.post_comment.assert_not_called()
+    assert mgr.load_state()["processed_tasks"][tid]["comment_id"] == 765
+    assert mgr.load_state()["processed_tasks"][tid]["receipt_post_pending"] is False
+    assert not list(mgr._pending_receipts_dir().glob("*.json"))
+
+
+def test_ambiguous_coding_dispatch_is_not_reexecuted(tmp_path, monkeypatch):
+    mgr = manager(tmp_path)
+    tid = "GH-COMMENT-1-12345"
+    task = MagicMock(spec=GitHubTaskRequest)
+    task.task_id = tid
+    task.issue_number = 1
+    task.comment_id = 12345
+    task.task_type = "coding_task"
+    task.content_hash = "fixture"
+    task.acknowledged_at = None
+    mgr.client.list_issues.return_value = [{"number": 1}]
+    monkeypatch.setattr(mgr, "parse_tasks_from_issue", lambda issue: [task])
+    monkeypatch.setattr(mgr, "parse_tasks_from_comments", lambda *args: [])
+    def interrupt(_):
+        assert mgr.load_state()["processed_tasks"][tid]["status"] == "DISPATCHING"
+        raise RuntimeError("simulated interruption")
+    dispatch = MagicMock(side_effect=interrupt)
+    monkeypatch.setattr(mgr, "execute_task", dispatch)
+    mgr.poll_and_execute_once()
+    assert mgr.load_state()["processed_tasks"][tid]["status"] == "RECOVERY_REQUIRED"
+    mgr.poll_and_execute_once()
+    assert dispatch.call_count == 1
+
+
+@pytest.mark.parametrize("calls,tokens", [(0, 100), (-1, 100), (1, 0), (1, -1)])
+def test_nonpositive_budget_rejected_before_model(tmp_path, calls, tokens):
+    cfg = tmp_path / "config"
+    cfg.mkdir()
+    (cfg / "remote_pilot_authorization.json").write_text(json.dumps({}), encoding="utf-8")
+    with pytest.raises(PermissionError, match="Invalid requested"):
+        reserve_remote_pilot_budget(tmp_path, task_id="fixture", goal_key="pilot_recovery_dedup",
+                                    requested_calls=calls, requested_tokens=tokens)
+
+
+def test_corrupt_config_and_missing_authority_fail_closed(tmp_path):
+    cfg_dir = tmp_path / "config"
+    cfg_dir.mkdir(parents=True)
+    (cfg_dir / "github_inbox.json").write_text("{bad json", encoding="utf-8")
+    with pytest.raises(InboxStateError, match="Unreadable inbox config"):
+        GitHubInboxManager(workspace_root=tmp_path, client=MagicMock())
+
+    with pytest.raises(InboxStateError, match="missing repository or authorized_users"):
+        GitHubInboxManager(
+            workspace_root=tmp_path,
+            client=MagicMock(),
+            config={"repository": "j08daksh-byte/MILO", "authorized_users": []},
+        )
+
+
+def test_incomplete_pagination_and_ambiguous_response_fail_closed(monkeypatch):
+    from core.self_dev.github_inbox import GitHubApiError, GitHubClient
+
+    client = GitHubClient(token="dummy_test_token_value")
+    full_page = [{"id": i} for i in range(100)]
+    monkeypatch.setattr(client, "request", lambda *a, **kw: (200, full_page, {"link": '<next>; rel="next"'}))
+    with pytest.raises(GitHubApiError, match="Incomplete comment pagination"):
+        client.list_comments("j08daksh-byte/MILO", 3, max_pages=1)
+
+    monkeypatch.setattr(client, "request", lambda *a, **kw: (200, {}, {}))
+    with pytest.raises(GitHubApiError, match="Ambiguous comment creation"):
+        client.post_comment("j08daksh-byte/MILO", 3, "hello")
+
+
+def test_os_lock_blocks_concurrent_owner_without_age_stealing_and_recovers(tmp_path):
+    import os
+    from core.self_dev.github_inbox import _acquire_os_file_lock, _release_os_file_lock
+
+    mgr = manager(tmp_path)
+    lock_path = mgr.state_file.parent / "poll.lock"
+    fd = _acquire_os_file_lock(lock_path)
+    try:
+        # Backdate mtime by 1 hour (> 900s); OS lock must still prevent stealing!
+        old = 1_600_000_000
+        os.utime(lock_path, (old, old))
+        res = mgr.poll_and_execute_once()
+        assert res["status"] == "SKIPPED_CONCURRENT_POLL"
+    finally:
+        _release_os_file_lock(fd)
+
+    # After owner releases / dies, next poll succeeds immediately even if lock file exists
+    res2 = mgr.poll_and_execute_once()
+    assert res2["status"] == "OK"
+
+
+def test_uncertain_spend_held_when_execution_raises_or_receipt_corrupt(tmp_path):
+    from core.self_dev.github_inbox import _reconcile_milestone_budget
+    from core.self_dev.worker_registry import WorkerJobRecord, WorkerJobRegistry, compute_receipt_sha256
+
+    res_dir = tmp_path / "data" / "github_inbox"
+    res_dir.mkdir(parents=True)
+    res_file = res_dir / "pilot_budget_reservations.json"
+    res_file.write_text(json.dumps({
+        "TASK-1": {"goal_key": "pilot_recovery_dedup", "calls": 1, "tokens": 15000, "status": "RESERVED"}
+    }), encoding="utf-8")
+
+    reg = WorkerJobRegistry(workspace_root=tmp_path)
+    reg.create_or_load_job(WorkerJobRecord(
+        milestone_id="MS-1",
+        subtask_id="STEP-2-PROPOSE",
+        invocation_id="INV-1",
+        run_nonce="NONCE-1",
+        worker_type="antigravity_cli",
+        execution_policy="SANDBOXED",
+    ))
+    released = _reconcile_milestone_budget(tmp_path, "TASK-1", "MS-1", report=None, exc=RuntimeError("boom"))
+    assert released is False
+    data = json.loads(res_file.read_text(encoding="utf-8"))
+    assert data["TASK-1"]["status"] == "UNCERTAIN_SPEND_HELD"
+
+    # Unsealed / tampered receipt_sha256 on TASK-2 must fail closed and hold spend
+    res_file.write_text(json.dumps({
+        "TASK-2": {"goal_key": "pilot_recovery_dedup", "calls": 1, "tokens": 15000, "status": "RESERVED"}
+    }), encoding="utf-8")
+    job2, _ = reg.create_or_load_job(WorkerJobRecord(
+        milestone_id="MS-2",
+        subtask_id="STEP-2-PROPOSE",
+        invocation_id="INV-2",
+        run_nonce="NONCE-2",
+        worker_type="antigravity_cli",
+        execution_policy="SANDBOXED",
+    ))
+    rpath2 = reg.receipt_path_for("INV-2")
+    rpath2.parent.mkdir(parents=True, exist_ok=True)
+    rpath2.write_text(json.dumps({
+        "invocation_id": "INV-2",
+        "run_nonce": "NONCE-2",
+        "usage": {"total_tokens": 100},
+        "receipt_sha256": "0" * 64,
+    }), encoding="utf-8")
+    released2 = _reconcile_milestone_budget(tmp_path, "TASK-2", "MS-2", report=MagicMock(), exc=None)
+    assert released2 is False
+    assert json.loads(res_file.read_text(encoding="utf-8"))["TASK-2"]["status"] == "UNCERTAIN_SPEND_HELD"
+
+    # Properly sealed receipt with integer usage releases cleanly
+    valid_rec = {
+        "invocation_id": job2.invocation_id,
+        "run_nonce": job2.run_nonce,
+        "usage": {"total_tokens": 100},
+    }
+    valid_rec["receipt_sha256"] = compute_receipt_sha256(valid_rec)
+    rpath2.write_text(json.dumps(valid_rec), encoding="utf-8")
+    released3 = _reconcile_milestone_budget(tmp_path, "TASK-2", "MS-2", report=MagicMock(), exc=None)
+    assert released3 is True
+    assert "TASK-2" not in json.loads(res_file.read_text(encoding="utf-8"))
+
+
+def test_restart_reconciliation_converges_without_replay(tmp_path):
+    mgr = manager(tmp_path)
+    # 1. Task with pending receipt converges to CONVERGED_PENDING_RECEIPT and flushes
+    tid1 = "GH-COMMENT-1-9001"
+    body1 = f"<!-- milo-task-receipt: {tid1} -->\nDone"
+    mgr._queue_pending_receipt(1, tid1, body1)
+    # 2. Task with no milestone/receipt converges to RECOVERY_REQUIRED + holds budget
+    tid2 = "GH-COMMENT-1-9002"
+    (tmp_path / "data" / "github_inbox" / "pilot_budget_reservations.json").write_text(
+        json.dumps({tid2: {"goal_key": "pilot_recovery_dedup", "calls": 1, "tokens": 15000, "status": "RESERVED"}}),
+        encoding="utf-8",
+    )
+    state = mgr.load_state()
+    state["processed_tasks"][tid1] = {"status": "DISPATCHING", "issue_number": 1}
+    state["processed_tasks"][tid2] = {"status": "DISPATCHING", "issue_number": 1}
+    mgr.save_state(state)
+    mgr.client.post_comment.return_value = {"id": 888, "html_url": "https://example.invalid/888"}
+
+    res = mgr.poll_and_execute_once()
+    assert res["status"] == "OK"
+    after = mgr.load_state()["processed_tasks"]
+    assert after[tid1]["status"] == "CONVERGED_PENDING_RECEIPT"
+    assert after[tid1]["comment_id"] == 888
+    assert after[tid2]["status"] == "RECOVERY_REQUIRED"
+    assert "automatic replay blocked" in after[tid2]["action_required"]
+    held = json.loads((tmp_path / "data" / "github_inbox" / "pilot_budget_reservations.json").read_text(encoding="utf-8"))
+    assert held[tid2]["status"] == "UNCERTAIN_SPEND_HELD"
+
+
+def test_dependency_closed_candidate_manifest_detects_missing_and_mutated(tmp_path):
+    import hashlib
+    from core.self_dev.dev_activation import DevActivationWorkflow
+
+    for rel in [
+        "core/__init__.py",
+        "core/self_dev/__init__.py",
+        "scripts/run_milo_supervised_worker.py",
+        "scripts/self_dev_step.py",
+        "config/github_inbox.json",
+        "config/model_routing.json",
+        "config/milo_policy.json",
+        "pytest.ini",
+    ]:
+        p = tmp_path / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(b"{}\n" if rel.endswith(".json") else b"")
+    (tmp_path / "core" / "a.py").write_bytes(b"import core.b\n")
+    (tmp_path / "core" / "b.py").write_bytes(b"X = 1\n")
+    mpath = tmp_path / "manifest.json"
+    rollback = {"steps": ["s1", "s2", "s3"]}
+    base_arts = {
+        rel: {"sha256": hashlib.sha256((tmp_path / rel).read_bytes()).hexdigest()}
+        for rel in [
+            "core/__init__.py",
+            "core/self_dev/__init__.py",
+            "scripts/run_milo_supervised_worker.py",
+            "scripts/self_dev_step.py",
+            "config/github_inbox.json",
+            "config/model_routing.json",
+            "config/milo_policy.json",
+            "pytest.ini",
+        ]
+    }
+
+    # Missing core/b.py from manifest -> must fail closed when require_dependency_closure=True
+    mpath.write_text(json.dumps({
+        "candidate_id": "RC_TEST",
+        "require_dependency_closure": True,
+        "rollback_procedure": rollback,
+        "artifacts": {
+            **base_arts,
+            "core/a.py": {"sha256": hashlib.sha256(b"import core.b\n").hexdigest()},
+        },
+    }), encoding="utf-8")
+    wf = DevActivationWorkflow(workspace_root=tmp_path)
+    r1 = wf.validate_release_candidate(manifest_override=mpath)
+    assert r1.is_valid is False
+    assert "missing_dependency:core/b.py" in r1.missing_artifacts
+
+    # Include core/b.py -> passes; then mutate core/b.py -> fails
+    mpath.write_text(json.dumps({
+        "candidate_id": "RC_TEST",
+        "require_dependency_closure": True,
+        "rollback_procedure": rollback,
+        "artifacts": {
+            **base_arts,
+            "core/a.py": {"sha256": hashlib.sha256(b"import core.b\n").hexdigest()},
+            "core/b.py": {"sha256": hashlib.sha256(b"X = 1\n").hexdigest()},
+        },
+    }), encoding="utf-8")
+    assert wf.validate_release_candidate(manifest_override=mpath).is_valid is True
+    (tmp_path / "core" / "b.py").write_bytes(b"X = 2\n")
+    r3 = wf.validate_release_candidate(manifest_override=mpath)
+    assert r3.is_valid is False
+    assert "core/b.py" in r3.mismatched_artifacts
+
+
+def test_manifest_rejects_duplicate_normalized_paths_and_circular_auth(tmp_path):
+    import hashlib
+    from core.self_dev.dev_activation import DevActivationWorkflow
+
+    for rel in [
+        "core/__init__.py",
+        "core/self_dev/__init__.py",
+        "scripts/run_milo_supervised_worker.py",
+        "scripts/self_dev_step.py",
+        "config/github_inbox.json",
+        "config/model_routing.json",
+        "config/milo_policy.json",
+        "config/remote_pilot_authorization.json",
+        "pytest.ini",
+    ]:
+        p = tmp_path / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(b"{}\n" if rel.endswith(".json") else b"")
+
+    mpath = tmp_path / "manifest.json"
+    arts = {}
+    for rel in [
+        "core/__init__.py",
+        "core/self_dev/__init__.py",
+        "scripts/run_milo_supervised_worker.py",
+        "scripts/self_dev_step.py",
+        "config/github_inbox.json",
+        "config/model_routing.json",
+        "config/milo_policy.json",
+        "config/remote_pilot_authorization.json",
+        "pytest.ini",
+    ]:
+        arts[rel] = {"sha256": hashlib.sha256((tmp_path / rel).read_bytes()).hexdigest()}
+    # Add Windows backslash duplicate of core/__init__.py
+    arts["core\\__init__.py"] = {"sha256": hashlib.sha256(b"").hexdigest()}
+    mpath.write_text(json.dumps({
+        "candidate_id": "RC_CONFLICT",
+        "require_dependency_closure": True,
+        "rollback_procedure": {"steps": ["s1", "s2", "s3"]},
+        "artifacts": arts,
+    }), encoding="utf-8")
+    res = DevActivationWorkflow(workspace_root=tmp_path).validate_release_candidate(manifest_override=mpath)
+    assert res.is_valid is False
+    assert "duplicate_normalized_path:core/__init__.py" in res.mismatched_artifacts
+    assert "circular_auth_binding:config/remote_pilot_authorization.json" in res.mismatched_artifacts
+
+
+def test_deterministic_zero_model_receipt_releases_while_model_step_holds(tmp_path):
+    from core.self_dev.github_inbox import _reconcile_milestone_budget
+    from core.self_dev.worker_registry import WorkerJobRecord, WorkerJobRegistry, compute_receipt_sha256
+
+    res_dir = tmp_path / "data" / "github_inbox"
+    res_dir.mkdir(parents=True)
+    res_file = res_dir / "pilot_budget_reservations.json"
+    res_file.write_text(json.dumps({
+        "TASK-DET": {"goal_key": "mission_progress_telemetry", "calls": 1, "tokens": 15000, "status": "RESERVED"}
+    }), encoding="utf-8")
+
+    reg = WorkerJobRegistry(workspace_root=tmp_path)
+    j_det, _ = reg.create_or_load_job(WorkerJobRecord(
+        milestone_id="MS-DET",
+        subtask_id="STEP-1-CONTEXT",
+        invocation_id="INV-DET-1",
+        run_nonce="NONCE-DET-1",
+        worker_type="subprocess_raw",
+        execution_policy="READ_ONLY",
+    ))
+    rpath = reg.receipt_path_for("INV-DET-1")
+    rpath.parent.mkdir(parents=True, exist_ok=True)
+    det_rec = {
+        "invocation_id": j_det.invocation_id,
+        "run_nonce": j_det.run_nonce,
+        "model": "deterministic-subprocess",
+        "usage": {"usage_source": "zero_model"},
+    }
+    det_rec["receipt_sha256"] = compute_receipt_sha256(det_rec)
+    rpath.write_text(json.dumps(det_rec), encoding="utf-8")
+    assert _reconcile_milestone_budget(tmp_path, "TASK-DET", "MS-DET", report=MagicMock(), exc=None) is True
+    assert "TASK-DET" not in json.loads(res_file.read_text(encoding="utf-8"))
+
+    # A model step (STEP-2-PROPOSE) without integer total_tokens MUST remain held
+    res_file.write_text(json.dumps({
+        "TASK-MOD": {"goal_key": "mission_progress_telemetry", "calls": 1, "tokens": 15000, "status": "RESERVED"}
+    }), encoding="utf-8")
+    j_mod, _ = reg.create_or_load_job(WorkerJobRecord(
+        milestone_id="MS-MOD",
+        subtask_id="STEP-2-PROPOSE",
+        invocation_id="INV-MOD-1",
+        run_nonce="NONCE-MOD-1",
+        worker_type="antigravity_cli",
+        execution_policy="SANDBOXED",
+    ))
+    rpath_m = reg.receipt_path_for("INV-MOD-1")
+    mod_rec = {
+        "invocation_id": j_mod.invocation_id,
+        "run_nonce": j_mod.run_nonce,
+        "model": "gemini-4-hydrogen-low",
+        "usage": {"usage_source": "zero_model"},
+    }
+    mod_rec["receipt_sha256"] = compute_receipt_sha256(mod_rec)
+    rpath_m.write_text(json.dumps(mod_rec), encoding="utf-8")
+    assert _reconcile_milestone_budget(tmp_path, "TASK-MOD", "MS-MOD", report=MagicMock(), exc=None) is False
+    assert json.loads(res_file.read_text(encoding="utf-8"))["TASK-MOD"]["status"] == "UNCERTAIN_SPEND_HELD"
+
+
+def test_structured_edit_contract_anchor_and_baseline_validation(tmp_path):
+    import hashlib
+    from core.self_dev.models import ProposalStatus, SelfDevProposal
+    from core.self_dev.patch_pipeline import IsolatedPatchPipeline, PatchValidationError
+
+    (tmp_path / "core").mkdir(parents=True)
+    target = tmp_path / "core" / "sample.py"
+    orig = b"class Demo:\n    def ping(self) -> str:\n        return 'ok'\n"
+    target.write_bytes(orig)
+    sha = hashlib.sha256(orig).hexdigest()
+
+    pipe = IsolatedPatchPipeline(workspace_root=str(tmp_path))
+    prop = SelfDevProposal(
+        proposal_id="PROP-STRUCT-1",
+        title="Structured edit",
+        description="Test structured edit contract",
+        category="DEV_OBJECTIVE",
+        target_files=["core/sample.py"],
+        diffs={
+            "core/sample.py": json.dumps({
+                "operation": "replace_anchor",
+                "existing_file": True,
+                "baseline_sha256": sha,
+                "target_symbol": "pong",
+                "anchor_text": "        return 'ok'\n",
+                "replacement_text": "        return 'ok'\n\n    def pong(self) -> str:\n        return 'pong'\n",
+            })
+        },
+        status=ProposalStatus.AWAITING_APPROVAL,
+    )
+    prev = pipe.preview_proposal(
+        prop,
+        preview_dir=str(tmp_path / "preview"),
+        allowed_targets=["core/sample.py"],
+        allow_new_files=True,
+    )
+    diff_text = (tmp_path / "preview" / "preview_diff.patch").read_text(encoding="utf-8")
+    assert "def pong(self)" in diff_text
+
+    # Wrong baseline_sha256 must fail closed
+    prop_bad = SelfDevProposal(
+        proposal_id="PROP-STRUCT-2",
+        title="Bad sha",
+        description="Test bad sha",
+        category="DEV_OBJECTIVE",
+        target_files=["core/sample.py"],
+        diffs={
+            "core/sample.py": json.dumps({
+                "operation": "replace_anchor",
+                "existing_file": True,
+                "baseline_sha256": "0" * 64,
+                "anchor_text": "        return 'ok'\n",
+                "replacement_text": "        return 'no'\n",
+            })
+        },
+        status=ProposalStatus.AWAITING_APPROVAL,
+    )
+    with pytest.raises(PatchValidationError, match="Baseline SHA-256 mismatch"):
+        pipe.preview_proposal(
+            prop_bad,
+            preview_dir=str(tmp_path / "preview_bad"),
+            allowed_targets=["core/sample.py"],
+            allow_new_files=True,
+        )
+
+
+def test_step2_prompt_includes_bounded_source_and_ingestion_to_staging_works(tmp_path):
+    import hashlib
+    from core.self_dev.gate import FounderApprovalGate
+    from core.self_dev.goal_intake import ALLOWED_DEV_GOAL_TEMPLATES, _build_bounded_prompt
+    from core.self_dev.patch_pipeline import IsolatedPatchPipeline, PatchValidationError
+    from core.self_dev.worker_registry import WorkerJobRecord, WorkerJobRegistry, compute_receipt_sha256
+    from scripts.self_dev_step import _extract_and_submit_proposal_from_receipt
+
+    (tmp_path / "core" / "self_dev").mkdir(parents=True)
+    (tmp_path / "tests").mkdir(parents=True)
+    sup_file = tmp_path / "core" / "self_dev" / "supervisor.py"
+    sup_bytes = b"class MilestoneReport:\n    milestone_id: str\n"
+    sup_file.write_bytes(sup_bytes)
+    sup_sha = hashlib.sha256(sup_bytes).hexdigest()
+
+    t_file = tmp_path / "tests" / "test_supervisor_progress_telemetry.py"
+    t_bytes = b"def test_existing():\n    assert True\n"
+    t_file.write_bytes(t_bytes)
+    t_sha = hashlib.sha256(t_bytes).hexdigest()
+
+    tpl = ALLOWED_DEV_GOAL_TEMPLATES["mission_progress_telemetry"]
+    prompt = _build_bounded_prompt(
+        tpl, "PROP-MS-INGEST-1", json.dumps(list(tpl.allowed_target_files)), workspace_root=tmp_path
+    )
+    assert sup_sha in prompt
+    assert "class MilestoneReport:" in prompt
+    assert len(prompt) < 16000
+
+    # Simulate STEP-2-PROPOSE sealed receipt returning dict structured edit objects
+    reg = WorkerJobRegistry(workspace_root=tmp_path)
+    job, _ = reg.create_or_load_job(WorkerJobRecord(
+        milestone_id="MS-INGEST-1",
+        subtask_id="STEP-2-PROPOSE",
+        invocation_id="MS-INGEST-1:STEP-2-PROPOSE:att1",
+        run_nonce="NONCE-ING-1",
+        worker_type="antigravity_cli",
+        execution_policy="SANDBOXED",
+    ))
+    rpath = reg.receipt_path_for(job.invocation_id)
+    rpath.parent.mkdir(parents=True, exist_ok=True)
+    raw_json = json.dumps({
+        "proposal_id": "PROP-MS-INGEST-1",
+        "title": tpl.title,
+        "description": "Add timing field",
+        "category": "DEV_OBJECTIVE",
+        "target_files": list(tpl.allowed_target_files),
+        "diffs": {
+            "core/self_dev/supervisor.py": {
+                "operation": "replace_anchor",
+                "existing_file": True,
+                "baseline_sha256": sup_sha,
+                "target_symbol": "MilestoneReport",
+                "anchor_text": "class MilestoneReport:\n    milestone_id: str\n",
+                "replacement_text": "class MilestoneReport:\n    milestone_id: str\n    elapsed_seconds: float = 0.0\n",
+            },
+            "tests/test_supervisor_progress_telemetry.py": {
+                "operation": "replace_anchor",
+                "existing_file": True,
+                "baseline_sha256": t_sha,
+                "anchor_text": "    assert True\n",
+                "replacement_text": "    assert True\n\ndef test_added():\n    assert 1 == 1\n",
+            },
+        },
+    })
+    rec = {
+        "invocation_id": job.invocation_id,
+        "run_nonce": job.run_nonce,
+        "model": "gemini-4-hydrogen-low",
+        "raw_stdout": raw_json,
+        "usage": {"total_tokens": 100},
+    }
+    rec["receipt_sha256"] = compute_receipt_sha256(rec)
+    rpath.write_text(json.dumps(rec), encoding="utf-8")
+
+    gate = FounderApprovalGate(workspace_root=str(tmp_path))
+    saved = _extract_and_submit_proposal_from_receipt(tmp_path, "MS-INGEST-1", "PROP-MS-INGEST-1", tpl, gate)
+    pipe = IsolatedPatchPipeline(workspace_root=str(tmp_path), gate=gate)
+    prev = pipe.preview_proposal(
+        saved,
+        preview_dir=str(tmp_path / "preview_ing"),
+        allowed_targets=list(tpl.allowed_target_files),
+        allow_new_files=True,
+    )
+    assert prev["trusted_source_untouched"] is True
+
+    # Decoded content red-line check rejects secret inside JSON content
+    saved_bad = _extract_and_submit_proposal_from_receipt(tmp_path, "MS-INGEST-1", "PROP-MS-INGEST-BAD", tpl, gate)
+    saved_bad.diffs["core/self_dev/supervisor.py"] = json.dumps({
+        "operation": "replace_anchor",
+        "existing_file": True,
+        "baseline_sha256": sup_sha,
+        "anchor_text": "    milestone_id: str\n",
+        "replacement_text": "    milestone_id: str\n    tok = 'ghp_1234567890abcdef1234567890abcdef'\n",
+    })
+    with pytest.raises(PatchValidationError, match="red-line"):
+        pipe.preview_proposal(
+            saved_bad,
+            preview_dir=str(tmp_path / "preview_red"),
+            allowed_targets=list(tpl.allowed_target_files),
+            allow_new_files=True,
+        )
+
+
+def test_final_only_notifier_passes_resolved_workspace(tmp_path, monkeypatch):
+    from core.self_dev import audio_notifier, final_only_notifier
+    from core.self_dev.final_only_notifier import FinalOnlyNotifier
+    from core.self_dev.master_audio_gate import MasterAudioGate
+
+    monkeypatch.setattr(MasterAudioGate, "is_audio_allowed", staticmethod(lambda ws=None: True))
+    monkeypatch.setattr(audio_notifier, "is_sound_enabled", lambda ws=None: True)
+    seen = []
+    monkeypatch.setattr(
+        final_only_notifier,
+        "play_windowless_three_beeps",
+        lambda workspace_root=None, **kw: (seen.append(workspace_root) or True),
+    )
+    notifier = FinalOnlyNotifier(workspace_root=str(tmp_path))
+    ok, reason, _ = notifier.notify_mission_completed(
+        mission_id="MS-AUDIO-BIND-1",
+        final_report={"ok": True},
+        is_terminal_mission=True,
+    )
+    assert ok is True, f"unexpected reason: {reason}"
+    assert reason == "three_beeps_played"
+    assert seen == [tmp_path.resolve()]
+
+
+def test_step2_prompt_handles_large_target_files_with_ast_and_key_symbols():
+    from pathlib import Path
+    from core.self_dev.goal_intake import ALLOWED_DEV_GOAL_TEMPLATES, _build_bounded_prompt
+
+    ws = Path(__file__).resolve().parent.parent
+    sup_real = ws / "core" / "self_dev" / "supervisor.py"
+    if sup_real.exists():
+        tpl = ALLOWED_DEV_GOAL_TEMPLATES["mission_progress_telemetry"]
+        prompt = _build_bounded_prompt(
+            tpl, "PROP-REAL-CHECK", json.dumps(list(tpl.allowed_target_files)), workspace_root=ws
+        )
+        assert "class MilestoneReport:" in prompt
+        assert "def _build_report(" in prompt
+        assert len(prompt) < 16000
