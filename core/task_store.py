@@ -12,6 +12,7 @@ import logging
 import os
 import re
 import tempfile
+import time
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from enum import Enum
@@ -19,6 +20,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Union
 
 from .antigravity import sanitize_text
+from .paths import default_storage_manifest
 
 logger = logging.getLogger("milo.task_store")
 
@@ -99,8 +101,8 @@ class TaskRecord:
 class TaskStore:
     """File-backed persistent store for MILO tasks."""
 
-    def __init__(self, storage_dir: str = r"E:\MILO\data\tasks"):
-        self.storage_dir = Path(storage_dir)
+    def __init__(self, storage_dir: Optional[str] = None):
+        self.storage_dir = Path(storage_dir or default_storage_manifest()["tasks"]).resolve()
         self.storage_dir.mkdir(parents=True, exist_ok=True)
 
     def _task_path(self, task_id: str) -> Path:
@@ -116,12 +118,21 @@ class TaskStore:
         return resolved
 
     def _atomic_write(self, path: Path, data: Dict[str, Any]) -> None:
-        """Write JSON atomically using a temporary file and replace."""
+        """Write JSON atomically using a temporary file and replace with Windows retry backoff."""
         temp_fd, temp_path = tempfile.mkstemp(dir=self.storage_dir, prefix="milo_tmp_")
         try:
             with open(temp_fd, "w", encoding="utf-8") as f:
                 json.dump(data, f, indent=2)
-            os.replace(temp_path, path)
+                f.flush()
+                os.fsync(f.fileno())
+            for attempt in range(8):
+                try:
+                    os.replace(temp_path, path)
+                    break
+                except PermissionError:
+                    if attempt == 7:
+                        raise
+                    time.sleep(0.025 * (attempt + 1))
         except Exception:
             if os.path.exists(temp_path):
                 try:
@@ -190,11 +201,23 @@ class TaskStore:
 
         current_state = record.state
         if current_state in (TaskState.COMPLETED, TaskState.FAILED) and state != current_state:
-            raise InvalidStateTransitionError(
-                f"Cannot transition task '{task_id}' from terminal state '{current_state.value}' to '{state.value}'."
+            is_speculative_recovery = (
+                current_state == TaskState.FAILED
+                and (
+                    record.error == "Task execution interrupted by system restart or crash."
+                    or (record.error and "INTERRUPTED" in record.error)
+                    or (state == TaskState.COMPLETED and result is not None and (
+                        result.get("status") in ("SUCCESS", "PASSED")
+                        or result.get("execution_completed") is True
+                        or result.get("success") is True
+                    ))
+                )
             )
-
-        if state != current_state and state not in VALID_TRANSITIONS.get(current_state, set()):
+            if not is_speculative_recovery:
+                raise InvalidStateTransitionError(
+                    f"Cannot transition task '{task_id}' from terminal state '{current_state.value}' to '{state.value}'."
+                )
+        elif state != current_state and state not in VALID_TRANSITIONS.get(current_state, set()):
             raise InvalidStateTransitionError(
                 f"Invalid state transition for task '{task_id}': '{current_state.value}' -> '{state.value}'."
             )
@@ -300,13 +323,27 @@ class TaskStore:
                 pass
         return counts
 
-    def recover_interrupted_tasks(self) -> List[TaskRecord]:
+    def recover_interrupted_tasks(
+        self,
+        skip_awaiting_workers: bool = False,
+        min_age_seconds: Optional[float] = None,
+    ) -> List[TaskRecord]:
         """
         Identify tasks left in RUNNING state (due to crash or restart)
-        and safely transition them to FAILED.
+        and safely transition them to FAILED (optionally preserving active
+        async_worker tasks awaiting collection by a resumed supervisor).
         """
         recovered: List[TaskRecord] = []
         for task in self.list_tasks(state=TaskState.RUNNING):
+            if skip_awaiting_workers and task.metadata.get("awaiting_worker"):
+                continue
+            if min_age_seconds is not None and task.started_at:
+                try:
+                    st_time = datetime.fromisoformat(task.started_at)
+                    if (datetime.now(timezone.utc) - st_time).total_seconds() < min_age_seconds:
+                        continue
+                except Exception:
+                    pass
             logger.warning(f"Task '{task.task_id}' was left RUNNING. Recovering to FAILED.")
             updated = self.update_task_state(
                 task_id=task.task_id,

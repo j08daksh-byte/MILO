@@ -9,10 +9,12 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from ..context.store import ContextStore
+from ..paths import ACTIVE_WORKSPACE_ROOT
 from .gate import FounderApprovalGate, RedLineViolationError
 from .introspection import CodebaseIntrospector
 from .isolation import OSIsolationManager
 from .models import IntrospectionReport, ProposalStatus, SelfDevProposal
+from .promotion import SafePromotionManager, compute_sha256
 from .workspace import WorkspaceManager
 
 logger = logging.getLogger("milo.self_dev.engine")
@@ -32,7 +34,7 @@ class SelfDevelopmentEngine:
 
     def __init__(
         self,
-        workspace_root: str = r"E:\MILO",
+        workspace_root: str = ACTIVE_WORKSPACE_ROOT,
         context_store: Optional[ContextStore] = None,
         workspace_manager: Optional[WorkspaceManager] = None,
         isolation_manager: Optional[OSIsolationManager] = None,
@@ -108,16 +110,16 @@ class SelfDevelopmentEngine:
         dev_workspace_path: Path,
     ) -> None:
         """
-        Promote an approved proposal into production.
+        Promote an approved proposal into production using FounderApprovalGate
+        and SafePromotionManager (pre-flight backup + PromotionJournal).
         STRICT REQUIREMENT: Proposal must be in APPROVED state with founder sign-off.
         """
+        import json
+
         save_path = self.approval_gate.proposals_dir / f"{proposal_id}.json"
         if not save_path.exists():
             raise ValueError(f"Proposal '{proposal_id}' not found.")
 
-        proposal = self.approval_gate.approve_proposal  # verify callable
-        # Read stored record
-        import json
         with open(save_path, "r", encoding="utf-8") as f:
             data = json.load(f)
         record = SelfDevProposal.from_dict(data)
@@ -127,14 +129,40 @@ class SelfDevelopmentEngine:
                 f"Cannot merge proposal '{proposal_id}': Sovereign founder approval is required!"
             )
 
-        # Apply files to production workspace
+        # Re-verify governance red lines before touching production
+        self.approval_gate.verify_red_lines(record)
+
+        # Build SafePromotionManager manifest
+        manifest_files: List[Dict[str, Any]] = []
         for rel_path in record.target_files:
-            source = (dev_workspace_path / rel_path).resolve()
-            destination = (self.workspace_root / rel_path).resolve()
-            if source.exists():
-                destination.parent.mkdir(parents=True, exist_ok=True)
-                destination.write_text(source.read_text(encoding="utf-8"), encoding="utf-8")
-                logger.info(f"Promoted '{rel_path}' to production.")
+            staged_file = (dev_workspace_path / rel_path).resolve()
+            prod_file = (self.workspace_root / rel_path).resolve()
+            if not staged_file.exists():
+                continue
+            entry: Dict[str, Any] = {
+                "path": rel_path,
+                "staged_sha256": compute_sha256(staged_file),
+            }
+            if prod_file.exists():
+                entry["action"] = "MODIFY"
+                entry["baseline_sha256"] = compute_sha256(prod_file)
+            else:
+                entry["action"] = "CREATE"
+            manifest_files.append(entry)
+
+        if manifest_files:
+            manifest = {
+                "release_id": proposal_id,
+                "files": manifest_files,
+            }
+            promo = SafePromotionManager(
+                production_root=str(self.workspace_root),
+                staged_root=str(dev_workspace_path),
+            )
+            backup_parent = self.workspace_root / "backups"
+            backup_dir, _ = promo.create_backup(manifest, backup_parent_dir=backup_parent)
+            promo.execute_promotion(manifest, backup_dir)
+            logger.info(f"Promoted {len(manifest_files)} file(s) via PromotionJournal at '{backup_dir}'.")
 
         record.status = ProposalStatus.MERGED
         self.approval_gate._atomic_write(save_path, record.to_dict())

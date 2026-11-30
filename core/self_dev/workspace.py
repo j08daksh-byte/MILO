@@ -11,6 +11,14 @@ import shutil
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from ..paths import ACTIVE_WORKSPACE_ROOT, default_storage_manifest
+from .worktree import (
+    FileOwnershipLeaseError,
+    TaskWorktree,
+    TaskWorktreeManager,
+    WorktreeIsolationError,
+)
+
 logger = logging.getLogger("milo.self_dev.workspace")
 
 
@@ -30,11 +38,11 @@ class WorkspaceManager:
     unless specifically confined by an OS sandbox (e.g. Windows Sandbox / container).
     """
 
-    DEFAULT_BASE_DIR = r"E:\MILO\dev_workspaces"
+    DEFAULT_BASE_DIR = default_storage_manifest()["dev_workspaces_base"]
 
     def __init__(
         self,
-        workspace_root: str = r"E:\MILO",
+        workspace_root: str = ACTIVE_WORKSPACE_ROOT,
         dev_base_dir: Optional[str] = None,
     ):
         self.workspace_root = Path(workspace_root).resolve()

@@ -9,6 +9,8 @@ import re
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from ..paths import ACTIVE_WORKSPACE_ROOT
+
 logger = logging.getLogger("milo.context.conflict")
 
 
@@ -28,7 +30,7 @@ class ConflictDetector:
         r"(?i)\bgit\s+(reset\s+.*--hard|clean\s+-|restore\s+\.|checkout\s+-f|switch\s+-f)\b"
     )
 
-    def __init__(self, workspace_root: str = r"E:\MILO"):
+    def __init__(self, workspace_root: str = ACTIVE_WORKSPACE_ROOT):
         self.workspace_root = Path(workspace_root).resolve()
 
     def validate_action(

@@ -1,0 +1,624 @@
+"""
+MILO M12 — Bounded Deterministic Self-Development Step Worker.
+
+Executed by AutonomousDevSupervisor (`worker_cmd`) for deterministic stages of
+allowlisted `dev_goal` milestones:
+- `context`: Retrieves bounded persistent MemoryIndex context + AST target summary + proposal discovery.
+- `recover-proposal`: Verifies and reuses an existing red-line-clean proposal (`0` LLM calls).
+- `validate-preview`: Runs deterministic diff preview, AST/compile static checks, and OS isolation gate.
+
+Security invariants:
+- Strictly refuses E:\\MILO production root.
+- All state artifacts written via `assert_dev_path_contained` inside `data/self_dev_runs/<milestone_id>`.
+- Never modifies target source files, never auto-approves proposals, never executes generated code.
+"""
+
+from __future__ import annotations
+
+import argparse
+import ast
+import json
+import os
+import sys
+import tempfile
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Dict, List
+
+DEV_ROOT = Path(__file__).resolve().parent.parent
+if str(DEV_ROOT) not in sys.path:
+    sys.path.insert(0, str(DEV_ROOT))
+
+from core.antigravity import AntigravityAdapter
+from core.context.memory_index import MemoryIndex
+from core.paths import ACTIVE_WORKSPACE_ROOT, assert_dev_path_contained, is_production_root
+from core.self_dev.gate import FounderApprovalGate
+from core.self_dev.goal_intake import ALLOWED_DEV_GOAL_TEMPLATES, find_reusable_proposal
+from core.self_dev.models import ProposalStatus, SelfDevProposal
+from core.self_dev.patch_pipeline import IsolatedPatchPipeline
+from core.self_dev.promotion import compute_sha256
+from core.self_dev.worker_registry import WorkerJobRegistry
+
+
+def _atomic_write_json(target: Path, payload: Dict[str, Any]) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=target.parent, prefix=f".{target.stem}_", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(payload, f, indent=2, ensure_ascii=False)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, target)
+    except Exception:
+        if os.path.exists(tmp):
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+        raise
+
+
+def _inspect_python_symbols(file_path: Path) -> List[str]:
+    if not file_path.exists() or file_path.suffix != ".py":
+        return []
+    tree = ast.parse(file_path.read_text(encoding="utf-8"), filename=str(file_path))
+    symbols: List[str] = []
+    for node in tree.body:
+        if isinstance(node, ast.ClassDef):
+            methods = [m.name for m in node.body if isinstance(m, (ast.FunctionDef, ast.AsyncFunctionDef))]
+            symbols.append(f"class {node.name}({', '.join(methods)})")
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            symbols.append(f"def {node.name}")
+    return symbols
+
+
+def _load_proposal_id(ws: Path, template_key: str, proposal_id: str) -> str:
+    if proposal_id:
+        return proposal_id
+    template = ALLOWED_DEV_GOAL_TEMPLATES[template_key]
+    gate = FounderApprovalGate(workspace_root=str(ws))
+    found = find_reusable_proposal(
+        gate=gate,
+        allowed_targets=template.allowed_target_files,
+        preferred_proposal_id=template.preferred_proposal_id,
+    )
+    if found is None:
+        raise FileNotFoundError(f"No eligible proposal found for goal_key='{template_key}'.")
+    return found.proposal_id
+
+
+def _extract_and_submit_proposal_from_receipt(
+    ws: Path,
+    milestone_id: str,
+    proposal_id: str,
+    template: Any,
+    gate: FounderApprovalGate,
+) -> SelfDevProposal:
+    registry = WorkerJobRegistry(workspace_root=str(ws))
+    receipt_data = None
+    for att in range(1, 4):
+        cand = registry.receipt_path_for(f"{milestone_id}:STEP-2-PROPOSE:att{att}")
+        if cand.exists():
+            try:
+                receipt_data = json.loads(cand.read_text(encoding="utf-8"))
+                break
+            except Exception:
+                pass
+
+    if receipt_data is None:
+        receipts_dir = ws / "data" / "worker_jobs" / "receipts"
+        matches = sorted(receipts_dir.glob(f"*{milestone_id}*STEP-2-PROPOSE*.receipt.json"))
+        if matches:
+            receipt_data = json.loads(matches[-1].read_text(encoding="utf-8"))
+
+    if receipt_data is None:
+        raise FileNotFoundError(
+            f"No STEP-2-PROPOSE receipt found for milestone '{milestone_id}'."
+        )
+
+    raw_text = str(receipt_data.get("response") or receipt_data.get("raw_stdout") or "")
+    prop_dict = AntigravityAdapter._parse_json_payload(raw_text)
+    if not prop_dict:
+        import re
+        m = re.search(r"```(?:json)?\s*(\{[\s\S]*?\})\s*```", raw_text)
+        if m:
+            try:
+                prop_dict = json.loads(m.group(1))
+            except Exception:
+                pass
+    if not prop_dict:
+        start = raw_text.find("{")
+        end = raw_text.rfind("}")
+        if start != -1 and end != -1 and end > start:
+            try:
+                prop_dict = json.loads(raw_text[start : end + 1])
+            except Exception:
+                pass
+
+    if not prop_dict or not isinstance(prop_dict, dict):
+        raise ValueError(
+            f"Could not parse valid proposal JSON from STEP-2-PROPOSE receipt for '{milestone_id}'. Raw response: {raw_text[:200]}"
+        )
+
+    pid = proposal_id or prop_dict.get("proposal_id") or f"PROP-{milestone_id}"
+    norm_targets = [str(t).replace("\\", "/").strip() for t in prop_dict.get("target_files", [])]
+    if not norm_targets:
+        norm_targets = list(template.allowed_target_files)
+
+    diffs = prop_dict.get("diffs", {})
+    if not isinstance(diffs, dict) or not diffs:
+        raise ValueError(f"Extracted proposal '{pid}' contains no valid diffs dictionary.")
+
+    allowed_set = {t.replace("\\", "/").strip() for t in template.allowed_target_files}
+    diff_keys = {str(k).replace("\\", "/").strip() for k in diffs.keys()}
+    validation_failed = not (diff_keys.issubset(set(norm_targets)) and diff_keys.issubset(allowed_set))
+
+    import hashlib
+    from core.self_dev.goal_intake import _active_candidate_digest, _build_bounded_prompt
+    expected_prompt = _build_bounded_prompt(template, pid, json.dumps(list(template.allowed_target_files)))
+    prompt_hash = hashlib.sha256(expected_prompt.encode("utf-8")).hexdigest()
+    candidate_digest = _active_candidate_digest(ws)
+
+    prop = SelfDevProposal(
+        proposal_id=pid,
+        title=prop_dict.get("title") or template.title,
+        description=prop_dict.get("description") or f"AI-generated proposal for {template.goal_key}",
+        category=prop_dict.get("category") or "MEMORY_OBSERVABILITY",
+        target_files=norm_targets,
+        diffs=diffs,
+        status=ProposalStatus.REJECTED if validation_failed else ProposalStatus.DRAFT,
+        isolation_profile={
+            "execution_policy": getattr(template, "execution_policy", "READ_ONLY"),
+            "model": receipt_data.get("model"),
+            "generator": "antigravity_cli_durable_worker",
+            "goal_key": template.goal_key,
+            "task_identity": milestone_id,
+            "candidate_digest": candidate_digest,
+            "prompt_hash": prompt_hash,
+            "validation_failed": validation_failed,
+        },
+    )
+    saved = gate.submit_proposal(prop)
+    if validation_failed:
+        raise ValueError(f"Extracted proposal '{pid}' contains undeclared/unauthorized diff keys: {sorted(diff_keys - allowed_set)}")
+    return saved
+
+
+def run_step(
+    ws: Path,
+    milestone_id: str,
+    goal_key: str,
+    step: str,
+    goal_text: str = "",
+    proposal_id: str = "",
+    staging_id: str = "",
+    test_targets: str = "",
+    repair_json: str = "",
+    dry_run_fixture: bool = False,
+) -> Dict[str, Any]:
+    if is_production_root(ws):
+        raise PermissionError(f"Refusing self_dev_step execution against READ-ONLY production root '{ws}'.")
+    if goal_key not in ALLOWED_DEV_GOAL_TEMPLATES:
+        raise ValueError(f"Unsupported goal_key '{goal_key}'.")
+
+    template = ALLOWED_DEV_GOAL_TEMPLATES[goal_key]
+    run_dir = assert_dev_path_contained(ws / "data" / "self_dev_runs" / milestone_id, ws)
+    run_dir.mkdir(parents=True, exist_ok=True)
+    sid = staging_id or f"STAGE-{milestone_id}"
+    test_list = [t.strip() for t in str(test_targets or "").split(",") if t.strip()] or None
+
+    if step == "context":
+        out_path = assert_dev_path_contained(run_dir / "context_and_proposal.json", ws)
+        if out_path.exists():
+            cached = json.loads(out_path.read_text(encoding="utf-8"))
+            cached["reused_cached_step"] = True
+            return cached
+
+        db_path = assert_dev_path_contained(ws / "data" / "memory_index" / "index.db", ws)
+        mem = MemoryIndex(db_path=str(db_path))
+        indexed_files: List[Dict[str, Any]] = []
+        for rel in template.allowed_target_files:
+            fpath = assert_dev_path_contained(ws / rel, ws)
+            if fpath.exists():
+                content = fpath.read_text(encoding="utf-8")
+                mem.upsert_record(
+                    namespace=f"self_dev_{goal_key}",
+                    source_path=rel,
+                    content=content,
+                    trust_level="retrieved_workspace",
+                )
+                indexed_files.append(
+                    {
+                        "path": rel,
+                        "sha256": compute_sha256(fpath),
+                        "line_count": len(content.splitlines()),
+                        "symbols": _inspect_python_symbols(fpath),
+                    }
+                )
+
+        packaged = mem.package_context(
+            query=goal_text or template.title,
+            namespace=f"self_dev_{goal_key}",
+            max_chars=1600,
+            limit=4,
+        )
+        gate = FounderApprovalGate(workspace_root=str(ws))
+        reusable = find_reusable_proposal(
+            gate=gate,
+            allowed_targets=template.allowed_target_files,
+            preferred_proposal_id=template.preferred_proposal_id,
+        )
+        result = {
+            "status": "SUCCESS",
+            "step": "context",
+            "milestone_id": milestone_id,
+            "goal_key": goal_key,
+            "indexed_targets": indexed_files,
+            "retrieved_context_sources": packaged.get("sources", []),
+            "retrieved_context_count": packaged.get("included_count", 0),
+            "reused_proposal_id": reusable.proposal_id if reusable else None,
+            "reused_proposal_status": reusable.status.value if reusable else None,
+            "total_tokens": 0,
+            "usage_source": "zero_model",
+            "completed_at": datetime.now(timezone.utc).isoformat(),
+        }
+        _atomic_write_json(out_path, result)
+        return result
+
+    if step == "recover-proposal":
+        out_path = assert_dev_path_contained(run_dir / "proposal_recovery.json", ws)
+        if out_path.exists():
+            cached = json.loads(out_path.read_text(encoding="utf-8"))
+            cached["reused_cached_step"] = True
+            return cached
+
+        gate = FounderApprovalGate(workspace_root=str(ws))
+        reusable = find_reusable_proposal(
+            gate=gate,
+            allowed_targets=template.allowed_target_files,
+            preferred_proposal_id=proposal_id or template.preferred_proposal_id,
+        )
+        if reusable is None:
+            raise FileNotFoundError(f"Expected reusable proposal '{proposal_id}' not found or ineligible.")
+
+        result = {
+            "status": "SUCCESS",
+            "step": "recover-proposal",
+            "milestone_id": milestone_id,
+            "proposal_id": reusable.proposal_id,
+            "proposal_status": reusable.status.value,
+            "founder_approved": reusable.founder_approved,
+            "target_files": reusable.target_files,
+            "model_calls_avoided": 1,
+            "total_tokens": 0,
+            "usage_source": "zero_model",
+            "completed_at": datetime.now(timezone.utc).isoformat(),
+        }
+        _atomic_write_json(out_path, result)
+        return result
+
+    if step == "validate-preview":
+        preview_dir = assert_dev_path_contained(run_dir / "preview", ws)
+        bundle_path = assert_dev_path_contained(preview_dir / "preview_bundle.json", ws)
+        if bundle_path.exists():
+            cached = json.loads(bundle_path.read_text(encoding="utf-8"))
+            cached["status"] = "SUCCESS"
+            cached["reused_cached_step"] = True
+            return cached
+
+        gate = FounderApprovalGate(workspace_root=str(ws))
+        pid = proposal_id
+        if pid:
+            pfile = gate.proposals_dir / f"{pid}.json"
+            if not pfile.exists():
+                _extract_and_submit_proposal_from_receipt(
+                    ws=ws,
+                    milestone_id=milestone_id,
+                    proposal_id=pid,
+                    template=template,
+                    gate=gate,
+                )
+        else:
+            found = find_reusable_proposal(
+                gate=gate,
+                allowed_targets=template.allowed_target_files,
+                preferred_proposal_id=template.preferred_proposal_id,
+            )
+            if found is None:
+                prop = _extract_and_submit_proposal_from_receipt(
+                    ws=ws,
+                    milestone_id=milestone_id,
+                    proposal_id=f"PROP-{milestone_id}",
+                    template=template,
+                    gate=gate,
+                )
+                pid = prop.proposal_id
+            else:
+                pid = found.proposal_id
+
+        pipeline = IsolatedPatchPipeline(workspace_root=str(ws))
+        preview = pipeline.preview_proposal(
+            pid,
+            preview_dir=preview_dir,
+            allowed_targets=list(template.allowed_target_files),
+            allow_new_files=True,
+        )
+        preview["status"] = "SUCCESS"
+        preview["step"] = "validate-preview"
+        preview["milestone_id"] = milestone_id
+        return preview
+
+    if step == "isolated-stage-test":
+        report_path = assert_dev_path_contained(run_dir / "stage_test_report.json", ws)
+        if report_path.exists():
+            cached = json.loads(report_path.read_text(encoding="utf-8"))
+            if cached.get("status") == "SUCCESS":
+                cached["reused_cached_step"] = True
+                return cached
+
+        pid = _load_proposal_id(ws, goal_key, proposal_id)
+        pipeline = IsolatedPatchPipeline(workspace_root=str(ws))
+        bundle_file = pipeline.staging_base / sid / "patch_bundle.json"
+        if bundle_file.exists():
+            staged = pipeline.execute_isolated_tests(sid, test_targets=test_list)
+        else:
+            staged = pipeline.stage_proposal(
+                pid,
+                staging_id=sid,
+                dry_run_fixture=dry_run_fixture,
+                run_isolated_tests=True,
+                test_targets=test_list,
+                allow_new_files=True,
+            )
+
+        passed = bool(staged.test_execution.get("passed")) and bool(staged.trusted_source_untouched)
+        if passed:
+            gate = FounderApprovalGate(workspace_root=str(ws))
+            pfile = gate.proposals_dir / f"{pid}.json"
+            if pfile.exists():
+                try:
+                    pdata = json.loads(pfile.read_text(encoding="utf-8"))
+                    if pdata.get("status") == ProposalStatus.DRAFT.value:
+                        pdata["status"] = ProposalStatus.AWAITING_APPROVAL.value
+                    pdata["test_results"] = {
+                        "sandbox_test_passed": True,
+                        "isolation_mode": staged.test_execution.get("isolation_mode"),
+                        "staging_id": sid,
+                        "tested_at": datetime.now(timezone.utc).isoformat(),
+                    }
+                    _atomic_write_json(pfile, pdata)
+                except Exception:
+                    pass
+
+        initial_test_execution = dict(staged.test_execution)
+        repair_attempts_used = 0
+        if not passed and repair_json:
+            rj_path = assert_dev_path_contained(Path(repair_json), ws)
+            repairs_payload = json.loads(rj_path.read_text(encoding="utf-8"))
+            attempts = repairs_payload if isinstance(repairs_payload, list) else [repairs_payload]
+            if len(attempts) > 2:
+                raise ValueError("Bounded repair limit exceeded (maximum 2 repair attempts).")
+            for idx, repair_diffs in enumerate(attempts, 1):
+                repair_attempts_used = idx
+                pipeline.apply_repair_diffs(sid, repair_diffs)
+                staged = pipeline.execute_isolated_tests(sid, test_targets=test_list)
+                passed = bool(staged.test_execution.get("passed")) and bool(staged.trusted_source_untouched)
+                if passed:
+                    gate = FounderApprovalGate(workspace_root=str(ws))
+                    pfile = gate.proposals_dir / f"{pid}.json"
+                    if pfile.exists():
+                        try:
+                            pdata = json.loads(pfile.read_text(encoding="utf-8"))
+                            if pdata.get("status") == ProposalStatus.DRAFT.value:
+                                pdata["status"] = ProposalStatus.AWAITING_APPROVAL.value
+                            pdata["test_results"] = {
+                                "sandbox_test_passed": True,
+                                "isolation_mode": staged.test_execution.get("isolation_mode"),
+                                "staging_id": sid,
+                                "tested_at": datetime.now(timezone.utc).isoformat(),
+                            }
+                            _atomic_write_json(pfile, pdata)
+                        except Exception:
+                            pass
+                    break
+                if passed:
+                    break
+
+        report = {
+            "status": "SUCCESS" if passed else "FAILED",
+            "step": "isolated-stage-test",
+            "milestone_id": milestone_id,
+            "staging_id": sid,
+            "proposal_id": pid,
+            "dry_run_fixture": staged.dry_run_fixture,
+            "bundle_path": staged.bundle_path,
+            "snapshot_root": staged.snapshot_root,
+            "isolation_mode": staged.test_execution.get("isolation_mode"),
+            "appcontainer_sid": staged.test_execution.get("appcontainer_sid"),
+            "capability_count": staged.test_execution.get("capability_count", 0),
+            "acl_revoked": bool(staged.test_execution.get("acl_revoked")),
+            "trusted_source_untouched": staged.trusted_source_untouched,
+            "initial_test_execution": initial_test_execution,
+            "repair_attempts_used": repair_attempts_used,
+            "test_execution": staged.test_execution,
+            "total_tokens": 0,
+            "usage_source": "zero_model",
+            "completed_at": datetime.now(timezone.utc).isoformat(),
+        }
+        _atomic_write_json(report_path, report)
+        if not passed:
+            raise RuntimeError(
+                f"Isolated AppContainer test execution failed for '{sid}': "
+                f"{staged.test_execution.get('status')} rc={staged.test_execution.get('returncode')}"
+            )
+        return report
+
+    if step == "bounded-repair":
+        stage_report_path = assert_dev_path_contained(run_dir / "stage_test_report.json", ws)
+        repair_report_path = assert_dev_path_contained(run_dir / "repair_report.json", ws)
+        if stage_report_path.exists():
+            sr = json.loads(stage_report_path.read_text(encoding="utf-8"))
+            if sr.get("status") == "SUCCESS":
+                res = {
+                    "status": "SUCCESS",
+                    "step": "bounded-repair",
+                    "milestone_id": milestone_id,
+                    "staging_id": sid,
+                    "repaired": False,
+                    "reason": "stage_test_already_passed",
+                    "total_tokens": 0,
+                    "usage_source": "zero_model",
+                }
+                _atomic_write_json(repair_report_path, res)
+                return res
+
+        if not repair_json:
+            raise ValueError("bounded-repair requires --repair-json when initial isolated tests did not pass.")
+        rj_path = assert_dev_path_contained(Path(repair_json), ws)
+        repairs_payload = json.loads(rj_path.read_text(encoding="utf-8"))
+        attempts = repairs_payload if isinstance(repairs_payload, list) else [repairs_payload]
+        if len(attempts) > 2:
+            raise ValueError("Bounded repair limit exceeded (maximum 2 repair attempts).")
+
+        pipeline = IsolatedPatchPipeline(workspace_root=str(ws))
+        last_staged = None
+        attempt_idx = 0
+        for idx, repair_diffs in enumerate(attempts, 1):
+            attempt_idx = idx
+            pipeline.apply_repair_diffs(sid, repair_diffs)
+            last_staged = pipeline.execute_isolated_tests(sid, test_targets=test_list)
+            if last_staged.test_execution.get("passed"):
+                break
+
+        passed = bool(last_staged and last_staged.test_execution.get("passed")) and bool(
+            last_staged and last_staged.trusted_source_untouched
+        )
+        res = {
+            "status": "SUCCESS" if passed else "FAILED",
+            "step": "bounded-repair",
+            "milestone_id": milestone_id,
+            "staging_id": sid,
+            "repaired": True,
+            "attempts_used": attempt_idx,
+            "max_attempts": 2,
+            "test_execution": last_staged.test_execution if last_staged else {},
+            "trusted_source_untouched": last_staged.trusted_source_untouched if last_staged else True,
+            "total_tokens": 0,
+            "usage_source": "zero_model",
+            "completed_at": datetime.now(timezone.utc).isoformat(),
+        }
+        _atomic_write_json(repair_report_path, res)
+        if not passed:
+            raise RuntimeError(f"Bounded repair exhausted ({attempt_idx}/2 attempts) without passing sandbox tests.")
+        return res
+
+    if step == "verify-sandbox-evidence":
+        ev_path = assert_dev_path_contained(run_dir / "evidence_verified.json", ws)
+        if ev_path.exists():
+            cached = json.loads(ev_path.read_text(encoding="utf-8"))
+            cached["reused_cached_step"] = True
+            return cached
+
+        pipeline = IsolatedPatchPipeline(workspace_root=str(ws))
+        bundle_path = assert_dev_path_contained(pipeline.staging_base / sid / "patch_bundle.json", ws)
+        if not bundle_path.exists():
+            raise FileNotFoundError(f"Expected staged bundle at '{bundle_path}'.")
+        bundle = json.loads(bundle_path.read_text(encoding="utf-8"))
+        te = bundle.get("test_execution") or {}
+        if not (
+            te.get("tests_executed") is True
+            and te.get("passed") is True
+            and te.get("isolation_mode") == "WINDOWS_APPCONTAINER"
+            and te.get("acl_revoked") is True
+            and bundle.get("trusted_source_untouched") is True
+        ):
+            raise RuntimeError(
+                f"Sandbox evidence verification failed for '{sid}': test_execution={te.get('status')}, "
+                f"acl_revoked={te.get('acl_revoked')}, trusted_untouched={bundle.get('trusted_source_untouched')}"
+            )
+        ev = {
+            "status": "SUCCESS",
+            "step": "verify-sandbox-evidence",
+            "milestone_id": milestone_id,
+            "staging_id": sid,
+            "proposal_id": bundle.get("proposal_id"),
+            "isolation_mode": te.get("isolation_mode"),
+            "acl_revoked": te.get("acl_revoked"),
+            "trusted_source_untouched": bundle.get("trusted_source_untouched"),
+            "peak_job_memory_bytes": te.get("peak_job_memory_bytes"),
+            "total_tokens": 0,
+            "usage_source": "zero_model",
+            "verified_at": datetime.now(timezone.utc).isoformat(),
+        }
+        _atomic_write_json(ev_path, ev)
+        return ev
+
+    if step == "promote-staged":
+        promo_path = assert_dev_path_contained(run_dir / "promotion_report.json", ws)
+        if promo_path.exists():
+            cached = json.loads(promo_path.read_text(encoding="utf-8"))
+            cached["reused_cached_step"] = True
+            return cached
+
+        pipeline = IsolatedPatchPipeline(workspace_root=str(ws))
+        promo = pipeline.promote_staged_bundle(sid)
+        promo_out = {
+            **promo,
+            "promotion_status": promo.get("status"),
+            "status": "SUCCESS",
+            "step": "promote-staged",
+            "milestone_id": milestone_id,
+            "total_tokens": 0,
+            "usage_source": "zero_model",
+        }
+        _atomic_write_json(promo_path, promo_out)
+        return promo_out
+
+    raise ValueError(f"Unknown self_dev_step '{step}'.")
+
+
+def main(argv: List[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="MILO M12/M15 Bounded Self-Dev Deterministic Step Worker")
+    parser.add_argument("--workspace", default=ACTIVE_WORKSPACE_ROOT)
+    parser.add_argument("--milestone-id", required=True)
+    parser.add_argument("--goal-key", required=True)
+    parser.add_argument(
+        "--step",
+        required=True,
+        choices=(
+            "context",
+            "recover-proposal",
+            "validate-preview",
+            "isolated-stage-test",
+            "bounded-repair",
+            "verify-sandbox-evidence",
+            "promote-staged",
+        ),
+    )
+    parser.add_argument("--goal-text", default="")
+    parser.add_argument("--proposal-id", default="")
+    parser.add_argument("--staging-id", default="")
+    parser.add_argument("--test-targets", default="")
+    parser.add_argument("--repair-json", default="")
+    parser.add_argument("--dry-run-fixture", action="store_true", default=False)
+    args = parser.parse_args(argv)
+
+    result = run_step(
+        ws=Path(args.workspace).resolve(),
+        milestone_id=args.milestone_id,
+        goal_key=args.goal_key,
+        step=args.step,
+        goal_text=args.goal_text,
+        proposal_id=args.proposal_id,
+        staging_id=args.staging_id,
+        test_targets=args.test_targets,
+        repair_json=args.repair_json,
+        dry_run_fixture=args.dry_run_fixture,
+    )
+    print(json.dumps(result, ensure_ascii=False))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+

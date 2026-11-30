@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from ..antigravity import sanitize_text
+from ..paths import default_storage_manifest
 from .models import DecisionCategory, DecisionRecord
 
 logger = logging.getLogger("milo.context.decisions")
@@ -26,8 +27,8 @@ class DecisionNotFoundError(Exception):
 class DecisionLogger:
     """Manages append-only Architecture & Business Decision Records."""
 
-    def __init__(self, decisions_dir: str = r"E:\MILO\memory\decisions"):
-        self.decisions_dir = Path(decisions_dir)
+    def __init__(self, decisions_dir: Optional[str] = None):
+        self.decisions_dir = Path(decisions_dir or default_storage_manifest()["decisions"]).resolve()
         self.decisions_dir.mkdir(parents=True, exist_ok=True)
         self.index_path = self.decisions_dir / "index.json"
         self._ensure_index()
@@ -130,6 +131,11 @@ class DecisionLogger:
         """List summary of all decisions from the index."""
         index_data = self._read_index()
         return index_data.get("decisions", [])
+
+    def list_recent(self, limit: int = 5) -> List[Dict[str, Any]]:
+        """List the most recent N decision summaries."""
+        all_decs = self.list_decisions()
+        return all_decs[-limit:]
 
     def _read_index(self) -> Dict[str, Any]:
         try:

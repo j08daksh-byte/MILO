@@ -3,9 +3,9 @@
   "version": "1.0.0",
   "policy_name": "MILO_OPERATIONAL_POLICY",
   "workspace": {
-    "workspace_root": "E:\\MILO",
+    "workspace_root": "E:\\MILO\\dev_workspaces\\dev_M2_6",
     "allowed_roots": [
-      "E:\\MILO"
+      "E:\\MILO\\dev_workspaces\\dev_M2_6"
     ]
   },
   "execution": {
@@ -17,7 +17,7 @@
   },
   "safety": {
     "allow_paid_apis": false,
-    "max_budget_usd": 0.00,
+    "max_budget_usd": 0.0,
     "forbidden_command_patterns": [
       "\\bgit\\s+reset\\b.*?(?:^|\\s)(--hard(=[^\\s]+)?|--merge|--keep)\\b",
       "\\bgit\\s+clean\\b",
@@ -36,8 +36,25 @@
     "preserve_uncommitted_work": true
   },
   "storage": {
-    "task_store_dir": "E:\\MILO\\data\\tasks",
-    "memory_dir": "E:\\MILO\\memory"
+    "task_store_dir": "E:\\MILO\\dev_workspaces\\dev_M2_6\\data\\tasks",
+    "memory_dir": "E:\\MILO\\dev_workspaces\\dev_M2_6\\memory"
+  },
+  "notification": {
+    "policy": "FINAL_ONLY_THREE_BEEPS",
+    "sole_owner": "FinalOnlyNotifier",
+    "beep_count": 3,
+    "beep_frequency_hz": 1000,
+    "beep_duration_ms": 120,
+    "beep_interval_ms": 80,
+    "allow_intermediate_beeps": false,
+    "allow_agent_beeps": false,
+    "allow_subagent_beeps": false,
+    "write_before_beep": true,
+    "deduplication_enabled": true,
+    "windowless_only": true,
+    "authorized_conditions": [
+      "ENTIRE_MISSION_FINAL_COMPLETION",
+      "GENUINE_TERMINAL_FOUNDER_BLOCKER"
+    ]
   }
 }
-

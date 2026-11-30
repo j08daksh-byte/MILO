@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from ..context.store import ContextStore
+from ..paths import ACTIVE_WORKSPACE_ROOT
 from .models import IntrospectionReport
 
 logger = logging.getLogger("milo.self_dev.introspection")
@@ -20,7 +21,7 @@ class CodebaseIntrospector:
 
     def __init__(
         self,
-        workspace_root: str = r"E:\MILO",
+        workspace_root: str = ACTIVE_WORKSPACE_ROOT,
         context_store: Optional[ContextStore] = None,
     ):
         self.workspace_root = Path(workspace_root).resolve()

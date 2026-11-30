@@ -21,9 +21,31 @@ class ProposalStatus(str, Enum):
     ROLLED_BACK = "ROLLED_BACK"
 
 
+class ObjectiveState(str, Enum):
+    """Lifecycle states for autonomous self-development objectives."""
+    RECEIVED = "RECEIVED"
+    CONTEXT_RECONSTRUCTED = "CONTEXT_RECONSTRUCTED"
+    INTROSPECTED = "INTROSPECTED"
+    COUNCIL_DELIBERATING = "COUNCIL_DELIBERATING"
+    PLAN_APPROVED = "PLAN_APPROVED"
+    WORKSPACE_STAGED = "WORKSPACE_STAGED"
+    IMPLEMENTATION_REQUESTED = "IMPLEMENTATION_REQUESTED"
+    CLI_EXECUTION_STARTED = "CLI_EXECUTION_STARTED"
+    CLI_EXECUTION_COMPLETED = "CLI_EXECUTION_COMPLETED"
+    IMPLEMENTING = "IMPLEMENTING"  # General implementation phase
+    VERIFICATION_PERFORMED = "VERIFICATION_PERFORMED"
+    VERIFYING = "VERIFYING"  # General verification phase
+    PROPOSAL_SUBMITTED = "PROPOSAL_SUBMITTED"
+    AWAITING_FOUNDER_DECISION = "AWAITING_FOUNDER_DECISION"
+    COMPLETED = "COMPLETED"
+    FAILED = "FAILED"
+    INTERRUPTED = "INTERRUPTED"
+
+
 class IsolationMode(str, Enum):
     WORKTREE_ONLY = "WORKTREE_ONLY"               # Code-level isolation only; not an OS sandbox
     SUPERVISED_RESTRICTED = "SUPERVISED_RESTRICTED" # Worktree + filtered environment + coordinator safety
+    WINDOWS_APPCONTAINER = "WINDOWS_APPCONTAINER" # Win32 AppContainer (0 capabilities) + JobObject + ACLs
     WINDOWS_SANDBOX = "WINDOWS_SANDBOX"           # Hardware-isolated Disposable VM (.wsb)
     CONTAINER_CLOUD = "CONTAINER_CLOUD"           # Ephemeral Linux container on remote host
 
@@ -116,4 +138,54 @@ class FounderInstruction:
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
+
+
+@dataclass
+class SelfDevObjective:
+    """Represents a high-level self-development objective assigned to MILO."""
+    objective_id: str
+    title: str
+    description: str
+    category: str = "AUTONOMOUS_IMPROVEMENT"
+    constraints: List[str] = field(default_factory=list)
+    acceptance_criteria: List[str] = field(default_factory=list)
+    state: ObjectiveState = ObjectiveState.RECEIVED
+    remediation_count: int = 0
+    max_remediations: int = 3
+    workspace_path: Optional[str] = None
+    proposal_id: Optional[str] = None
+    council_task_id: Optional[str] = None
+    created_at: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
+    updated_at: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
+    error: Optional[str] = None
+    metadata: Dict[str, Any] = field(default_factory=dict)
+
+    def to_dict(self) -> Dict[str, Any]:
+        d = asdict(self)
+        d["state"] = self.state.value if isinstance(self.state, ObjectiveState) else str(self.state)
+        return d
+
+    @classmethod
+    def from_dict(cls, data: Dict[str, Any]) -> "SelfDevObjective":
+        st = data.get("state", "RECEIVED")
+        state_enum = ObjectiveState(st) if st in ObjectiveState.__members__ else ObjectiveState.RECEIVED
+        return cls(
+            objective_id=data["objective_id"],
+            title=data["title"],
+            description=data["description"],
+            category=data.get("category", "AUTONOMOUS_IMPROVEMENT"),
+            constraints=data.get("constraints", []),
+            acceptance_criteria=data.get("acceptance_criteria", []),
+            state=state_enum,
+            remediation_count=data.get("remediation_count", 0),
+            max_remediations=data.get("max_remediations", 3),
+            workspace_path=data.get("workspace_path"),
+            proposal_id=data.get("proposal_id"),
+            council_task_id=data.get("council_task_id"),
+            created_at=data.get("created_at", datetime.now(timezone.utc).isoformat()),
+            updated_at=data.get("updated_at", datetime.now(timezone.utc).isoformat()),
+            error=data.get("error"),
+            metadata=data.get("metadata", {}),
+        )
+
 
