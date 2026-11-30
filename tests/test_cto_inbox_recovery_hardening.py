@@ -664,7 +664,12 @@ def test_git_native_commit_tree_identity_and_dirty_rejection(tmp_path):
     ]:
         p = tmp_path / rel
         p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_bytes(b"{}\n" if rel.endswith(".json") else b"* text=auto eol=lf\n")
+        if rel.endswith(".json"):
+            p.write_bytes(b"{}\n")
+        elif rel.endswith(".py"):
+            p.write_bytes(b"# ok\n")
+        else:
+            p.write_bytes(b"* text=auto eol=lf\n")
     subprocess.check_call(["git", "-C", str(tmp_path), "add", "--", "."])
     subprocess.check_call(["git", "-C", str(tmp_path), "commit", "-m", "init"])
     commit_sha = subprocess.check_output(["git", "-C", str(tmp_path), "rev-parse", "HEAD"], text=True).strip()
