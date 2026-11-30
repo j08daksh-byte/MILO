@@ -729,23 +729,40 @@ def reserve_remote_pilot_budget(
     if goal_key not in ALLOWED_DEV_GOAL_TEMPLATES:
         raise PermissionError(f"Goal '{goal_key}' not in ALLOWED_DEV_GOAL_TEMPLATES")
 
-    wf_res = DevActivationWorkflow(workspace_root=ws).validate_release_candidate(
-        require_dependency_closure=(True if auth_cfg.get("require_dependency_closure") else None)
-    ).to_dict()
-    if not wf_res.get("is_valid"):
-        raise PermissionError("Active DEV candidate manifest failed integrity validation")
-    exp_cid = auth_cfg.get("authorized_candidate_id")
-    exp_sha = auth_cfg.get("authorized_manifest_sha256")
-    if not exp_cid or not isinstance(exp_sha, str) or len(exp_sha) != 64:
-        raise PermissionError("Pilot authorization lacks explicit candidate binding")
-    if wf_res.get("candidate_id") != exp_cid:
-        raise PermissionError(f"Candidate mismatch: {wf_res.get('candidate_id')} != {exp_cid}")
-    m_path = Path(str(wf_res.get("manifest_path", "")))
-    if not m_path.is_file():
-        raise PermissionError("Authorized candidate manifest missing")
-    actual_sha = hashlib.sha256(m_path.read_bytes()).hexdigest()
-    if actual_sha != exp_sha:
-        raise PermissionError(f"Manifest SHA-256 mismatch: {actual_sha} != {exp_sha}")
+    exp_commit = auth_cfg.get("authorized_commit_sha")
+    exp_tree = auth_cfg.get("authorized_tree_sha")
+    wf = DevActivationWorkflow(workspace_root=ws)
+    if exp_commit or exp_tree:
+        if not isinstance(exp_commit, str) or len(exp_commit) != 40 or not isinstance(exp_tree, str) or len(exp_tree) != 40:
+            raise PermissionError("Pilot authorization lacks valid 40-char authorized_commit_sha/authorized_tree_sha")
+        wf_res = wf.validate_git_native_baseline(
+            expected_commit_sha=exp_commit,
+            expected_tree_sha=exp_tree,
+            require_clean_worktree=True,
+            require_dependency_closure=bool(auth_cfg.get("require_dependency_closure", True)),
+        ).to_dict()
+        if not wf_res.get("is_valid"):
+            raise PermissionError(
+                f"Git-native DEV baseline failed integrity validation: {wf_res.get('mismatched_artifacts') or wf_res.get('missing_artifacts')}"
+            )
+    else:
+        wf_res = wf.validate_release_candidate(
+            require_dependency_closure=(True if auth_cfg.get("require_dependency_closure") else None)
+        ).to_dict()
+        if not wf_res.get("is_valid"):
+            raise PermissionError("Active DEV candidate manifest failed integrity validation")
+        exp_cid = auth_cfg.get("authorized_candidate_id")
+        exp_sha = auth_cfg.get("authorized_manifest_sha256")
+        if not exp_cid or not isinstance(exp_sha, str) or len(exp_sha) != 64:
+            raise PermissionError("Pilot authorization lacks explicit candidate binding")
+        if wf_res.get("candidate_id") != exp_cid:
+            raise PermissionError(f"Candidate mismatch: {wf_res.get('candidate_id')} != {exp_cid}")
+        m_path = Path(str(wf_res.get("manifest_path", "")))
+        if not m_path.is_file():
+            raise PermissionError("Authorized candidate manifest missing")
+        actual_sha = hashlib.sha256(m_path.read_bytes()).hexdigest()
+        if actual_sha != exp_sha:
+            raise PermissionError(f"Manifest SHA-256 mismatch: {actual_sha} != {exp_sha}")
 
     max_calls = auth_cfg.get("max_coding_calls")
     max_tokens = auth_cfg.get("max_aggregate_tokens")
@@ -886,6 +903,7 @@ def _reconcile_milestone_budget(
     _NO_MODEL_STEPS = frozenset({
         "STEP-1-CONTEXT",
         "STEP-3-VALIDATE-PREVIEW",
+        "STEP-4-SANDBOX-TEST",
         "STEP-4-ISOLATED-STAGE-TEST",
         "STEP-5-GOVERNANCE-REVIEW",
         "STEP-6-STAGE-ONLY",

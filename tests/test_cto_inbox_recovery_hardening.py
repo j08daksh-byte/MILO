@@ -607,3 +607,89 @@ def test_step2_prompt_handles_large_target_files_with_ast_and_key_symbols():
         assert "class MilestoneReport:" in prompt
         assert "def _build_report(" in prompt
         assert len(prompt) < 16000
+
+
+def test_step4_sandbox_test_zero_model_receipt_reconciles(tmp_path):
+    from core.self_dev.github_inbox import _reconcile_milestone_budget
+    from core.self_dev.worker_registry import WorkerJobRecord, WorkerJobRegistry, compute_receipt_sha256
+
+    res_dir = tmp_path / "data" / "github_inbox"
+    res_dir.mkdir(parents=True)
+    res_file = res_dir / "pilot_budget_reservations.json"
+    res_file.write_text(json.dumps({
+        "TASK-S4": {"goal_key": "mission_progress_telemetry", "calls": 1, "tokens": 15000, "status": "RESERVED"}
+    }), encoding="utf-8")
+
+    reg = WorkerJobRegistry(workspace_root=tmp_path)
+    j2, _ = reg.create_or_load_job(WorkerJobRecord(
+        milestone_id="MS-S4", subtask_id="STEP-2-PROPOSE", invocation_id="INV-S4-2",
+        run_nonce="N2", worker_type="agy_cli", execution_policy="SANDBOXED",
+    ))
+    r2 = reg.receipt_path_for("INV-S4-2")
+    r2.parent.mkdir(parents=True, exist_ok=True)
+    d2 = {"invocation_id": j2.invocation_id, "run_nonce": j2.run_nonce, "model": "gemini-4-hydrogen-low", "usage": {"total_tokens": 16600}}
+    d2["receipt_sha256"] = compute_receipt_sha256(d2)
+    r2.write_text(json.dumps(d2), encoding="utf-8")
+
+    j4, _ = reg.create_or_load_job(WorkerJobRecord(
+        milestone_id="MS-S4", subtask_id="STEP-4-SANDBOX-TEST", invocation_id="INV-S4-4",
+        run_nonce="N4", worker_type="subprocess_raw", execution_policy="SANDBOXED",
+    ))
+    d4 = {"invocation_id": j4.invocation_id, "run_nonce": j4.run_nonce, "model": "deterministic-subprocess", "usage": {"usage_source": "zero_model"}}
+    d4["receipt_sha256"] = compute_receipt_sha256(d4)
+    reg.receipt_path_for("INV-S4-4").write_text(json.dumps(d4), encoding="utf-8")
+
+    assert _reconcile_milestone_budget(tmp_path, "TASK-S4", "MS-S4", report=MagicMock(), exc=None) is True
+    assert "TASK-S4" not in json.loads(res_file.read_text(encoding="utf-8"))
+
+
+def test_git_native_commit_tree_identity_and_dirty_rejection(tmp_path):
+    import subprocess
+    from datetime import datetime, timedelta, timezone
+    from core.self_dev.dev_activation import DevActivationWorkflow
+
+    subprocess.check_call(["git", "init", str(tmp_path)])
+    subprocess.check_call(["git", "-C", str(tmp_path), "config", "user.email", "test@example.invalid"])
+    subprocess.check_call(["git", "-C", str(tmp_path), "config", "user.name", "MILO Test"])
+    for rel in [
+        ".gitattributes",
+        "core/__init__.py",
+        "core/self_dev/__init__.py",
+        "scripts/run_milo_supervised_worker.py",
+        "scripts/self_dev_step.py",
+        "config/github_inbox.json",
+        "config/model_routing.json",
+        "config/milo_policy.json",
+        "pytest.ini",
+    ]:
+        p = tmp_path / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(b"{}\n" if rel.endswith(".json") else b"* text=auto eol=lf\n")
+    subprocess.check_call(["git", "-C", str(tmp_path), "add", "--", "."])
+    subprocess.check_call(["git", "-C", str(tmp_path), "commit", "-m", "init"])
+    commit_sha = subprocess.check_output(["git", "-C", str(tmp_path), "rev-parse", "HEAD"], text=True).strip()
+    tree_sha = subprocess.check_output(["git", "-C", str(tmp_path), "rev-parse", "HEAD^{tree}"], text=True).strip()
+
+    wf = DevActivationWorkflow(workspace_root=tmp_path)
+    ok_res = wf.validate_git_native_baseline(expected_commit_sha=commit_sha, expected_tree_sha=tree_sha)
+    assert ok_res.is_valid is True
+
+    # External remote_pilot_authorization.json binds commit/tree SHA cleanly
+    (tmp_path / "config" / "remote_pilot_authorization.json").write_text(json.dumps({
+        "authorization_id": "PILOT-GIT",
+        "authorized_commit_sha": commit_sha,
+        "authorized_tree_sha": tree_sha,
+        "window_start": "2026-11-28T06:00:00+00:00",
+        "expires_at": (datetime.now(timezone.utc) + timedelta(hours=4)).isoformat(),
+        "max_coding_calls": 1,
+        "max_aggregate_tokens": 15000,
+        "reserved_remaining_tokens": 15000,
+    }), encoding="utf-8")
+    r_git = reserve_remote_pilot_budget(tmp_path, task_id="T-GIT-1", goal_key="mission_progress_telemetry", requested_calls=1, requested_tokens=15000)
+    assert r_git["calls"] == 1
+
+    # Dirty tracked file must fail closed
+    (tmp_path / "core" / "__init__.py").write_bytes(b"# dirty\n")
+    bad_res = wf.validate_git_native_baseline(expected_commit_sha=commit_sha, expected_tree_sha=tree_sha)
+    assert bad_res.is_valid is False
+    assert "dirty_tracked_file:core/__init__.py" in bad_res.mismatched_artifacts

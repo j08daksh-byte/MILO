@@ -187,100 +187,37 @@ class DevActivationWorkflow:
         self.workspace_root = Path(workspace_root or "E:/MILO/dev_workspaces/dev_candidate_p0").resolve()
         self.soak_file = self.workspace_root / "data" / "worker_jobs" / "soak_run_state.json"
         
-        # Prefer V8.3 / V8.2 / V8.1 / V8 Recovery Hardening candidate manifest if available, fallback to V7.7..V1
-        v8_3_dir = self.workspace_root / "release_candidates" / "RC_MILO_P3_RECOVERY_HARDENING_V8_3_20261130"
-        v8_3_manifest = v8_3_dir / "candidate_manifest.json"
-        v8_2_dir = self.workspace_root / "release_candidates" / "RC_MILO_P3_RECOVERY_HARDENING_V8_2_20261130"
-        v8_2_manifest = v8_2_dir / "candidate_manifest.json"
-        v8_1_dir = self.workspace_root / "release_candidates" / "RC_MILO_P3_RECOVERY_HARDENING_V8_1_20261130"
-        v8_1_manifest = v8_1_dir / "candidate_manifest.json"
-        v8_dir = self.workspace_root / "release_candidates" / "RC_MILO_P3_RECOVERY_HARDENING_V8_20261130"
-        v8_manifest = v8_dir / "candidate_manifest.json"
-        v7_7_dir = self.workspace_root / "release_candidates" / "RC_MILO_P3_INTEGRATED_PIPELINE_V7_20261129"
-        v7_7_manifest = v7_7_dir / "candidate_manifest.json"
-        v7_6_dir = self.workspace_root / "release_candidates" / "RC_MILO_P3_TASK_IDENTITY_V7_20261129"
-        v7_6_manifest = v7_6_dir / "candidate_manifest.json"
-        v7_5_dir = self.workspace_root / "release_candidates" / "RC_MILO_P3_CACHE_INTEGRITY_V7_20261129"
-        v7_5_manifest = v7_5_dir / "candidate_manifest.json"
-        v7_4_dir = self.workspace_root / "release_candidates" / "RC_MILO_P3_RUNTIME_ELIGIBILITY_V7_20261129"
-        v7_4_manifest = v7_4_dir / "candidate_manifest.json"
-        v7_3_dir = self.workspace_root / "release_candidates" / "RC_MILO_P3_REMOTE_PREFLIGHT_V7_20261128"
-        v7_3_manifest = v7_3_dir / "candidate_manifest.json"
-        v7_2_dir = self.workspace_root / "release_candidates" / "RC_MILO_P3_AUTODEV_REMEDIATION_V7_20261128"
-        v7_2_manifest = v7_2_dir / "candidate_manifest.json"
-        v7_1_dir = self.workspace_root / "release_candidates" / "RC_MILO_P3_GROQ_COUNCIL_V7_20261128"
-        v7_1_manifest = v7_1_dir / "candidate_manifest.json"
-        v7_dir = self.workspace_root / "release_candidates" / "RC_MILO_P3_COMPANION_OPS_V7_20261127"
-        v7_manifest = v7_dir / "candidate_manifest.json"
-        v6_dir = self.workspace_root / "release_candidates" / "RC_MILO_P3_COMPANION_V6_20261127"
-        v6_manifest = v6_dir / "candidate_manifest.json"
-        v5_dir = self.workspace_root / "release_candidates" / "RC_MILO_P2_AUTONOMOUS_OPS_V5_20261127"
-        v5_manifest = v5_dir / "candidate_manifest.json"
-        v4_dir = self.workspace_root / "release_candidates" / "RC_MILO_P2_INDEPENDENT_AI_V4_20261127"
-        v4_manifest = v4_dir / "candidate_manifest.json"
-        v3_dir = self.workspace_root / "release_candidates" / "RC_MILO_P1_COUNCIL_V3_20261127"
-        v3_manifest = v3_dir / "candidate_manifest.json"
-        v2_dir = self.workspace_root / "release_candidates" / "RC_MILO_P0_AUTONOMOUS_V2_20261127"
-        v2_manifest = v2_dir / "candidate_manifest.json"
-        p0_dir = self.workspace_root / "release_candidates" / "RC_MILO_P0_AUTONOMOUS_V1_20261126"
-        p0_manifest = p0_dir / "candidate_manifest.json"
-        if v8_3_manifest.exists():
-            self.rc_dir = v8_3_dir
-            self.manifest_file = v8_3_manifest
-        elif v8_2_manifest.exists():
-            self.rc_dir = v8_2_dir
-            self.manifest_file = v8_2_manifest
-        elif v8_1_manifest.exists():
-            self.rc_dir = v8_1_dir
-            self.manifest_file = v8_1_manifest
-        elif v8_manifest.exists():
-            self.rc_dir = v8_dir
-            self.manifest_file = v8_manifest
-        elif v7_7_manifest.exists():
-            self.rc_dir = v7_7_dir
-            self.manifest_file = v7_7_manifest
-        elif v7_6_manifest.exists():
-            self.rc_dir = v7_6_dir
-            self.manifest_file = v7_6_manifest
-        elif v7_5_manifest.exists():
-            self.rc_dir = v7_5_dir
-            self.manifest_file = v7_5_manifest
-        elif v7_4_manifest.exists():
-            self.rc_dir = v7_4_dir
-            self.manifest_file = v7_4_manifest
-        elif v7_3_manifest.exists():
-            self.rc_dir = v7_3_dir
-            self.manifest_file = v7_3_manifest
-        elif v7_2_manifest.exists():
-            self.rc_dir = v7_2_dir
-            self.manifest_file = v7_2_manifest
-        elif v7_1_manifest.exists():
-            self.rc_dir = v7_1_dir
-            self.manifest_file = v7_1_manifest
-        elif v7_manifest.exists():
-            self.rc_dir = v7_dir
-            self.manifest_file = v7_manifest
-        elif v6_manifest.exists():
-            self.rc_dir = v6_dir
-            self.manifest_file = v6_manifest
-        elif v5_manifest.exists():
-            self.rc_dir = v5_dir
-            self.manifest_file = v5_manifest
-        elif v4_manifest.exists():
-            self.rc_dir = v4_dir
-            self.manifest_file = v4_manifest
-        elif v3_manifest.exists():
-            self.rc_dir = v3_dir
-            self.manifest_file = v3_manifest
-        elif v2_manifest.exists():
-            self.rc_dir = v2_dir
-            self.manifest_file = v2_manifest
-        elif p0_manifest.exists():
-            self.rc_dir = p0_dir
-            self.manifest_file = p0_manifest
-        else:
-            self.rc_dir = self.workspace_root / "release_candidates" / "RC_MILO_UNIFIED_V1_20261125"
-            self.manifest_file = self.rc_dir / "candidate_manifest.json"
+        # Resolve active candidate manifest dynamically from external authorization or newest manifest (no hardcoded RC chain)
+        self.rc_dir = self.workspace_root / "release_candidates" / "RC_MILO_UNIFIED_V1_20261125"
+        self.manifest_file = self.rc_dir / "candidate_manifest.json"
+        auth_cfg_path = self.workspace_root / "config" / "remote_pilot_authorization.json"
+        resolved = False
+        if auth_cfg_path.is_file():
+            try:
+                ext_cid = str(json.loads(auth_cfg_path.read_text(encoding="utf-8")).get("authorized_candidate_id") or "").strip()
+                if ext_cid:
+                    cand_dir = self.workspace_root / "release_candidates" / ext_cid
+                    cand_manifest = cand_dir / "candidate_manifest.json"
+                    if cand_manifest.is_file():
+                        self.rc_dir = cand_dir
+                        self.manifest_file = cand_manifest
+                        resolved = True
+            except Exception:
+                pass
+        if not resolved:
+            rc_root = self.workspace_root / "release_candidates"
+            if rc_root.is_dir():
+                best_ts = ""
+                for cand_manifest in sorted(rc_root.glob("*/candidate_manifest.json")):
+                    try:
+                        ts = str(json.loads(cand_manifest.read_text(encoding="utf-8")).get("created_at") or "")
+                    except Exception:
+                        ts = ""
+                    if not resolved or ts >= best_ts:
+                        best_ts = ts
+                        self.rc_dir = cand_manifest.parent
+                        self.manifest_file = cand_manifest
+                        resolved = True
 
         self.activation_dir = self.workspace_root / "data" / "activation"
         self.activation_dir.mkdir(parents=True, exist_ok=True)
@@ -500,6 +437,96 @@ class DevActivationWorkflow:
                 elif (self.workspace_root / c2).is_file() and c2 not in norm_keys:
                     missing_deps.add(f"missing_dependency:{c2}")
         return sorted(missing_deps)
+
+    def validate_git_native_baseline(
+        self,
+        expected_commit_sha: Optional[str] = None,
+        expected_tree_sha: Optional[str] = None,
+        require_clean_worktree: bool = True,
+        require_dependency_closure: bool = True,
+    ) -> ManifestValidationResult:
+        """Validate DEV workspace identity using explicit externally authorized Git commit/tree SHAs."""
+        git_dir = self.workspace_root / ".git"
+        if not git_dir.exists():
+            return ManifestValidationResult(
+                candidate_id="NONE",
+                manifest_path=str(self.workspace_root),
+                total_artifacts=0,
+                matched_artifacts=0,
+                mismatched_artifacts=["missing_git_repository"],
+                missing_artifacts=[],
+                rollback_baseline_verified=False,
+                is_valid=False,
+            )
+
+        def _git(*args: str) -> str:
+            proc = subprocess.run(
+                ["git", "-C", str(self.workspace_root), *args],
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=True,
+            )
+            return proc.stdout.strip()
+
+        mismatched: List[str] = []
+        missing: List[str] = []
+        try:
+            commit_sha = _git("rev-parse", "HEAD")
+            tree_sha = _git("rev-parse", "HEAD^{tree}")
+            tracked_files = [p.replace("\\", "/") for p in _git("ls-files").splitlines() if p.strip()]
+            dirty_tracked = _git("diff", "--name-only", "HEAD").splitlines() + _git("diff", "--cached", "--name-only").splitlines()
+        except Exception as exc:
+            return ManifestValidationResult(
+                candidate_id="GIT_ERROR",
+                manifest_path=str(self.workspace_root),
+                total_artifacts=0,
+                matched_artifacts=0,
+                mismatched_artifacts=[f"git_inspection_failed:{exc}"],
+                missing_artifacts=[],
+                rollback_baseline_verified=False,
+                is_valid=False,
+            )
+
+        if expected_commit_sha and commit_sha != expected_commit_sha:
+            mismatched.append(f"commit_sha_mismatch:{commit_sha}!={expected_commit_sha}")
+        if expected_tree_sha and tree_sha != expected_tree_sha:
+            mismatched.append(f"tree_sha_mismatch:{tree_sha}!={expected_tree_sha}")
+        if require_clean_worktree and dirty_tracked:
+            for dpath in sorted(set(dirty_tracked)):
+                mismatched.append(f"dirty_tracked_file:{dpath}")
+        if not (self.workspace_root / ".gitattributes").is_file():
+            missing.append("missing_required_inventory:.gitattributes")
+        if "config/remote_pilot_authorization.json" in set(tracked_files):
+            mismatched.append("circular_auth_binding:config/remote_pilot_authorization.json")
+
+        if require_dependency_closure and tracked_files:
+            tracked_set = set(tracked_files)
+            missing.extend(self._find_missing_manifest_dependencies(tracked_set))
+            for req_rel in (
+                "core/__init__.py",
+                "core/self_dev/__init__.py",
+                "scripts/run_milo_supervised_worker.py",
+                "scripts/self_dev_step.py",
+                "config/github_inbox.json",
+                "config/model_routing.json",
+                "config/milo_policy.json",
+                "pytest.ini",
+            ):
+                if req_rel not in tracked_set:
+                    missing.append(f"missing_required_inventory:{req_rel}")
+
+        is_valid = (len(missing) == 0) and (len(mismatched) == 0) and (len(tracked_files) > 0)
+        return ManifestValidationResult(
+            candidate_id=f"git:{commit_sha}",
+            manifest_path=f"git-tree:{tree_sha}",
+            total_artifacts=len(tracked_files),
+            matched_artifacts=len(tracked_files) if is_valid else max(0, len(tracked_files) - len(mismatched)),
+            mismatched_artifacts=mismatched,
+            missing_artifacts=missing,
+            rollback_baseline_verified=bool(commit_sha),
+            is_valid=is_valid,
+        )
 
     # -------------------------------------------------------------------------
     # 3. GitHub Auth, Executor Availability & Model Quota
