@@ -91,7 +91,8 @@ def play_windowless_three_beeps(
             import ctypes
             kernel32 = ctypes.windll.kernel32
             for i in range(count):
-                kernel32.Beep(ctypes.c_uint32(frequency), ctypes.c_uint32(duration_ms))
+                if not kernel32.Beep(ctypes.c_uint32(frequency), ctypes.c_uint32(duration_ms)):
+                    return False
                 if i < count - 1:
                     time.sleep(interval_ms / 1000.0)
             return True
@@ -135,7 +136,7 @@ class FinalOnlyNotifier:
         self.inbox_path = self.attention_dir / "notification_inbox.jsonl"
         self.reports_dir = self.attention_dir / "final_reports"
         self.reports_dir.mkdir(parents=True, exist_ok=True)
-        self._sound_fn = sound_fn or play_windowless_three_beeps
+        self._sound_fn = sound_fn or (lambda: play_windowless_three_beeps(workspace_root=self.workspace_root))
 
     def _is_sound_enabled(self) -> bool:
         """Check if sound notifications are enabled in preferences."""
