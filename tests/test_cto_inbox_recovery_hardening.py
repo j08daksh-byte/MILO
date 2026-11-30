@@ -58,6 +58,7 @@ def test_ambiguous_coding_dispatch_is_not_reexecuted(tmp_path, monkeypatch):
     task = MagicMock(spec=GitHubTaskRequest)
     task.task_id = tid
     task.issue_number = 1
+    task.comment_id = 12345
     task.task_type = "coding_task"
     task.content_hash = "fixture"
     task.acknowledged_at = None
