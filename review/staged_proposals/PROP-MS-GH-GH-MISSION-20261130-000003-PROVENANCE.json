@@ -1,0 +1,37 @@
+{
+  "baseline_hashes": {
+    "core/self_dev/supervisor.py": "0851075f8204e0403c22bb612660ba2b56edd355b64050a53451a44e50d9c471",
+    "tests/test_supervisor_progress_telemetry.py": "6cd95038c6d34db0939fec8c5f923c8360775a344c0bdb109c5ed3fb0f88a2c1"
+  },
+  "candidate_id": "RC_MILO_P3_RECOVERY_HARDENING_V8_3_20261130",
+  "candidate_manifest_sha256": "132e28101340189bd925f17117242b8662b8ecf2b911ab6985f80c8a87c6e957",
+  "diff_sha256_lf": "356801b7498f00a08cd439edd2124a68e270f1fc79ac0c54e9c2122c0dec7463",
+  "milestone_id": "MS-GH-GH-MISSION-20261130-000003-MISSION_PROGRESS_TELEMETRY",
+  "post_hashes": {
+    "core/self_dev/supervisor.py": "13c7fe6feae145ace18f9b2c6bd5ec943ade18ae29704f5a454365d7bd13fc70",
+    "tests/test_supervisor_progress_telemetry.py": "c6b442f68a4eb4440a79237df92bdec0f8c641f1c7106ee744dd3d77629f9e62"
+  },
+  "proposal_id": "PROP-MS-GH-GH-MISSION-20261130-000003-MISSION_PROGRESS_TELEMETRY",
+  "sandbox_verification": {
+    "acl_revoked": true,
+    "capability_count": 0,
+    "isolation_mode": "WINDOWS_APPCONTAINER",
+    "passed": true,
+    "returncode": 0,
+    "trusted_source_untouched": true
+  },
+  "semantic_review": {
+    "control_room_or_bridge_serialization_wired": false,
+    "dataclass_fields_added": true,
+    "finding": "Fields and literal unit tests pass in AppContainer, but AutonomousDevSupervisor._build_report()/run_milestone() and Control Room do not yet populate or serialize elapsed_seconds/step_durations at runtime; requires follow-up before promotion.",
+    "runtime_population_in_supervisor_build_report": false,
+    "semantic_tests_added": true
+  },
+  "staging_diff_bundle_sha256": "1f3c56347d0f12f291bb978a5102f70a961a4f00fee2ddb148f0e29e8e0c52f9",
+  "staging_id": "STAGE-MS-GH-GH-MISSION-20261130-000003-MISSION_PROGRESS_TELEMETRY",
+  "status": "AWAITING_APPROVAL_NOT_APPLIED",
+  "target_files": [
+    "core/self_dev/supervisor.py",
+    "tests/test_supervisor_progress_telemetry.py"
+  ]
+}
