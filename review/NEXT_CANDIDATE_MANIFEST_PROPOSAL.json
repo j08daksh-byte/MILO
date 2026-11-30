@@ -394,7 +394,7 @@
     },
     "core/self_dev/goal_intake.py": {
       "byte_size": 48584,
-      "sha256": "ae9f9dd70acf930745d36828c0e80883ee8af596d01bccdeb7ec90be9107e015"
+      "sha256": "12dbe3919209049252d196994c1dab6cf6c357aafbd3dc9463e7b55c5a240d46"
     },
     "core/self_dev/introspection.py": {
       "byte_size": 3357,
@@ -731,7 +731,7 @@
   },
   "campaign_id": "MILO-CTO-RECOVERY-HARDENING-20261130",
   "candidate_id": "RC_MILO_P3_RECOVERY_HARDENING_V8_3_20261130",
-  "created_at": "2026-11-30T18:05:14.456457+00:00",
+  "created_at": "2026-11-30T18:05:49.739110+00:00",
   "parent_manifest_reference": {
     "parent_candidate_id": "RC_MILO_P3_RECOVERY_HARDENING_V8_2_20261130",
     "parent_manifest_sha256": "5ccabb6e6b78e8b10cc87dc275220af00548c85ab2f71290098e98f167d83e95"

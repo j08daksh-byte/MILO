@@ -355,7 +355,7 @@ def _extract_bounded_python_blocks(source: str, keywords: Sequence[str], max_cha
 def _build_target_source_context(
     workspace_root: Optional[Path],
     template: AllowedDevGoalTemplate,
-    max_total_chars: int = 8000,
+    max_total_chars: int = 9500,
 ) -> str:
     """Build bounded, whitespace-preserving source context and baseline SHA256s for allowlisted targets ONLY."""
     if workspace_root is None:
