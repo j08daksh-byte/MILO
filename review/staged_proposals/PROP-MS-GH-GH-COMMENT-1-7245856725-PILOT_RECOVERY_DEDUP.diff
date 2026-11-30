@@ -1,0 +1,108 @@
+# Sanitized Review-Only Diff Artifact (NOT APPLIED to DEV or production)
+# Proposal ID: PROP-MS-GH-GH-COMMENT-1-7245856725-PILOT_RECOVERY_DEDUP
+# Source Proposal SHA256: 45240caee6dfb7ec6671d5286f095f101c2799cdf4d972cd1b4dcd367a416138
+# Status in DEV: AWAITING_APPROVAL
+# Created At: 2026-11-28T21:13:53.864656+00:00
+# Target Files: core/self_dev/restart_dedup_journal.py, tests/test_restart_dedup_journal.py
+# Sandbox Replay Verification: STAGE-REPLAY-7245856725-ACCEPTANCE (WINDOWS_APPCONTAINER, 1 passed in 0.78s)
+
+### Target: core/self_dev/restart_dedup_journal.py
+from __future__ import annotations
+
+import json
+import os
+import tempfile
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Dict, Any
+
+
+class RestartDedupJournal:
+    """Restart-safe task deduplication and recovery journal using atomic JSON persistence."""
+
+    def __init__(self, journal_path: Path) -> None:
+        self.journal_path = Path(journal_path)
+        self._tasks: Dict[str, Dict[str, Any]] = {}
+        self._load()
+
+    def _load(self) -> None:
+        if not self.journal_path.exists():
+            self._tasks = {}
+            return
+        try:
+            raw = self.journal_path.read_text(encoding="utf-8")
+            data = json.loads(raw) if raw.strip() else {}
+            if isinstance(data, dict) and isinstance(data.get("tasks"), dict):
+                self._tasks = dict(data["tasks"])
+            else:
+                self._tasks = {}
+        except (OSError, json.JSONDecodeError):
+            self._tasks = {}
+
+    def _persist(self) -> None:
+        self.journal_path.parent.mkdir(parents=True, exist_ok=True)
+        payload = {"tasks": self._tasks}
+        fd, tmp_name = tempfile.mkstemp(
+            dir=str(self.journal_path.parent),
+            prefix="." + self.journal_path.name + ".",
+            suffix=".tmp",
+        )
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(payload, f, indent=2, sort_keys=True)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp_name, self.journal_path)
+        except Exception:
+            if os.path.exists(tmp_name):
+                try:
+                    os.unlink(tmp_name)
+                except OSError:
+                    pass
+            raise
+
+    def claim_task(self, task_id: str) -> bool:
+        """Claim a task_id if not already recorded. Returns True if claimed, False otherwise."""
+        if task_id in self._tasks:
+            return False
+        self._tasks[task_id] = {
+            "status": "CLAIMED",
+            "updated_at": datetime.now(timezone.utc).isoformat(),
+        }
+        self._persist()
+        return True
+
+    def mark_completed(self, task_id: str, status: str = "COMPLETED") -> None:
+        """Mark a task_id with a completion status and persist."""
+        self._tasks[task_id] = {
+            "status": status,
+            "updated_at": datetime.now(timezone.utc).isoformat(),
+        }
+        self._persist()
+
+    def is_processed(self, task_id: str) -> bool:
+        """Return True if task_id is recorded in the journal."""
+        return task_id in self._tasks
+
+### Target: tests/test_restart_dedup_journal.py
+from pathlib import Path
+
+from core.self_dev.restart_dedup_journal import RestartDedupJournal
+
+
+def test_restart_dedup_journal_persistence(tmp_path: Path) -> None:
+    journal_file = tmp_path / "dedup_journal.json"
+
+    journal1 = RestartDedupJournal(journal_file)
+    assert journal1.is_processed("task-1") is False
+    assert journal1.claim_task("task-1") is True
+    assert journal1.claim_task("task-1") is False
+    assert journal1.is_processed("task-1") is True
+
+    journal1.mark_completed("task-1", status="COMPLETED")
+
+    # Simulate process restart by instantiating a new journal on the same path
+    journal2 = RestartDedupJournal(journal_file)
+    assert journal2.is_processed("task-1") is True
+    assert journal2.claim_task("task-1") is False
+    assert journal2.claim_task("task-2") is True

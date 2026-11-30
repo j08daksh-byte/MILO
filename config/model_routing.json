@@ -1,7 +1,19 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
-  "version": "1.0.0",
+  "version": "2.0.0",
   "policy_name": "CFO_MILO_MODEL_ROUTING_POLICY",
+  "migration_note": "Migrated to post-2026-11-30 Antigravity CLI supported models (Gemini 4 Hydrogen family).",
+  "deprecated_models_nov30_2026": [
+    "gemini-3.8-flash-low",
+    "gemini-3.8-flash-medium",
+    "gemini-3.8-flash-high",
+    "gemini-4-argon",
+    "claude-sonnet-4-6",
+    "claude-sonnet-thinking",
+    "claude-opus-4-6-thinking",
+    "claude-opus-thinking",
+    "gpt-oss-120b-medium"
+  ],
   "budget_and_permissions": {
     "auto_spend_api_money": false,
     "require_permission_for_paid_tier": true,
@@ -23,9 +35,10 @@
   },
   "tiers": {
     "tier_1_default": {
-      "model_id": "gemini-3.8-flash-medium",
-      "display_name": "Gemini 3.8 Flash (Medium)",
-      "role": "Default execution engine",
+      "model_id": "gemini-4-hydrogen-medium",
+      "low_effort_model_id": "gemini-4-hydrogen-low",
+      "display_name": "Gemini 4 Hydrogen (Medium)",
+      "role": "Default routine engineering execution engine",
       "use_cases": [
         "research",
         "repository inspection",
@@ -37,21 +50,21 @@
       "cost_tier": "standard/free/default"
     },
     "tier_2_advanced_reasoning": {
-      "model_id": "claude-sonnet-thinking",
-      "display_name": "Claude Sonnet Thinking",
+      "model_id": "gemini-4-hydrogen-high",
+      "display_name": "Gemini 4 Hydrogen (High)",
       "role": "Escalation & high-complexity reasoning",
       "escalation_conditions": [
         "difficult architecture",
         "multi-file debugging",
         "important code review",
-        "complex reasoning where Gemini failed",
+        "complex reasoning where Medium failed",
         "high residual uncertainty"
       ],
       "cost_tier": "elevated"
     },
     "tier_3_critical_escalation": {
-      "model_id": "claude-opus-thinking",
-      "display_name": "Claude Opus Thinking",
+      "model_id": "gemini-4-hydrogen-xhigh",
+      "display_name": "Gemini 4 Hydrogen (XHigh)",
       "role": "Last-resort critical escalation",
       "escalation_conditions": [
         "exceptional unresolved problems",
@@ -66,8 +79,9 @@
       "cost_tier": "maximum"
     },
     "independent_reviewer_fallback": {
-      "model_id": "gpt-oss-120b-medium",
-      "display_name": "GPT-OSS 120B Medium",
+      "model_id": "gemini-4-hydrogen-high",
+      "fallback_model_id": "gemini-4-hydrogen-xhigh",
+      "display_name": "Gemini 4 Hydrogen (High)",
       "role": "Independent reviewer & fallback",
       "use_cases": [
         "alternative independent code review",
@@ -87,4 +101,3 @@
     ]
   }
 }
-

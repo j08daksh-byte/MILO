@@ -1,0 +1,72 @@
+{
+  "policy_id": "MILO_GROQ_FREE_TIER_SECURITY_POLICY",
+  "version": "1.2.0",
+  "prior_policy_version": "1.1.0",
+  "prior_policy_archive": "config/groq_free_tier_policy_v1_1_0.json",
+  "policy_amendment": "Evidence-based zero-cost eligibility gate replacing mandatory payment-method-absence proof, per founder-approved 2026-11-28 amendment.",
+  "provider": "groq",
+  "base_url": "https://api.groq.com/openai/v1",
+  "default_model": "openai/gpt-oss-120b",
+  "allowlisted_models": [
+    "openai/gpt-oss-120b",
+    "openai/gpt-oss-20b",
+    "qwen/qwen3.8-27b"
+  ],
+  "enterprise_only_excluded_models": [
+    "llama-3.3-70b-versatile"
+  ],
+  "free_tier_rate_limits": {
+    "scope": "organization",
+    "rpm": 30,
+    "tpm": 8000,
+    "rpd": 1000,
+    "tpd": 200000,
+    "cached_tokens_excluded": true
+  },
+  "conservative_operational_ceilings": {
+    "rpm": 24,
+    "tpm": 6400,
+    "rpd": 800,
+    "tpd": 160000,
+    "headroom_reserve_ratio": 0.20
+  },
+  "privacy_and_billing_controls": {
+    "zero_data_retention": true,
+    "zdr_verified_from_founder_console": true,
+    "no_training_on_customer_data": true,
+    "payment_method_status": "UNVERIFIED",
+    "payment_method_verified_absent": false,
+    "no_automatic_paid_fallback": true,
+    "no_subscription_upgrade": true,
+    "configured_budget_limit_usd": 0.00,
+    "require_explicit_founder_authorization": true
+  },
+  "zero_cost_eligibility_evidence": {
+    "free_plan_verified": true,
+    "no_active_paid_subscription": true,
+    "developer_upgrades_temporarily_unavailable": true,
+    "model_free_tier_entitlement_verified": true,
+    "provider_billing_behavior_verified": true,
+    "zdr_enabled_verified": true,
+    "explicit_founder_authorization": true,
+    "evidence_verified_at": "2026-11-28T01:07:53+05:30",
+    "evidence_max_age_hours": 168,
+    "references": [
+      "https://console.groq.com/docs/billing-faqs",
+      "https://console.groq.com/docs/spend-limits",
+      "https://console.groq.com/docs/rate-limits",
+      "https://community.groq.com/t/free-tier/419"
+    ]
+  },
+  "outbound_data_restrictions": {
+    "allow_credentials": false,
+    "allow_personal_vault_pii": false,
+    "allow_unauthorized_source_code": false,
+    "allowed_review_payload_types": [
+      "synthetic_non_sensitive",
+      "sanitized_architecture_summary",
+      "redacted_test_diff"
+    ]
+  },
+  "credential_env_var": "GROQ_API_KEY"
+}

@@ -1,0 +1,40 @@
+{
+  "campaign_id": "AUTODEV-COMPANION-V6-20261127",
+  "status": "PREPARED_AWAITING_FOUNDER_AUTHORIZATION",
+  "created_at": "2026-11-27T15:55:00+00:00",
+  "boundaries": {
+    "max_duration_hours": 24,
+    "max_objectives": 4,
+    "max_retries_per_objective": 2,
+    "max_spend_usd": 0.0,
+    "production_access": "NONE_READ_ONLY",
+    "governance_immutable": true,
+    "sandbox_isolation": "WINDOWS_APPCONTAINER_OFFLINE"
+  },
+  "objectives": [
+    {
+      "objective_id": "AUTODEV-OBJ-017",
+      "title": "Daily Habit & Deep-Work Streak Tracker",
+      "target_files": ["core/assistant/daily_habit_tracker.py"],
+      "test_files": ["tests/test_daily_habit_tracker.py"]
+    },
+    {
+      "objective_id": "AUTODEV-OBJ-018",
+      "title": "Local Personal Knowledge & Note Search Vault",
+      "target_files": ["core/assistant/personal_knowledge_vault.py"],
+      "test_files": ["tests/test_personal_knowledge_vault.py"]
+    },
+    {
+      "objective_id": "AUTODEV-OBJ-019",
+      "title": "Founder Decision & Outcome Retrospective Journal",
+      "target_files": ["core/assistant/decision_journal.py"],
+      "test_files": ["tests/test_decision_journal.py"]
+    },
+    {
+      "objective_id": "AUTODEV-OBJ-020",
+      "title": "Unified Morning & Evening Companion Digest Builder",
+      "target_files": ["core/assistant/companion_digest_builder.py"],
+      "test_files": ["tests/test_companion_digest_builder.py"]
+    }
+  ]
+}

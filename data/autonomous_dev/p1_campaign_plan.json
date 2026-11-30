@@ -1,0 +1,58 @@
+{
+  "version": "1.0.0",
+  "campaign_id": "AUTODEV-BOUNDED-CAMPAIGN-V3-20261127",
+  "candidate_id": "RC_MILO_P1_COUNCIL_V3_20261127",
+  "created_at": "2026-11-27T04:21:00+00:00",
+  "executed": false,
+  "authorized": false,
+  "status": "PREPARED_AWAITING_FOUNDER_AUTHORIZATION",
+  "max_objectives": 4,
+  "start_objective_id": "AUTODEV-OBJ-005",
+  "objectives": [
+    {
+      "objective_id": "AUTODEV-OBJ-005",
+      "title": "Multi-Model Dialectic Review & Consensus Synthesizer",
+      "target_files": ["core/council/dialectic_synthesizer.py"],
+      "test_files": ["tests/test_dialectic_synthesizer.py"],
+      "status": "PENDING",
+      "dependency": "AUTODEV-OBJ-004"
+    },
+    {
+      "objective_id": "AUTODEV-OBJ-006",
+      "title": "Role-Based Council Orchestrator & Single-vs-Multi Escalator",
+      "target_files": ["core/council/role_orchestrator.py"],
+      "test_files": ["tests/test_role_orchestrator.py"],
+      "status": "PENDING",
+      "dependency": "AUTODEV-OBJ-005"
+    },
+    {
+      "objective_id": "AUTODEV-OBJ-007",
+      "title": "Redundant-Call Cache & Free-Tier Quota Guard",
+      "target_files": ["core/economy/call_deduplicator.py"],
+      "test_files": ["tests/test_call_deduplicator.py"],
+      "status": "PENDING",
+      "dependency": "AUTODEV-OBJ-006"
+    },
+    {
+      "objective_id": "AUTODEV-OBJ-008",
+      "title": "Council Institutional Memory Bridge",
+      "target_files": ["core/intelligence/council_memory_bridge.py"],
+      "test_files": ["tests/test_council_memory_bridge.py"],
+      "status": "PENDING",
+      "dependency": "AUTODEV-OBJ-007"
+    }
+  ],
+  "financial_controls": {
+    "max_spend_usd": 0.0,
+    "free_tier_only": true,
+    "fail_closed_on_quota_exhaustion": true
+  },
+  "governance_constraints": {
+    "governance_immutability_enforced": true,
+    "permitted_action": "CAMPAIGN_ACTIVATION",
+    "cryptographic_binding_required": true,
+    "nonce_replay_protection": true,
+    "ttl_hours": 24,
+    "governance_modification_blocked": true
+  }
+}

@@ -1,0 +1,364 @@
+"""
+MILO Final-Only Notification System.
+
+Provides a single local, MILO-owned audible and durable notification mechanism
+strictly enforcing the final-only three-beep policy:
+
+Invariants:
+1. NO BEEPS during intermediate steps, tests, retries, polling, or individual milestones.
+2. EXACTLY THREE BEEPS once after an entire assigned mission reaches verified completion.
+3. EXACTLY THREE BEEPS once for an unavoidable critical blocker requiring founder intervention.
+4. WRITE-BEFORE-BEEP: The complete final report / blocker evidence is durably persisted
+   and fsynced to disk BEFORE audio emission is attempted.
+5. DEDUPLICATION: Played alert keys are durably tracked in data/attention/audio_alert_state.json
+   to guarantee zero duplicate beeps across restarts, repeated receipts, or multiple agents.
+6. ZERO POPUPS: Emits audio purely via in-process Win32 API calls (winsound.Beep / kernel32.Beep);
+   never spawns PowerShell, CMD, or console windows.
+7. SOUND ON/OFF COMPLIANCE: If sound is disabled in preferences (e.g. during soak tests),
+   no audio is played, but durable records are safely persisted.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+import os
+import sys
+import tempfile
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Callable, Dict, Optional, Tuple
+
+logger = logging.getLogger("milo.self_dev.final_only_notifier")
+
+BEEP_COUNT = 3
+BEEP_FREQUENCY_HZ = 1000
+BEEP_DURATION_MS = 120
+BEEP_INTERVAL_MS = 80
+
+
+def _atomic_write_json(target: Path, payload: Dict[str, Any]) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=target.parent, prefix=f".{target.stem}_", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(payload, f, indent=2, ensure_ascii=False)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, target)
+    except Exception:
+        if os.path.exists(tmp):
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+        raise
+
+
+def play_windowless_three_beeps(
+    frequency: int = BEEP_FREQUENCY_HZ,
+    duration_ms: int = BEEP_DURATION_MS,
+    interval_ms: int = BEEP_INTERVAL_MS,
+    count: int = BEEP_COUNT,
+    workspace_root: Optional[Path] = None,
+) -> bool:
+    """
+    Play exactly `count` short audible beeps synchronously using purely in-process Win32 APIs.
+    Guaranteed zero console popups, zero CMD windows, zero PowerShell invocations.
+    STRICT SOAK REQUIREMENT: Hard-muted if soak active or MILO_SOUND_ENABLED != 1.
+    """
+    from .master_audio_gate import MasterAudioGate
+    if not MasterAudioGate.is_audio_allowed(workspace_root):
+        logger.debug("play_windowless_three_beeps suppressed by MasterAudioGate (sound OFF / soak active).")
+        return False
+
+    if sys.platform == "win32":
+        # Method 1: Python standard library winsound
+        try:
+            import winsound
+            for i in range(count):
+                winsound.Beep(frequency, duration_ms)
+                if i < count - 1:
+                    time.sleep(interval_ms / 1000.0)
+            return True
+        except Exception as ws_err:
+            logger.debug(f"winsound.Beep failed, trying kernel32 fallback: {ws_err}")
+
+        # Method 2: Direct Win32 kernel32.Beep via ctypes
+        try:
+            import ctypes
+            kernel32 = ctypes.windll.kernel32
+            for i in range(count):
+                kernel32.Beep(ctypes.c_uint32(frequency), ctypes.c_uint32(duration_ms))
+                if i < count - 1:
+                    time.sleep(interval_ms / 1000.0)
+            return True
+        except Exception as ct_err:
+            logger.debug(f"ctypes kernel32.Beep failed: {ct_err}")
+
+    # Fallback on POSIX/other
+    try:
+        for i in range(count):
+            sys.stdout.write("\a")
+            sys.stdout.flush()
+            if i < count - 1:
+                time.sleep(interval_ms / 1000.0)
+        return True
+    except Exception:
+        return False
+
+
+class FinalOnlyNotifier:
+    """
+    MILO-owned final-only notification manager.
+    Enforces Write-Before-Beep, decision-level deduplication, and windowless execution.
+    """
+
+    def __init__(
+        self,
+        workspace_root: Optional[Path] = None,
+        sound_fn: Optional[Callable[[], bool]] = None,
+    ):
+        try:
+            from core.paths import ACTIVE_WORKSPACE_ROOT
+            default_ws = Path(ACTIVE_WORKSPACE_ROOT).resolve()
+        except Exception:
+            default_ws = Path.cwd().resolve()
+
+        self.workspace_root = Path(workspace_root).resolve() if workspace_root else default_ws
+        self.attention_dir = self.workspace_root / "data" / "attention"
+        self.attention_dir.mkdir(parents=True, exist_ok=True)
+        self.state_path = self.attention_dir / "audio_alert_state.json"
+        self.lock_path = self.state_path.with_suffix(".lock")
+        self.inbox_path = self.attention_dir / "notification_inbox.jsonl"
+        self.reports_dir = self.attention_dir / "final_reports"
+        self.reports_dir.mkdir(parents=True, exist_ok=True)
+        self._sound_fn = sound_fn or play_windowless_three_beeps
+
+    def _is_sound_enabled(self) -> bool:
+        """Check if sound notifications are enabled in preferences."""
+        try:
+            from .audio_notifier import is_sound_enabled
+            return is_sound_enabled(self.workspace_root)
+        except Exception:
+            return False
+
+    def _load_state(self) -> Dict[str, Any]:
+        if not self.state_path.exists():
+            return {"updated_at": datetime.now(timezone.utc).isoformat(), "alerts": {}}
+        try:
+            data = json.loads(self.state_path.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return data
+        except Exception:
+            pass
+        return {"updated_at": datetime.now(timezone.utc).isoformat(), "alerts": {}}
+
+    def _save_state(self, state: Dict[str, Any]) -> None:
+        from .gate import cross_process_file_lock
+        state["updated_at"] = datetime.now(timezone.utc).isoformat()
+        with cross_process_file_lock(self.lock_path):
+            _atomic_write_json(self.state_path, state)
+
+    def is_decision_alerted(self, decision_key: str) -> bool:
+        """Return True if an audible alert was already played for this decision key."""
+        from .gate import cross_process_file_lock
+        with cross_process_file_lock(self.lock_path):
+            state = self._load_state()
+            return decision_key in state.get("alerts", {})
+
+    def notify_mission_completed(
+        self,
+        mission_id: str,
+        final_report: Dict[str, Any],
+        force_sound: bool = False,
+        is_terminal_mission: bool = True,
+    ) -> Tuple[bool, str, Dict[str, Any]]:
+        """
+        Record verified mission completion and emit exactly ONE 3-beep sequence.
+
+        Enforces Write-Before-Beep:
+        1. Final report is written to disk at `data/attention/final_reports/{mission_id}.json`.
+        2. Inbox record is appended to `data/attention/notification_inbox.jsonl` with fsync.
+        3. If sound enabled and not previously alerted, plays exactly 3 beeps.
+        4. State is durably recorded in `audio_alert_state.json`.
+
+        Returns: (sound_played_bool, status_reason, record_dict)
+        """
+        clean_mission_id = str(mission_id).strip()
+        decision_key = f"{clean_mission_id}:FINAL_COMPLETION"
+
+        # Check deduplication
+        if self.is_decision_alerted(decision_key):
+            logger.info(f"Final completion for mission '{clean_mission_id}' already alerted. Silencing duplicate.")
+            return False, f"already_alerted:{decision_key}", {}
+
+        now_iso = datetime.now(timezone.utc).isoformat()
+
+        # Step 1: Durably persist complete final report to disk BEFORE audio
+        report_file = self.reports_dir / f"{clean_mission_id}_final_report.json"
+        _atomic_write_json(report_file, {
+            "mission_id": clean_mission_id,
+            "status": "COMPLETED",
+            "completed_at": now_iso,
+            "report": final_report,
+        })
+
+        # Step 2: Durably append to notification inbox with cross-process lock and fsync
+        item_id = f"ATTN-COMPLETED-{clean_mission_id}"
+        record = {
+            "notification_id": f"NOTIF-{hashlib.sha256(f'{item_id}:{now_iso}'.encode('utf-8')).hexdigest()[:12]}",
+            "item_id": item_id,
+            "dedup_key": decision_key,
+            "category": "MILESTONE_COMPLETED",
+            "severity": "INFO",
+            "milestone_id": clean_mission_id,
+            "subtask_id": None,
+            "reason": f"Entire assigned mission '{clean_mission_id}' reached verified completion.",
+            "required_action": "Review final deliverable and execution report.",
+            "evidence_path": str(report_file),
+            "channel": "final_only_notifier",
+            "audio_alert_triggered": True,
+            "created_at": now_iso,
+        }
+
+        from .gate import cross_process_file_lock
+        inbox_lock = self.inbox_path.with_suffix(".lock")
+        with cross_process_file_lock(inbox_lock):
+            with open(self.inbox_path, "a", encoding="utf-8") as f:
+                f.write(json.dumps(record, ensure_ascii=False) + "\n")
+                f.flush()
+                os.fsync(f.fileno())
+
+        # Step 3: Emit exactly three beeps ONLY at terminal mission boundary when sound is enabled
+        sound_played = False
+        reason = "durable_write_only"
+        suppress_intermediate = (not is_terminal_mission) or (
+            os.environ.get("MILO_SUPPRESS_INTERMEDIATE_AUDIO", "").strip() == "1"
+        )
+        should_play = (not suppress_intermediate) and (force_sound or self._is_sound_enabled())
+
+        if suppress_intermediate:
+            reason = "intermediate_mission_audio_suppressed"
+            record["audio_alert_triggered"] = False
+        elif should_play:
+            try:
+                sound_played = bool(self._sound_fn())
+                reason = "three_beeps_played" if sound_played else "sound_fn_returned_false"
+            except Exception as snd_err:
+                logger.warning(f"Error during audio beep playback: {snd_err}")
+                reason = f"sound_error:{snd_err}"
+        else:
+            reason = "sound_disabled_in_preferences"
+
+        # Step 4: Persist alert state so restarts or multiple agents never repeat audio
+        state = self._load_state()
+        state.setdefault("alerts", {})[decision_key] = {
+            "mission_id": clean_mission_id,
+            "actionable_state": "FINAL_COMPLETION",
+            "played_at": now_iso,
+            "play_count": 1 if sound_played else 0,
+            "sound_played": sound_played,
+            "report_file": str(report_file),
+        }
+        self._save_state(state)
+
+        return sound_played, reason, record
+
+    def notify_founder_blocker(
+        self,
+        mission_id: str,
+        blocker_reason: str,
+        required_action: str,
+        evidence_path: str = "",
+        force_sound: bool = False,
+    ) -> Tuple[bool, str, Dict[str, Any]]:
+        """
+        Record an unavoidable critical blocker requiring founder intervention and emit exactly ONE 3-beep sequence.
+
+        Enforces Write-Before-Beep:
+        1. Durable record appended and fsynced to `notification_inbox.jsonl`.
+        2. If sound enabled and not previously alerted, plays exactly 3 beeps.
+        3. State is durably recorded in `audio_alert_state.json`.
+
+        Returns: (sound_played_bool, status_reason, record_dict)
+        """
+        clean_mission_id = str(mission_id).strip()
+        decision_key = f"{clean_mission_id}:CRITICAL_BLOCKER"
+
+        if self.is_decision_alerted(decision_key):
+            logger.info(f"Critical blocker for mission '{clean_mission_id}' already alerted. Silencing duplicate.")
+            return False, f"already_alerted:{decision_key}", {}
+
+        now_iso = datetime.now(timezone.utc).isoformat()
+        item_id = f"ATTN-BLOCKER-{clean_mission_id}"
+        record = {
+            "notification_id": f"NOTIF-{hashlib.sha256(f'{item_id}:{now_iso}'.encode('utf-8')).hexdigest()[:12]}",
+            "item_id": item_id,
+            "dedup_key": decision_key,
+            "category": "TASK_BLOCKED",
+            "severity": "CRITICAL",
+            "milestone_id": clean_mission_id,
+            "subtask_id": None,
+            "reason": blocker_reason,
+            "required_action": required_action,
+            "evidence_path": evidence_path,
+            "channel": "final_only_notifier",
+            "audio_alert_triggered": True,
+            "created_at": now_iso,
+        }
+
+        from .gate import cross_process_file_lock
+        inbox_lock = self.inbox_path.with_suffix(".lock")
+        with cross_process_file_lock(inbox_lock):
+            with open(self.inbox_path, "a", encoding="utf-8") as f:
+                f.write(json.dumps(record, ensure_ascii=False) + "\n")
+                f.flush()
+                os.fsync(f.fileno())
+
+        sound_played = False
+        should_play = force_sound or self._is_sound_enabled()
+        if should_play:
+            try:
+                sound_played = bool(self._sound_fn())
+                reason = "three_beeps_played" if sound_played else "sound_fn_returned_false"
+            except Exception as snd_err:
+                logger.warning(f"Error during audio blocker playback: {snd_err}")
+                reason = f"sound_error:{snd_err}"
+        else:
+            reason = "sound_disabled_in_preferences"
+
+        state = self._load_state()
+        state.setdefault("alerts", {})[decision_key] = {
+            "mission_id": clean_mission_id,
+            "actionable_state": "CRITICAL_BLOCKER",
+            "played_at": now_iso,
+            "play_count": 1 if sound_played else 0,
+            "sound_played": sound_played,
+            "reason": blocker_reason,
+        }
+        self._save_state(state)
+
+        return sound_played, reason, record
+
+    def notify_intermediate_step(self, milestone_id: str, step_name: str) -> Tuple[bool, str]:
+        """
+        Intermediate milestones, subtasks, and test steps are STRICTLY SILENCED.
+        Always returns (False, 'silenced_intermediate_step') with zero audio.
+        """
+        logger.debug(f"Intermediate step '{step_name}' of '{milestone_id}' silenced.")
+        return False, "silenced_intermediate_step"
+
+    def notify_retry(self, milestone_id: str, attempt: int, error: str) -> Tuple[bool, str]:
+        """
+        Retryable failures are STRICTLY SILENCED.
+        Always returns (False, 'silenced_retry') with zero audio.
+        """
+        logger.debug(f"Retry attempt {attempt} for '{milestone_id}' silenced: {error}")
+        return False, "silenced_retry"
+
+    def notify_polling_cycle(self) -> Tuple[bool, str]:
+        """Routine polling cycles are STRICTLY SILENCED."""
+        return False, "silenced_polling_cycle"

@@ -1,0 +1,40 @@
+{
+  "campaign_id": "AUTODEV-COMPANION-OPS-V7-20261127",
+  "status": "PREPARED_AWAITING_FOUNDER_AUTHORIZATION",
+  "created_at": "2026-11-27T16:25:00+00:00",
+  "boundaries": {
+    "max_duration_hours": 24,
+    "max_objectives": 4,
+    "max_retries_per_objective": 2,
+    "max_spend_usd": 0.0,
+    "production_access": "NONE_READ_ONLY",
+    "governance_immutable": true,
+    "sandbox_isolation": "WINDOWS_APPCONTAINER_OFFLINE"
+  },
+  "objectives": [
+    {
+      "objective_id": "AUTODEV-OBJ-021",
+      "title": "Adaptive Study & Spaced-Repetition Planner",
+      "target_files": ["core/assistant/study_session_planner.py"],
+      "test_files": ["tests/test_study_session_planner.py"]
+    },
+    {
+      "objective_id": "AUTODEV-OBJ-022",
+      "title": "Context-Aware Reminder & Priority Nudge Engine",
+      "target_files": ["core/assistant/proactive_reminder_engine.py"],
+      "test_files": ["tests/test_proactive_reminder_engine.py"]
+    },
+    {
+      "objective_id": "AUTODEV-OBJ-023",
+      "title": "Energy & Deep-Work Daily Schedule Optimizer",
+      "target_files": ["core/assistant/daily_schedule_optimizer.py"],
+      "test_files": ["tests/test_daily_schedule_optimizer.py"]
+    },
+    {
+      "objective_id": "AUTODEV-OBJ-024",
+      "title": "End-to-End Companion Workflow & Privacy Boundary Runner",
+      "target_files": ["core/assistant/companion_workflow_runner.py"],
+      "test_files": ["tests/test_companion_workflow_runner.py"]
+    }
+  ]
+}

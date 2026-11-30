@@ -1,0 +1,43 @@
+{
+  "version": "1.0.0",
+  "enabled": true,
+  "repository": "j08daksh-byte/MILO",
+  "authorized_users": [
+    "j08daksh-byte"
+  ],
+  "poll_interval_seconds": 30,
+  "task_label": "milo-task",
+  "title_prefix": "[MILO-TASK]",
+  "allowed_task_types": [
+    "status",
+    "verify",
+    "verify_tests",
+    "diagnose",
+    "preflight",
+    "dev_goal",
+    "coding_task",
+    "campaign"
+  ],
+  "governance": {
+    "activation_gate_enabled": true,
+    "authorized_founder": "j08daksh-byte",
+    "permitted_candidate_ids": [
+      "RC_MILO_P3_INTEGRATED_PIPELINE_V7_20261129",
+      "RC_MILO_P3_TASK_IDENTITY_V7_20261129",
+      "RC_MILO_P3_CACHE_INTEGRITY_V7_20261129",
+      "RC_MILO_P3_RUNTIME_ELIGIBILITY_V7_20261129",
+      "RC_MILO_P3_REMOTE_PREFLIGHT_V7_20261128",
+      "RC_MILO_P3_AUTODEV_REMEDIATION_V7_20261128",
+      "RC_MILO_P3_GROQ_COUNCIL_V7_20261128",
+      "RC_MILO_P3_COMPANION_OPS_V7_20261127",
+      "RC_MILO_P3_COMPANION_V6_20261127",
+      "RC_MILO_P2_AUTONOMOUS_OPS_V5_20261127",
+      "RC_MILO_P2_INDEPENDENT_AI_V4_20261127",
+      "RC_MILO_P1_COUNCIL_V3_20261127",
+      "RC_MILO_P0_AUTONOMOUS_V2_20261127"
+    ]
+  },
+  "timeout_seconds": 15,
+  "state_path": "data/github_inbox/processed_state.json"
+}
+

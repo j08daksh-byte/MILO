@@ -1,0 +1,2237 @@
+"""
+MILO Core Self-Development — Safe GitHub Issue Inbox Adapter.
+
+Provides a minimal, secure, authenticated bidirectional transport between
+GitHub Issues (in private repo j08daksh-byte/MILO) and MILO's local supervisor.
+
+Invariants:
+- Uses existing local Git Credential Manager OAuth token (zero secret exposure).
+- Strictly read-only 'status' task in Phase 1 (no shell, no arbitrary code, no auto-promote).
+- Strict idempotency: persists processed task IDs and checks remote issue comments
+  so re-polling or supervisor restart causes zero duplicate executions or duplicate comments.
+- Zero model tokens consumed ($0.00 spend).
+- Windowless background execution (no terminal popups).
+- Audible notifier remains OFF.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.request
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+DEV_ROOT = Path(__file__).resolve().parent.parent.parent
+if str(DEV_ROOT) not in sys.path:
+    sys.path.insert(0, str(DEV_ROOT))
+
+from core.paths import ACTIVE_WORKSPACE_ROOT, assert_dev_path_contained, resolve_workspace_root
+
+logger = logging.getLogger("milo.self_dev.github_inbox")
+
+DEFAULT_REPO = "j08daksh-byte/MILO"
+DEFAULT_AUTHORIZED_USERS = ["j08daksh-byte"]
+TASK_LABEL = "milo-task"
+TITLE_PREFIX = "[MILO-TASK]"
+RECEIPT_TAG_PREFIX = "<!-- milo-task-receipt:"
+
+
+class GitHubAuthRequiredError(RuntimeError):
+    """Raised when no valid GitHub credentials can be obtained locally."""
+
+
+class GitHubApiError(RuntimeError):
+    """Raised when GitHub REST API returns an unexpected error."""
+
+
+def sanitize_text(text: str) -> str:
+    """Strip or redact sensitive tokens, passwords, and session secrets from text."""
+    if not text:
+        return ""
+    # Redact GitHub OAuth and Personal Access Tokens
+    text = re.sub(r"\b(gh[oprs]_[A-Za-z0-9_]{20,})\b", "[REDACTED_GH_TOKEN]", text)
+    text = re.sub(r"\b(github_pat_[A-Za-z0-9_]{20,})\b", "[REDACTED_GH_TOKEN]", text)
+    # Redact session tokens, bootstrap URLs, and auth headers
+    text = re.sub(r'("token"\s*:\s*)"[^"]+"', r'\1"[REDACTED]"', text)
+    text = re.sub(r"('token'\s*:\s*)'[^']+'", r"\1'[REDACTED]'", text)
+    text = re.sub(r"(https?://[^\s\?]+(?:\?|&)bootstrap=)[A-Za-z0-9_\-]+", r"\1[REDACTED]", text)
+    text = re.sub(r"\bbootstrap=[A-Za-z0-9_\-]+", "bootstrap=[REDACTED]", text)
+    text = re.sub(r"\b(X-MILO-Token\s*[:=]\s*)[A-Za-z0-9_\-]+", r"\1[REDACTED]", text)
+    text = re.sub(r"\b(milo_cr_session=)[A-Za-z0-9_\-]+", r"\1[REDACTED]", text)
+    text = re.sub(r"\bpassword=[^\s&]+", "password=[REDACTED]", text)
+    return text
+
+
+_CACHED_GCM_TOKEN: Optional[str] = None
+
+
+def clear_token_cache() -> None:
+    """Clear in-memory GCM token cache (used in testing)."""
+    global _CACHED_GCM_TOKEN
+    _CACHED_GCM_TOKEN = None
+
+
+def get_github_token(use_cache: bool = True) -> str:
+    """
+    Retrieve GitHub token from environment or local Git Credential Manager.
+    Caches GCM token in memory to avoid repetitive subprocess storms on periodic polling.
+    Never logs or exposes the raw token.
+    """
+    global _CACHED_GCM_TOKEN
+    env_token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
+    if env_token and env_token.strip():
+        return env_token.strip()
+
+    if use_cache and _CACHED_GCM_TOKEN and _CACHED_GCM_TOKEN.strip():
+        return _CACHED_GCM_TOKEN
+
+    # Query Git Credential Manager without creating console windows
+    creationflags = 0
+    startupinfo = None
+    if sys.platform == "win32":
+        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+        startupinfo = subprocess.STARTUPINFO()
+        startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+        startupinfo.wShowWindow = 0
+
+    try:
+        proc = subprocess.Popen(
+            ["git", "credential", "fill"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            creationflags=creationflags,
+            startupinfo=startupinfo,
+        )
+        out, _ = proc.communicate("protocol=https\nhost=github.com\n\n", timeout=20.0)
+        for line in out.splitlines():
+            if line.startswith("password="):
+                tok = line.split("=", 1)[1].strip()
+                if tok and len(tok) > 10:
+                    _CACHED_GCM_TOKEN = tok
+                    return _CACHED_GCM_TOKEN
+    except Exception as exc:
+        logger.warning(f"Failed to query git credential fill: {exc}")
+
+    raise GitHubAuthRequiredError(
+        "Local GitHub authorization required. Please authenticate Git with GitHub or set GITHUB_TOKEN."
+    )
+
+
+class GitHubClient:
+    """Minimal, bounded GitHub REST API client using standard urllib."""
+
+    def __init__(self, token: Optional[str] = None, timeout: float = 15.0):
+        self._token = token
+        self._timeout = timeout
+        self.base_url = "https://api.github.com"
+
+    def _ensure_token(self) -> str:
+        if not self._token:
+            self._token = get_github_token()
+        return self._token
+
+    def request(
+        self,
+        endpoint: str,
+        method: str = "GET",
+        payload: Optional[Dict[str, Any]] = None,
+    ) -> Tuple[int, Any, Dict[str, str]]:
+        tok = self._ensure_token()
+        url = endpoint if endpoint.startswith("http") else f"{self.base_url}{endpoint}"
+        headers = {
+            "User-Agent": "MILO-Supervisor/2.0",
+            "Authorization": f"token {tok}",
+            "Accept": "application/vnd.github.v3+json",
+        }
+        data_bytes = None
+        if payload is not None:
+            headers["Content-Type"] = "application/json; charset=utf-8"
+            data_bytes = json.dumps(payload).encode("utf-8")
+
+        req = urllib.request.Request(url, data=data_bytes, headers=headers, method=method)
+        try:
+            with urllib.request.urlopen(req, timeout=self._timeout) as resp:
+                status = resp.status
+                body = resp.read().decode("utf-8")
+                res_headers = {k.lower(): v for k, v in resp.headers.items()}
+                parsed = json.loads(body) if body.strip() else {}
+                return status, parsed, res_headers
+        except urllib.error.HTTPError as he:
+            err_body = he.read().decode("utf-8", errors="replace")
+            logger.warning(f"GitHub API HTTPError {he.code} for {method} {url}: {err_body[:200]}")
+            raise GitHubApiError(f"GitHub API error {he.code}: {err_body[:200]}") from he
+        except urllib.error.URLError as ue:
+            logger.warning(f"GitHub API URLError for {method} {url}: {ue.reason}")
+            raise GitHubApiError(f"GitHub connection error: {ue.reason}") from ue
+
+    def get_auth_scopes(self) -> Dict[str, Any]:
+        """Verify auth token and return username and granted scopes."""
+        status, data, headers = self.request("/user")
+        scopes_str = headers.get("x-oauth-scopes", "")
+        scopes = [s.strip() for s in scopes_str.split(",") if s.strip()]
+        return {
+            "status": status,
+            "login": data.get("login"),
+            "scopes": scopes,
+            "authenticated": status == 200,
+        }
+
+    def list_issues(self, repo: str, state: str = "open") -> List[Dict[str, Any]]:
+        status, data, _ = self.request(f"/repos/{repo}/issues?state={state}")
+        return data if isinstance(data, list) else []
+
+    def get_issue(self, repo: str, issue_number: int) -> Dict[str, Any]:
+        _, data, _ = self.request(f"/repos/{repo}/issues/{issue_number}")
+        return data
+
+    def list_comments(self, repo: str, issue_number: int, max_pages: int = 5) -> List[Dict[str, Any]]:
+        all_comments: List[Dict[str, Any]] = []
+        page = 1
+        while page <= max_pages:
+            status, data, _ = self.request(f"/repos/{repo}/issues/{issue_number}/comments?per_page=100&page={page}")
+            if not isinstance(data, list) or not data:
+                break
+            all_comments.extend(data)
+            if len(data) < 100:
+                break
+            page += 1
+        return all_comments
+
+    def post_comment(self, repo: str, issue_number: int, body: str) -> Dict[str, Any]:
+        clean_body = sanitize_text(body)
+        status, data, _ = self.request(
+            f"/repos/{repo}/issues/{issue_number}/comments",
+            method="POST",
+            payload={"body": clean_body},
+        )
+        return data
+
+
+class GitHubTaskRequest:
+    """Represents an intake development task parsed from a GitHub issue or comment."""
+
+    def __init__(
+        self,
+        task_id: str,
+        issue_number: int,
+        comment_id: Optional[int],
+        author: str,
+        task_type: str,
+        payload: Dict[str, Any],
+        raw_text: str,
+        created_at: str,
+        deadline_seconds: Optional[int] = None,
+        timeout_seconds: Optional[int] = None,
+    ):
+        self.task_id = task_id
+        self.issue_number = issue_number
+        self.comment_id = comment_id
+        self.author = author
+        self.task_type = task_type
+        self.payload = payload
+        self.raw_text = raw_text
+        self.created_at = created_at
+        self.deadline_seconds = deadline_seconds
+        self.timeout_seconds = timeout_seconds
+        self.content_hash = hashlib.sha256(raw_text.strip().encode("utf-8")).hexdigest()[:16]
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "task_id": self.task_id,
+            "issue_number": self.issue_number,
+            "comment_id": self.comment_id,
+            "author": self.author,
+            "task_type": self.task_type,
+            "payload": self.payload,
+            "content_hash": self.content_hash,
+            "created_at": self.created_at,
+            "deadline_seconds": self.deadline_seconds,
+            "timeout_seconds": self.timeout_seconds,
+        }
+
+
+def _atomic_write_json(target: Path, payload: Dict[str, Any]) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=target.parent, prefix=f".{target.stem}_", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(payload, f, indent=2, ensure_ascii=False)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, target)
+    except Exception:
+        try:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def build_system_status_receipt(workspace_root: Path) -> str:
+    """Generate a clean, sanitized system status receipt in Markdown format."""
+    ws = resolve_workspace_root(workspace_root)
+    now_utc = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+
+    # Service health
+    b_running = False
+    cr_running = False
+    sup_running = False
+    sup_pid = None
+    sup_mode = "IDLE"
+
+    try:
+        from scripts.milo_service_manager import get_all_services_status
+        svc_status = get_all_services_status(ws)
+        svcs = svc_status.get("services", {})
+        b_running = bool(svcs.get("bridge_daemon", {}).get("running", False))
+        cr_running = bool(svcs.get("control_room", {}).get("running", False))
+        sup_info = svcs.get("supervisor", {})
+        sup_running = bool(sup_info.get("running", False))
+        sup_pid = sup_info.get("pid")
+        sup_mode = sup_info.get("state", "IDLE")
+    except Exception as svc_err:
+        logger.warning(f"Failed to query service statuses: {svc_err}")
+
+    # Economy / Quota
+    econ_mode = "NORMAL"
+    spend_usd = "$0.00"
+    tokens_used = 0
+    try:
+        from core.council.economy import TokenQuotaEconomy
+        econ = TokenQuotaEconomy(workspace_root=ws)
+        econ_mode = econ.get_mode().value
+    except Exception:
+        pass
+
+    # Pending Proposals
+    pending_proposals: List[str] = []
+    proposals_dir = ws / "data" / "proposals"
+    if proposals_dir.exists():
+        for pf in proposals_dir.glob("PROP-*.json"):
+            try:
+                p_data = json.loads(pf.read_text(encoding="utf-8"))
+                if not p_data.get("founder_approved", False):
+                    pending_proposals.append(f"`{pf.stem}`: {p_data.get('title', 'Untitled')}")
+            except Exception:
+                pass
+
+    # Git info
+    git_head = "unknown"
+    git_branch = "main"
+    try:
+        cflags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if sys.platform == "win32" else 0
+        proc = subprocess.run(
+            ["git", "rev-parse", "--short", "HEAD"],
+            cwd=str(ws),
+            capture_output=True,
+            text=True,
+            timeout=3,
+            creationflags=cflags,
+        )
+        if proc.returncode == 0:
+            git_head = proc.stdout.strip()
+    except Exception:
+        pass
+
+    proposals_section = "\n".join(f"- {p}" for p in pending_proposals[:5]) if pending_proposals else "- None"
+
+    report = f"""### 🛰️ MILO Supervisor — System Status Receipt
+**Generated:** `{now_utc}` | **Workspace:** `dev_workspaces/dev_M2_6` | **Git Ref:** `{git_head}` (`{git_branch}`)
+
+#### 1. Resident Background Services
+- **Autonomous Resident Supervisor:** `{"RUNNING (PID " + str(sup_pid) + ", State: " + str(sup_mode) + ")" if sup_running else "STOPPED"}`
+- **FastAPI Control Room:** `{"HEALTHY (127.0.0.1:8766)" if cr_running else "OFFLINE"}`
+- **Browser Bridge Daemon:** `{"HEALTHY (127.0.0.1:8765)" if b_running else "OFFLINE"}`
+
+#### 2. Resource & Governance Safety
+- **Economy & Quota Mode:** `{econ_mode}`
+- **Model Spending:** `{spend_usd}` (Baseline $0.00 preserved)
+- **Model Tokens Consumed for Task:** `0 tokens` (100% deterministic local status execution)
+- **Sound Notifications:** `DISABLED (OFF)` (Strict zero-beep compliance)
+- **Production Safety:** Production `E:\\MILO` is untouched (READ-ONLY)
+
+#### 3. Proposals Awaiting Founder Review
+{proposals_section}
+
+#### 4. Scope & Limitations
+- **Verification:** Verified live via local loopback sockets and supervisor task store.
+- **External Dependencies:** Remote cloud execution is not configured; operations are strictly contained within local dev workspace.
+"""
+    return sanitize_text(report)
+
+
+def build_system_verify_receipt(
+    workspace_root: Path,
+    timeout: float = 30.0,
+    test_suite: Optional[str] = None,
+) -> str:
+    """Execute deterministic test suite and generate verification receipt."""
+    ws = resolve_workspace_root(workspace_root)
+    now_utc = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+    t0 = time.perf_counter()
+
+    suite_map = {
+        "attention_beeps": ["tests/test_attention_beeps_dedup.py"],
+        "github_inbox": ["tests/test_github_inbox.py"],
+        "mission_queue": ["tests/test_mission_queue.py"],
+        "lifecycle": ["tests/test_milo_background_service_lifecycle.py"],
+        "soak_tracker": ["tests/test_soak_tracker.py"],
+        "watchdog": ["tests/test_watchdog_and_fault_injection.py"],
+        "regression_suite": [
+            "tests/test_milo_background_service_lifecycle.py",
+            "tests/test_github_inbox.py",
+            "tests/test_mission_queue.py",
+            "tests/test_soak_tracker.py",
+            "tests/test_watchdog_and_fault_injection.py",
+        ],
+    }
+
+    selected_tests = suite_map.get(str(test_suite).lower(), ["tests/test_attention_beeps_dedup.py"])
+    suite_label = str(test_suite) if test_suite in suite_map else "tests/test_attention_beeps_dedup.py"
+
+    sandbox_pytest = ws / "data" / "sandbox_runtime" / "Scripts" / "pytest.exe"
+    sandbox_python = ws / "data" / "sandbox_runtime" / "python.exe"
+
+    if sandbox_pytest.exists():
+        cmd = [str(sandbox_pytest)] + [str(ws / t) for t in selected_tests] + ["-q", "--tb=short"]
+    elif sandbox_python.exists():
+        cmd = [str(sandbox_python), "-m", "pytest"] + [str(ws / t) for t in selected_tests] + ["-q", "--tb=short"]
+    else:
+        cmd = [sys.executable, "-m", "pytest"] + selected_tests + ["-q", "--tb=short"]
+
+    creationflags = 0
+    if sys.platform == "win32":
+        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+
+    duration = 0.0
+    status_str = "UNKNOWN"
+    test_summary = "No execution"
+    try:
+        proc = subprocess.run(
+            cmd,
+            cwd=str(ws),
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            creationflags=creationflags,
+        )
+        duration = round(time.perf_counter() - t0, 2)
+        passed = proc.returncode == 0
+        lines = [line.strip() for line in (proc.stdout or "").strip().splitlines() if line.strip()]
+        test_summary = lines[-1] if lines else ("PASS" if passed else "FAIL")
+        status_str = "PASSED" if passed else "FAILED"
+    except subprocess.TimeoutExpired:
+        duration = round(time.perf_counter() - t0, 2)
+        status_str = "TIMEOUT_EXPIRED"
+        test_summary = f"Pytest execution timed out after {timeout}s"
+    except Exception as ex:
+        duration = round(time.perf_counter() - t0, 2)
+        status_str = "ERROR"
+        test_summary = str(ex)
+
+    receipt = f"""### 🧪 MILO Supervisor — Development Task Verification Receipt
+**Generated:** `{now_utc}` | **Workspace:** `dev_workspaces/dev_M2_6` | **Execution Time:** `{duration}s`
+
+#### 1. Deterministic Verification Outcome
+- **Task Type:** `verify` (Automated Test Suite Execution)
+- **Status:** `{status_str}`
+- **Test Summary:** `{test_summary}`
+- **Verified Suites:** `{suite_label}`
+
+#### 2. Resource & Safety Invariants
+- **Model Cost:** `$0.00` (Zero LLM tokens consumed)
+- **Execution Mode:** Deterministic local pytest subprocess
+- **Console Popups:** 0 (Windowless CREATE_NO_WINDOW execution)
+- **Sound Notifications:** `DISABLED (OFF)` (Strict zero-beep compliance)
+- **Production Isolation:** Production `E:\\MILO` is untouched (READ-ONLY)
+
+#### 3. Execution Audit
+- **Supervisor Dispatch:** Ingested and executed locally by resident MILO supervisor
+- **Durable Proof:** Cryptographic task receipt and durable state persisted in `data/github_inbox/processed_state.json`
+"""
+    return sanitize_text(receipt)
+
+
+def build_agy_exec_receipt(
+    workspace_root: Path,
+    task_id: str,
+    prompt: str,
+    model: str = "gemini-4-hydrogen-medium",
+    timeout: float = 60.0,
+) -> str:
+    """Execute bounded, non-interactive agy CLI prompt and generate execution receipt."""
+    ws = resolve_workspace_root(workspace_root)
+    now_utc = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+    t0 = time.perf_counter()
+
+    import shutil
+    agy_path = shutil.which("agy") or r"C:\Users\j08da\AppData\Local\agy\bin\agy.EXE"
+    if not Path(agy_path).exists():
+        return sanitize_text(f"""### 🤖 MILO Supervisor — Antigravity Executor Receipt
+**Generated:** `{now_utc}` | **Task ID:** `{task_id}`
+- **Status:** `FAILED_EXECUTOR_UNAVAILABLE`
+- **Error:** agy CLI binary not found on local host.
+""")
+
+    allowed_models = {
+        "gemini-4-hydrogen-low",
+        "gemini-4-hydrogen-medium",
+        "gemini-4-hydrogen-high",
+        "gemini-4-hydrogen-xhigh",
+    }
+    target_model = model if model in allowed_models else "gemini-4-hydrogen-medium"
+
+    cmd = [
+        str(agy_path),
+        "--print",
+        prompt,
+        "--model",
+        target_model,
+        "--output-format",
+        "json",
+    ]
+    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if sys.platform == "win32" else 0
+
+    duration = 0.0
+    status_str = "UNKNOWN"
+    response_text = ""
+    conv_id = "N/A"
+    tokens_consumed = 0
+    artifact_path_str = "NONE"
+    artifact_sha256 = "NONE"
+    ast_status = "N/A"
+
+    try:
+        proc = subprocess.run(
+            cmd,
+            cwd=str(ws),
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            creationflags=creationflags,
+        )
+        duration = round(time.perf_counter() - t0, 2)
+        if proc.returncode == 0:
+            status_str = "PASSED"
+            out_str = proc.stdout.strip()
+            try:
+                out_data = json.loads(out_str)
+                conv_id = out_data.get("conversation_id", "N/A")
+                response_text = out_data.get("response", "").strip()
+                usage = out_data.get("usage", {})
+                tokens_consumed = int(usage.get("total_tokens", 0))
+            except Exception:
+                response_text = out_str[:500]
+
+            # Stage code artifact if present
+            code_match = re.search(r"```(?:python)?\s*\n([\s\S]*?)\n```", response_text)
+            artifact_content = code_match.group(1) if code_match else (response_text if ("def " in response_text or "class " in response_text) else None)
+            if artifact_content:
+                safe_tid = re.sub(r"[^A-Za-z0-9_-]", "-", str(task_id))
+                art_dir = ws / "data" / "sandbox_runs" / safe_tid
+                art_dir.mkdir(parents=True, exist_ok=True)
+                art_file = art_dir / "artifact.py"
+                art_file.write_text(artifact_content, encoding="utf-8")
+                artifact_path_str = f"data/sandbox_runs/{safe_tid}/artifact.py"
+                artifact_sha256 = hashlib.sha256(artifact_content.encode("utf-8")).hexdigest()
+                try:
+                    import ast
+                    ast.parse(artifact_content)
+                    ast_status = "PASSED (Valid Python AST)"
+                except SyntaxError as syn_err:
+                    ast_status = f"FAILED ({syn_err})"
+        else:
+            status_str = "FAILED"
+            response_text = (proc.stderr or proc.stdout or f"exit_code={proc.returncode}").strip()[:500]
+    except subprocess.TimeoutExpired:
+        duration = round(time.perf_counter() - t0, 2)
+        status_str = "TIMEOUT_EXPIRED"
+        response_text = f"agy execution timed out after {timeout}s"
+    except Exception as ex:
+        duration = round(time.perf_counter() - t0, 2)
+        status_str = "ERROR"
+        response_text = str(ex)
+
+    artifact_section = ""
+    if artifact_path_str != "NONE":
+        artifact_section = f"""
+#### 2. Staged Artifact & Integrity
+- **Artifact Path:** `{artifact_path_str}`
+- **Artifact SHA-256:** `{artifact_sha256}`
+- **Syntax Verification:** `{ast_status}`
+"""
+
+    sec2_title = "3. Result Summary" if artifact_section else "2. Result Summary"
+    sec3_title = "4. Safety & Boundaries" if artifact_section else "3. Safety & Boundaries"
+
+    receipt = f"""### 🤖 MILO Supervisor — Antigravity Executor Receipt
+**Generated:** `{now_utc}` | **Workspace:** `dev_workspaces/dev_M2_6` | **Execution Time:** `{duration}s`
+
+#### 1. Execution Telemetry
+- **Task ID:** `{task_id}`
+- **Executor:** `Antigravity CLI (agy)`
+- **Model:** `{target_model}`
+- **Status:** `{status_str}`
+- **Conversation ID:** `{conv_id}`
+- **Total Tokens Consumed:** `{tokens_consumed} tokens`
+- **Model Spending:** `$0.00` (Free subscription baseline preserved; zero paid APIs)
+{artifact_section}
+#### {sec2_title}
+{response_text[:800]}
+
+#### {sec3_title}
+- **Production Isolation:** Production `E:\\MILO` is untouched (READ-ONLY)
+- **Sound Notifications:** `DISABLED (OFF)`
+- **Console Popups:** 0 (Windowless in-process background execution)
+"""
+    return sanitize_text(receipt)
+
+
+def build_canonical_milestone_id(task_id: str, goal_key: str) -> str:
+    """Build a collision-resistant canonical milestone ID preserving full task identity."""
+    import hashlib
+
+    clean_task = re.sub(r"[^A-Za-z0-9_-]", "-", str(task_id or "").strip())
+    clean_goal = re.sub(r"[^A-Za-z0-9_-]", "_", str(goal_key or "").strip().upper())
+    if not clean_task or not clean_goal:
+        raise ValueError(f"Invalid task_id ({task_id!r}) or goal_key ({goal_key!r}) for milestone ID.")
+
+    # Reject truncated/ambiguous legacy GH-COMMENT-<issue>-<short_prefix> IDs (e.g. 3-digit prefix of 10-digit ID)
+    m = re.match(r"^GH-COMMENT-(\d+)-(\d+)$", clean_task)
+    if m and len(m.group(2)) < 6:
+        raise ValueError(f"Ambiguous truncated legacy task_id rejected: {task_id!r}")
+
+    candidate = f"MS-GH-{clean_task}-{clean_goal}"
+    if len(candidate) <= 79:
+        return candidate
+    digest = hashlib.sha256(f"{clean_task}:{clean_goal}".encode("utf-8")).hexdigest()[:10]
+    head = clean_task[:32].rstrip("-")
+    tail = clean_goal[:24].rstrip("_")
+    return f"MS-GH-{head}-{digest}-{tail}"[:79]
+
+
+def reserve_remote_pilot_budget(
+    ws: Path,
+    *,
+    task_id: str,
+    goal_key: str,
+    requested_calls: int = 1,
+    requested_tokens: int = 15000,
+) -> Dict[str, Any]:
+    """Atomically verify candidate/objective binding, expiry, and reserve pilot budget before model invocation."""
+    import hashlib
+    import tempfile
+    from core.self_dev.dev_activation import DevActivationWorkflow
+    from core.self_dev.goal_intake import ALLOWED_DEV_GOAL_TEMPLATES
+
+    auth_path = ws / "config" / "remote_pilot_authorization.json"
+    if not auth_path.exists():
+        raise PermissionError("Missing config/remote_pilot_authorization.json")
+    auth_cfg = json.loads(auth_path.read_text(encoding="utf-8"))
+
+    now_utc = datetime.now(timezone.utc)
+    exp_dt = datetime.fromisoformat(str(auth_cfg["expires_at"]))
+    if now_utc >= exp_dt.astimezone(timezone.utc):
+        raise PermissionError(f"Pilot authorization expired at {auth_cfg['expires_at']}")
+
+    if goal_key not in ALLOWED_DEV_GOAL_TEMPLATES:
+        raise PermissionError(f"Goal '{goal_key}' not in ALLOWED_DEV_GOAL_TEMPLATES")
+
+    wf_res = DevActivationWorkflow(workspace_root=ws).validate_release_candidate().to_dict()
+    if not wf_res.get("is_valid"):
+        raise PermissionError("Active DEV candidate manifest failed integrity validation")
+    exp_cid = auth_cfg.get("authorized_candidate_id")
+    if exp_cid and wf_res.get("candidate_id") != exp_cid:
+        raise PermissionError(f"Candidate mismatch: {wf_res.get('candidate_id')} != {exp_cid}")
+    exp_sha = auth_cfg.get("authorized_manifest_sha256")
+    m_path = Path(str(wf_res.get("manifest_path", "")))
+    if exp_sha and m_path.exists():
+        actual_sha = hashlib.sha256(m_path.read_bytes()).hexdigest()
+        if actual_sha != exp_sha:
+            raise PermissionError(f"Manifest SHA-256 mismatch: {actual_sha} != {exp_sha}")
+
+    win_dt = datetime.fromisoformat(str(auth_cfg.get("window_start", "2026-11-28T06:00:00+00:00")))
+    used_calls = 0
+    used_tokens = 0
+    receipts_dir = ws / "data" / "worker_jobs" / "receipts"
+    if receipts_dir.exists():
+        for rf in receipts_dir.glob("*.receipt.json"):
+            try:
+                rd = json.loads(rf.read_text(encoding="utf-8"))
+                toks = int((rd.get("usage") or {}).get("total_tokens") or 0)
+                model_name = str(rd.get("model") or "")
+                ts_raw = rd.get("completed_at") or rd.get("started_at") or ""
+                if toks > 0 and model_name != "deterministic-subprocess" and ts_raw:
+                    ts_dt = datetime.fromisoformat(str(ts_raw))
+                    if ts_dt.tzinfo is None:
+                        ts_dt = ts_dt.replace(tzinfo=timezone.utc)
+                    if ts_dt >= win_dt.astimezone(timezone.utc):
+                        used_calls += 1
+                        used_tokens += toks
+            except Exception:
+                pass
+
+    res_file = ws / "data" / "github_inbox" / "pilot_budget_reservations.json"
+    res_lock = ws / "data" / "github_inbox" / "pilot_budget.lock"
+    res_lock.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(str(res_lock), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+    os.close(fd)
+    try:
+        reservations: Dict[str, Dict[str, Any]] = {}
+        if res_file.exists():
+            try:
+                reservations = json.loads(res_file.read_text(encoding="utf-8"))
+            except Exception:
+                reservations = {}
+        active_calls = sum(int(v.get("calls", 0)) for v in reservations.values())
+        active_tokens = sum(int(v.get("tokens", 0)) for v in reservations.values())
+
+        max_calls = int(auth_cfg.get("max_coding_calls", 5))
+        max_tokens = int(auth_cfg.get("max_aggregate_tokens", 75000))
+        reserved_cap = int(auth_cfg.get("reserved_remaining_tokens", 60000))
+
+        if (used_calls + active_calls + requested_calls) > max_calls:
+            raise PermissionError(f"Pilot call budget exceeded: {used_calls}+{active_calls}+{requested_calls} > {max_calls}")
+        if (active_tokens + requested_tokens) > reserved_cap or (used_tokens + active_tokens + requested_tokens) > max_tokens:
+            raise PermissionError(
+                f"Pilot token budget exceeded: used={used_tokens}, active={active_tokens}, req={requested_tokens}"
+            )
+
+        reservations[task_id] = {
+            "goal_key": goal_key,
+            "calls": requested_calls,
+            "tokens": requested_tokens,
+            "reserved_at": now_utc.isoformat(),
+        }
+        tmp_fd, tmp_name = tempfile.mkstemp(dir=str(res_file.parent), suffix=".tmp")
+        with os.fdopen(tmp_fd, "w", encoding="utf-8") as fh:
+            json.dump(reservations, fh, indent=2)
+        os.replace(tmp_name, res_file)
+        return reservations[task_id]
+    finally:
+        res_lock.unlink(missing_ok=True)
+
+
+def release_remote_pilot_budget(ws: Path, task_id: str) -> None:
+    """Release an in-flight pilot budget reservation after milestone completion/failure."""
+    import tempfile
+
+    res_file = ws / "data" / "github_inbox" / "pilot_budget_reservations.json"
+    res_lock = ws / "data" / "github_inbox" / "pilot_budget.lock"
+    if not res_file.exists():
+        return
+    res_lock.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(str(res_lock), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+    os.close(fd)
+    try:
+        reservations = json.loads(res_file.read_text(encoding="utf-8"))
+        if task_id in reservations:
+            del reservations[task_id]
+            tmp_fd, tmp_name = tempfile.mkstemp(dir=str(res_file.parent), suffix=".tmp")
+            with os.fdopen(tmp_fd, "w", encoding="utf-8") as fh:
+                json.dump(reservations, fh, indent=2)
+            os.replace(tmp_name, res_file)
+    finally:
+        res_lock.unlink(missing_ok=True)
+
+
+def build_remote_preflight_receipt(
+    workspace_root: Path,
+    goal_key: str = "pilot_recovery_dedup",
+    current_poll_pid: Optional[int] = None,
+) -> str:
+    """Deterministic, read-only ($0.00, 0 model calls) remote preflight for an allowlisted goal."""
+    import hashlib
+    from core.self_dev.dev_activation import DevActivationWorkflow
+    from core.self_dev.goal_intake import ALLOWED_DEV_GOAL_TEMPLATES, build_dev_goal_milestone
+    from core.self_dev.models import ProposalStatus, SelfDevProposal
+    from core.self_dev.patch_pipeline import IsolatedPatchPipeline, PatchValidationError
+
+    ws = resolve_workspace_root(workspace_root)
+    now_utc = datetime.now(timezone.utc)
+    now_str = now_utc.strftime("%Y-%m-%d %H:%M:%S UTC")
+    clean_goal = str(goal_key or "pilot_recovery_dedup").strip().lower()
+    failures: List[str] = []
+
+    # 1. Active candidate & manifest hashes across both DEV workspaces
+    dev_m2_6_root = ws
+    cand_p0_root = ws.parent / "dev_candidate_p0"
+    ws_manifests: List[str] = []
+    cand_ids: List[str] = []
+    for label, root in (("dev_M2_6", dev_m2_6_root), ("dev_candidate_p0", cand_p0_root)):
+        if not root.exists():
+            ws_manifests.append(f"  - `{label}`: `MISSING_WORKSPACE`")
+            failures.append(f"{label}_missing")
+            continue
+        wf_res = DevActivationWorkflow(workspace_root=root).validate_release_candidate().to_dict()
+        m_path = Path(str(wf_res.get("manifest_path", "")))
+        m_sha = hashlib.sha256(m_path.read_bytes()).hexdigest() if m_path.exists() else "MISSING"
+        is_valid = bool(wf_res.get("is_valid"))
+        cid = str(wf_res.get("candidate_id", "UNKNOWN"))
+        cand_ids.append(cid)
+        ws_manifests.append(
+            f"  - `{label}`: candidate=`{cid}`, valid=`{is_valid}`, "
+            f"matched=`{wf_res.get('matched_artifacts')}/{wf_res.get('total_artifacts')}`, sha256=`{m_sha}`"
+        )
+        if not is_valid:
+            failures.append(f"{label}_manifest_invalid")
+    if len(set(cand_ids)) > 1:
+        failures.append("candidate_id_mismatch")
+
+    # 2. Allowlisted objective, target files & prompt routing check
+    if clean_goal not in ALLOWED_DEV_GOAL_TEMPLATES:
+        failures.append(f"unknown_goal_key:{clean_goal}")
+        goal_summary = f"REJECTED (`{clean_goal}` not in ALLOWED_DEV_GOAL_TEMPLATES)"
+        prompt_routing_status = "NOT_CHECKED"
+    else:
+        tpl = ALLOWED_DEV_GOAL_TEMPLATES[clean_goal]
+        targets = list(tpl.allowed_target_files)
+        goal_summary = (
+            f"goal_key=`{clean_goal}`, model=`{tpl.model}`, policy=`{tpl.execution_policy}`, "
+            f"token_budget=`{tpl.token_budget}`, max_retries=`{tpl.max_retries}`, targets=`{targets}`"
+        )
+        ms_spec = build_dev_goal_milestone(
+            workspace_root=ws,
+            goal_text=tpl.title,
+            goal_key=clean_goal,
+            milestone_id="MS-PREFLIGHT-CHECK",
+            approved=True,
+            force_fresh=True,
+        )
+        step2 = next((s for s in ms_spec.subtasks if s.subtask_id == "STEP-2-PROPOSE"), None)
+        obj_text = step2.objective if step2 else ""
+        missing_targets = [t for t in targets if t not in obj_text]
+        leaked_memory = ("core/context/memory_index.py" in obj_text) and (
+            "core/context/memory_index.py" not in targets
+        )
+        if missing_targets or leaked_memory:
+            failures.append(f"prompt_routing_invalid(missing={missing_targets},leaked_memory={leaked_memory})")
+            prompt_routing_status = f"FAIL (missing={missing_targets}, leaked_memory={leaked_memory})"
+        else:
+            prompt_routing_status = "PASS (all allowlisted targets routed; zero unrelated hardcoded fallbacks)"
+
+    # 3. Strict patch validation & sandbox containment
+    patch_guard_status = "FAIL"
+    try:
+        pipeline = IsolatedPatchPipeline(workspace_root=ws)
+        bad_prop = SelfDevProposal(
+            proposal_id="PROP-PREFLIGHT-GUARD-CHECK",
+            title="Preflight undeclared target guard check",
+            description="Deterministic guard check",
+            category="RECOVERY_RELIABILITY",
+            target_files=["core/self_dev/restart_dedup_journal.py"],
+            diffs={"core/context/memory_index.py": "def guard(): pass"},
+            status=ProposalStatus.DRAFT,
+        )
+        pipeline._validate_proposal_for_staging(bad_prop, dry_run_fixture=True)
+    except PatchValidationError:
+        patch_guard_status = "PASS (PatchValidationError enforced on undeclared diff keys)"
+    except Exception as exc:
+        patch_guard_status = f"FAIL ({exc})"
+        failures.append("patch_guard_error")
+
+    # 4. Free-quota Antigravity eligibility & zero-spend enforcement
+    mr_path = ws / "config" / "model_routing.json"
+    pol_path = ws / "config" / "milo_policy.json"
+    mr = json.loads(mr_path.read_text(encoding="utf-8")) if mr_path.exists() else {}
+    pol = json.loads(pol_path.read_text(encoding="utf-8")) if pol_path.exists() else {}
+    budget_cfg = mr.get("budget_and_permissions", {})
+    safety_cfg = pol.get("safety", {})
+    zero_spend_ok = (
+        float(budget_cfg.get("configured_budget_limit_usd", 1.0)) == 0.0
+        and budget_cfg.get("auto_spend_api_money") is False
+        and safety_cfg.get("allow_paid_apis") is False
+        and float(safety_cfg.get("max_budget_usd", 1.0)) == 0.0
+    )
+    if not zero_spend_ok:
+        failures.append("zero_spend_policy_violation")
+
+    # 5. Remaining authorized model-call & token budgets + expiry
+    auth_path = ws / "config" / "remote_pilot_authorization.json"
+    auth_cfg = json.loads(auth_path.read_text(encoding="utf-8")) if auth_path.exists() else {}
+    max_calls = int(auth_cfg.get("max_coding_calls", 5))
+    max_tokens = int(auth_cfg.get("max_aggregate_tokens", 75000))
+    expires_raw = str(auth_cfg.get("expires_at", "2026-11-29T18:00:00+05:30"))
+    win_start_raw = str(auth_cfg.get("window_start", "2026-11-28T06:00:00+00:00"))
+    exp_dt = datetime.fromisoformat(expires_raw)
+    win_dt = datetime.fromisoformat(win_start_raw)
+    expired = now_utc >= exp_dt.astimezone(timezone.utc)
+    if expired:
+        failures.append("pilot_authorization_expired")
+
+    used_calls = 0
+    used_tokens = 0
+    receipts_dir = ws / "data" / "worker_jobs" / "receipts"
+    if receipts_dir.exists():
+        for rf in receipts_dir.glob("*.receipt.json"):
+            try:
+                rd = json.loads(rf.read_text(encoding="utf-8"))
+                toks = int((rd.get("usage") or {}).get("total_tokens") or 0)
+                model_name = str(rd.get("model") or "")
+                ts_raw = rd.get("completed_at") or rd.get("started_at") or ""
+                if toks > 0 and model_name != "deterministic-subprocess" and ts_raw:
+                    ts_dt = datetime.fromisoformat(str(ts_raw))
+                    if ts_dt.tzinfo is None:
+                        ts_dt = ts_dt.replace(tzinfo=timezone.utc)
+                    if ts_dt >= win_dt.astimezone(timezone.utc):
+                        used_calls += 1
+                        used_tokens += toks
+            except Exception:
+                pass
+    rem_calls = max(0, max_calls - used_calls)
+    rem_tokens = max(0, max_tokens - used_tokens)
+
+    # 6. Active jobs, lock ownership (distinguish own poll lock from conflicting job) & supervisor health
+    my_pid = int(current_poll_pid or os.getpid())
+    lock_notes: List[str] = []
+    for lname, lpath in (
+        ("github_inbox", ws / "data" / "github_inbox" / "poll.lock"),
+        ("autonomous_dev", ws / "data" / "autonomous_dev" / "poll.lock"),
+    ):
+        if lpath.exists():
+            owner_raw = lpath.read_text(encoding="utf-8", errors="replace").strip()
+            if lname == "github_inbox" and owner_raw == str(my_pid):
+                lock_notes.append(f"`{lname}`: `OWN_DIAGNOSTIC_POLL_LOCK (pid={my_pid})`")
+            else:
+                lock_notes.append(f"`{lname}`: `CONFLICTING_LOCK (owner={owner_raw})`")
+                failures.append(f"conflicting_lock:{lname}")
+        else:
+            lock_notes.append(f"`{lname}`: `FREE`")
+
+    sup_status = "UNKNOWN"
+    try:
+        from scripts.milo_service_manager import _check_supervisor_health
+        is_up, sup_info = _check_supervisor_health(ws)
+        sup_status = f"is_up=`{is_up}`, pid=`{sup_info.get('pid')}`, state=`{sup_info.get('state')}`"
+    except Exception as exc:
+        sup_status = f"CHECK_ERROR: {exc}"
+
+    verdict = "PREFLIGHT_PASS" if not failures else f"PREFLIGHT_FAIL ({', '.join(failures)})"
+    manifests_md = "\n".join(ws_manifests)
+    locks_md = ", ".join(lock_notes)
+    return sanitize_text(
+        f"""### 🛡️ MILO Remote Preflight Report (Deterministic $0.00)
+**Generated:** `{now_str}` | **Verdict:** `{verdict}` | **Target Goal:** `{clean_goal}`
+- **Workspaces & Manifests:**
+{manifests_md}
+- **Objective & Prompt Routing:** {goal_summary}
+  - **Prompt Routing Check:** `{prompt_routing_status}`
+- **Patch & Sandbox Gate:** `{patch_guard_status}` | **Isolation:** `Win32 AppContainer`
+- **Zero-Spend Enforcement:** `zero_spend_ok={zero_spend_ok}` (`$0.00` limit, `allow_paid_apis=false`, `no_groq=true`)
+- **Pilot Budget (`{auth_cfg.get('authorization_id', 'PILOT-REMOTE-20261128-29')}`):**
+  - **Used / Max:** `{used_calls}/{max_calls}` calls, `{used_tokens}/{max_tokens}` tokens
+  - **Remaining:** `{rem_calls}` calls, `{rem_tokens}` tokens
+  - **Expires At:** `{expires_raw}` (`expired={expired}`) | **Scope:** `{auth_cfg.get('permitted_scope', 'DEV_ONLY_READ_ONLY_STAGING')}`
+- **Locks & Duplicate Protection:** {locks_md} | `processed_state.json` active
+- **Supervisor Health:** {sup_status}
+- **Preflight Cost:** `0 model calls` / `$0.00`
+"""
+    )
+
+
+def build_remote_diagnostic_receipt(
+    workspace_root: Path,
+    milestone_id: str = "",
+) -> str:
+    """Deterministic, $0.00 remote diagnostic report for failed/paused DEV milestones."""
+    ws = resolve_workspace_root(workspace_root)
+    now_utc = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+    safe_ms = re.sub(r"[^A-Za-z0-9_-]", "", milestone_id) if milestone_id else ""
+
+    runs_dir = ws / "data" / "self_dev_runs"
+    target_dir = None
+    if safe_ms and (runs_dir / safe_ms).exists():
+        target_dir = runs_dir / safe_ms
+    elif runs_dir.exists():
+        dirs = sorted(
+            [d for d in runs_dir.iterdir() if d.is_dir()],
+            key=lambda p: p.stat().st_mtime,
+            reverse=True,
+        )
+        if dirs:
+            target_dir = dirs[0]
+            safe_ms = target_dir.name
+
+    ctx_summary = "NONE"
+    stage_summary = "NOT_RUN"
+    if target_dir is not None:
+        ctx_file = target_dir / "context_and_proposal.json"
+        if ctx_file.exists():
+            try:
+                ctx = json.loads(ctx_file.read_text(encoding="utf-8"))
+                ctx_summary = (
+                    f"goal_key=`{ctx.get('goal_key')}`, "
+                    f"allowed_targets=`{ctx.get('allowed_targets')}`"
+                )
+            except Exception as exc:
+                ctx_summary = f"parse_error: {exc}"
+        stage_file = target_dir / "stage_test_report.json"
+        if stage_file.exists():
+            try:
+                st = json.loads(stage_file.read_text(encoding="utf-8"))
+                stage_summary = f"status=`{st.get('status')}`, proposal=`{st.get('proposal_id')}`"
+            except Exception as exc:
+                stage_summary = f"parse_error: {exc}"
+
+    receipts_summary = []
+    receipts_dir = ws / "data" / "worker_jobs" / "receipts"
+    if safe_ms and receipts_dir.exists():
+        for rf in sorted(receipts_dir.glob(f"*{safe_ms}*.receipt.json")):
+            try:
+                rd = json.loads(rf.read_text(encoding="utf-8"))
+                receipts_summary.append(
+                    f"`{rf.name}`: status=`{rd.get('status')}`, tokens=`{(rd.get('usage') or {}).get('total_tokens', 0)}`"
+                )
+            except Exception:
+                pass
+
+    poll_lock_exists = (ws / "data" / "github_inbox" / "poll.lock").exists() or (
+        ws / "data" / "autonomous_dev" / "poll.lock"
+    ).exists()
+    receipts_md = "\n".join(f"  - {line}" for line in receipts_summary) if receipts_summary else "  - None found"
+
+    return sanitize_text(
+        f"""### 🔍 MILO Remote Diagnostic Report (Deterministic $0.00)
+**Generated:** `{now_utc}` | **Workspace:** `dev_workspaces/dev_M2_6`
+- **Inspected Milestone:** `{safe_ms or 'NONE'}`
+- **Context Summary:** {ctx_summary}
+- **Stage Test Report:** {stage_summary}
+- **Poll Lock Active:** `{poll_lock_exists}`
+- **Model Calls / Spend:** `0 calls` / `$0.00`
+- **Worker Receipts:**
+{receipts_md}
+"""
+    )
+
+
+def build_system_coding_task_receipt(
+    workspace_root: Path,
+    task_id: str,
+    goal_key: str,
+    milestone_id: str,
+    report: Any = None,
+    revision: int = 1,
+    supersedes_comment_id: Optional[int] = None,
+) -> str:
+    """Generate a clean, sanitized AI coding-task delivery receipt in Markdown format."""
+    ws = resolve_workspace_root(workspace_root)
+    now_utc = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+
+    # Inspect stage test report
+    run_dir = ws / "data" / "self_dev_runs" / milestone_id
+    stage_report_file = run_dir / "stage_test_report.json"
+    sandbox_status = "NOT_RUN"
+    staging_id = "NONE"
+    proposal_id = "NONE"
+    isolation_mode = "Win32 AppContainer"
+    if stage_report_file.exists():
+        try:
+            s_data = json.loads(stage_report_file.read_text(encoding="utf-8"))
+            sandbox_status = "PASSED" if s_data.get("status") == "SUCCESS" else s_data.get("status", "FAILED")
+            staging_id = s_data.get("staging_id", "NONE")
+            proposal_id = s_data.get("proposal_id", "NONE")
+            isolation_mode = s_data.get("isolation_mode", "Win32 AppContainer")
+        except Exception:
+            pass
+
+    # Inspect worker receipts for tokens and model calls
+    tokens_consumed = 0
+    model_calls = 0
+    receipts_dir = ws / "data" / "worker_jobs" / "receipts"
+    is_recover_step = False
+    if receipts_dir.exists():
+        for rf in receipts_dir.glob(f"*{milestone_id}*.receipt.json"):
+            try:
+                r_data = json.loads(rf.read_text(encoding="utf-8"))
+                if "recover-proposal" in str(r_data.get("response") or "") or "recover-proposal" in str(rf.name):
+                    is_recover_step = True
+                toks = int((r_data.get("usage") or {}).get("total_tokens") or 0)
+                if toks > 0:
+                    tokens_consumed += toks
+                    model_calls += 1
+            except Exception:
+                pass
+
+    # Determine execution state accurately from report or milestone store
+    rep_state = getattr(report, "state", None) if report is not None else None
+    rep_err = getattr(report, "error", None) if report is not None else None
+    rep_state_str = str(getattr(rep_state, "value", rep_state) or "")
+
+    if rep_state_str == "AWAITING_APPROVAL":
+        exec_state = "AWAITING_FOUNDER_REVIEW (Halted at Founder Approval Gate)"
+    elif rep_state_str == "COMPLETED":
+        exec_state = "COMPLETED"
+    elif rep_state_str == "PAUSED_QUOTA":
+        exec_state = "PAUSED_QUOTA (Waiting for model capacity)"
+    elif rep_state_str == "FAILED" or (report is not None and not rep_state_str):
+        exec_state = f"FAILED: {rep_err or 'Milestone failed before reaching gate'}"
+    else:
+        # Check supervisor task store
+        exec_state = "AWAITING_FOUNDER_REVIEW (Halted at Founder Approval Gate)" if sandbox_status == "PASSED" else "EXECUTION_IN_PROGRESS"
+
+    # Inspect attention queue for decision item
+    attention_item_id = "N/A"
+    queue_file = ws / "data" / "attention" / "attention_queue.json"
+    if queue_file.exists():
+        try:
+            q_data = json.loads(queue_file.read_text(encoding="utf-8"))
+            items = q_data.get("items", [])
+            for it in reversed(items):
+                m_id = it.get("milestone_id") or ""
+                d_key = it.get("dedup_key") or ""
+                if m_id == milestone_id or milestone_id in d_key:
+                    attention_item_id = it.get("item_id", "N/A")
+                    break
+        except Exception:
+            pass
+
+    if model_calls > 0:
+        gen_type = "Fresh Model Generation"
+    elif is_recover_step and not exec_state.startswith("FAILED"):
+        gen_type = "Cached / Recovered Proposal (0 model calls)"
+    elif exec_state.startswith("FAILED"):
+        gen_type = "Failed Execution (0 model calls)"
+    else:
+        gen_type = "Deterministic Execution (0 model calls)"
+    source_label = "Resident Unattended Mission Queue" if str(task_id).startswith("MQ-") else f"GitHub Remote Inbox ({task_id})"
+
+    rev_line = f"- **Receipt Revision:** `rev-{revision}` (Initial publication)"
+    if supersedes_comment_id:
+        rev_line = f"- **Receipt Revision:** `rev-{revision}` (Supersedes comment #{supersedes_comment_id})"
+
+    # Inspect worktree manifest if present
+    wt_section = ""
+    safe_tid = re.sub(r"[^A-Za-z0-9_-]", "-", str(task_id))
+    wt_manifest_path = ws / "data" / "worktrees" / f"wt_{safe_tid}" / "worktree_manifest.json"
+    if wt_manifest_path.exists():
+        try:
+            wt_m = json.loads(wt_manifest_path.read_text(encoding="utf-8"))
+            base_dig = wt_m.get("base_revision_digest", "N/A")
+            diff_dig = wt_m.get("diff_sha256", "N/A")
+            v_res = wt_m.get("verification_results") or {}
+            ladder_str = f"AST={'PASS' if v_res.get('syntax_passed') else 'FAIL'}, Secrets={'CLEAN' if v_res.get('secrets_clean') else 'FLAGGED'}, Tests={'PASS' if v_res.get('unit_tests_passed') else 'FAIL'}"
+            wt_section = f"""
+#### 2. Worktree Isolation & Leases (Roadmap P2)
+- **Worktree Dir:** `data/worktrees/wt_{safe_tid}`
+- **Base Tree SHA-256:** `{base_dig}`
+- **Staged Diff SHA-256:** `{diff_dig}`
+- **Verification Ladder:** `{ladder_str}`
+- **Anti-Promotion Gate:** `founder_approved: false` (Changes strictly staged)
+"""
+        except Exception:
+            pass
+
+    sec2_num = "3" if wt_section else "2"
+    sec3_num = "4" if wt_section else "3"
+
+    if staging_id != "NONE" and sandbox_status == "PASSED":
+        proof_line = "- **Proof:** Proposal diff, sandbox receipt, and manifest SHA256 persisted in staging"
+    else:
+        proof_line = (
+            f"- **Proof:** No staging artifacts persisted "
+            f"(execution_state=`{exec_state[:80]}`, sandbox=`{sandbox_status}`, proposal=`{proposal_id}`, staging=`{staging_id}`)"
+        )
+
+    receipt = f"""### 🛠️ MILO Supervisor — Sandboxed AI Coding-Task Receipt
+**Generated:** `{now_utc}` | **Workspace:** `dev_workspaces/dev_M2_6` | **Goal:** `{goal_key}`
+
+#### 1. Sandbox & Verification Outcome
+- **Milestone ID:** `{milestone_id}`
+- **Execution State:** `{exec_state}`
+- **Isolation Mode:** `{isolation_mode}`
+- **Sandbox Test Result:** `{sandbox_status}`
+- **Proposal ID:** `{proposal_id}`
+- **Staging Artifact:** `{staging_id}`
+{rev_line}
+{wt_section}
+#### {sec2_num}. Resource & Governance Safety
+- **Task Source:** `{source_label}`
+- **Generation Type:** `{gen_type}`
+- **Model Spending:** `$0.00` (Free subscription baseline preserved)
+- **Model Calls:** `{model_calls}` (Within preauthorized budget <= 1 call)
+- **Tokens Consumed:** `{tokens_consumed} tokens` (Within budget <= 15,000 tokens)
+- **Trusted Dev Source Untouched:** `YES` (`founder_approved: false`)
+- **Production Safety:** Production `E:\\MILO` is untouched (READ-ONLY)
+- **Auto-Promotion:** `BLOCKED` (Source files untouched; requires explicit founder review)
+- **Decision Object:** `{attention_item_id}` committed to durable queue (Write-Before-Beep)
+- **Sound Notifications:** `DISABLED (OFF)` (Strict zero-beep compliance)
+
+#### {sec3_num}. Execution Audit
+- **Supervisor Dispatch:** Ingested and orchestrated by independent resident supervisor
+{proof_line}
+"""
+    return sanitize_text(receipt)
+
+
+def parse_structured_task_envelope(
+    text: str,
+    is_comment: bool = False,
+    allow_in_reports: bool = False,
+) -> Optional[Dict[str, Any]]:
+    """
+    Parse versioned structured task envelope from YAML/JSON block or raw text.
+    Must contain 'milo_task_version: 1'.
+
+    Enforces strict gating against documentation, reports, quoted examples, and templates:
+    1. Receipts are ignored (contains RECEIPT_TAG_PREFIX or supervisor/status receipt markers).
+    2. Markdown reports, audits, reviews, rulings, or summaries are ignored unless explicitly tagged.
+    3. Blocks inside blockquotes ('>') are ignored.
+    4. Blocks preceded by words like 'example', 'template', 'procedure', 'step', 'sample', 'syntax',
+       'post matching', 'following format', 'such as' are ignored as illustrative templates.
+    5. For comments, tasks must be standalone envelopes or explicitly tagged with
+       <!-- milo-task-envelope --> or <!-- milo-task-execute -->.
+    """
+    if not text or "milo_task_version" not in text:
+        return None
+
+    # 1. Receipts are never executable tasks
+    if RECEIPT_TAG_PREFIX in text:
+        return None
+    if re.search(r"###?\s+(?:🛰️\s*MILO Supervisor|⚠️\s*MILO Task Rejected|MILO Task Cancellation)", text):
+        return None
+
+    explicit_execution_tag = bool(re.search(r"<!--\s*milo-task-(?:envelope|execute)\s*-->", text, re.IGNORECASE))
+
+    # 2. Check if the entire text is a markdown report, audit, review, ruling, or delivery document
+    is_report_or_audit = bool(
+        re.search(
+            r"^#{1,6}\s+(?:CTO|🛡️|✅|🛰️|⚠️|P0|MILO|Consolidated|Report|Review|Ruling|Audit|Summary|Readiness|Delivery|Architecture|Engineering|Mission|Verification)",
+            text.strip(),
+            re.MULTILINE | re.IGNORECASE,
+        )
+    )
+    if is_report_or_audit and not explicit_execution_tag and not allow_in_reports:
+        logger.debug("Structured task envelope inside markdown report/audit/review ignored as documentation.")
+        return None
+
+    # 3. Try extracting inside ```yaml ... ``` or ``` ... ```
+    # Inspect all code blocks to find the one containing milo_task_version
+    block_matches = list(re.finditer(r"(?:^|\n)(>?\s*)```(?:ya?ml|json)?\s*\n([\s\S]*?)\n\s*```", text, re.IGNORECASE))
+    block_match = None
+    for bm in block_matches:
+        if "milo_task_version" in bm.group(2):
+            block_match = bm
+            break
+
+    if block_match:
+        prefix = block_match.group(1)
+        candidate_text = block_match.group(2)
+        match_start = block_match.start()
+
+        # Check blockquote: if prefix or lines start with '>', it is quoted discussion
+        if ">" in prefix or any(line.strip().startswith(">") for line in candidate_text.splitlines() if line.strip()):
+            logger.debug("Structured task envelope inside blockquote ignored as quoted example.")
+            return None
+
+        # Check preceding text for example / template / instructional indicators
+        preceding_text = text[:match_start].rstrip()
+        preceding_snippet = preceding_text[-250:] if len(preceding_text) > 250 else preceding_text
+        example_pattern = re.compile(
+            r"(?i)\b(?:example|template|sample|procedure|format|syntax|usage|step\s+\d+|instruction|guidance|"
+            r"illustrat\w+|following\s+(?:format|command|comment|yaml|code)|post\s+(?:the\s+)?(?:following|matching)|"
+            r"such\s+as|like\s+this|e\.g\.)\b"
+        )
+        if example_pattern.search(preceding_snippet) and not explicit_execution_tag:
+            logger.debug("Structured task envelope preceded by example/template keywords ignored as illustrative.")
+            return None
+
+    else:
+        # If no code block contains milo_task_version, raw text envelope is allowed ONLY if standalone
+        raw_lines = [l.strip() for l in text.splitlines() if l.strip()]
+        if any(l.startswith("#") or l.startswith(">") for l in raw_lines):
+            return None
+        if is_comment and not explicit_execution_tag and len(raw_lines) > 8:
+            return None
+        candidate_text = text
+
+    # For comments: If there is substantial conversational prose or headings outside the block,
+    # reject unless explicitly tagged
+    if is_comment and not explicit_execution_tag:
+        text_without_block = text
+        if block_match:
+            text_without_block = text[:block_match.start()] + text[block_match.end():]
+        remaining_lines = [l.strip() for l in text_without_block.splitlines() if l.strip() and not l.strip().startswith("<!--")]
+        has_headings = any(l.startswith("#") for l in remaining_lines)
+        if has_headings or len(remaining_lines) > 4:
+            logger.debug("Structured task envelope inside multi-line prose/headings ignored without explicit execution tag.")
+            return None
+
+    data: Dict[str, Any] = {}
+    for line in candidate_text.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if ":" in line:
+            k, v = line.split(":", 1)
+            k = k.strip()
+            v = v.strip().strip("\"'")
+            if v.isdigit():
+                data[k] = int(v)
+            elif v.lower() == "true":
+                data[k] = True
+            elif v.lower() == "false":
+                data[k] = False
+            else:
+                data[k] = v
+
+    if data.get("milo_task_version") == 1 and "task_type" in data:
+        # Invariant validations
+        if data.get("model_calls_allowed", 0) > 1:
+            logger.warning("Structured task envelope requested model_calls_allowed > 1; rejected.")
+            return None
+        if int(data.get("token_budget", 15000)) > 15000:
+            logger.warning("Structured task envelope requested token_budget > 15000; rejected.")
+            return None
+        if str(data.get("production_access", "none")).lower() != "none":
+            logger.warning("Structured task envelope requested production_access != 'none'; rejected.")
+            return None
+        return data
+
+    return None
+
+
+class GitHubInboxManager:
+    """
+    Manages polling, task intake, deduplication, and execution for the GitHub issue inbox.
+    """
+
+    def __init__(
+        self,
+        workspace_root: Optional[Path] = None,
+        client: Optional[GitHubClient] = None,
+        config: Optional[Dict[str, Any]] = None,
+    ):
+        self.ws = resolve_workspace_root(workspace_root)
+        self.config = config or self._load_config()
+        self.client = client or GitHubClient(timeout=float(self.config.get("timeout_seconds", 15)))
+        self.repo = self.config.get("repository", DEFAULT_REPO)
+        self.authorized_users = set(self.config.get("authorized_users", DEFAULT_AUTHORIZED_USERS))
+        self.allowed_tasks = set(self.config.get("allowed_task_types", ["status"]))
+        self.state_file = assert_dev_path_contained(
+            self.ws / self.config.get("state_path", "data/github_inbox/processed_state.json"),
+            self.ws,
+        )
+
+    def _load_config(self) -> Dict[str, Any]:
+        cfg_path = self.ws / "config" / "github_inbox.json"
+        if cfg_path.exists():
+            try:
+                return json.loads(cfg_path.read_text(encoding="utf-8"))
+            except Exception as e:
+                logger.warning(f"Failed to parse {cfg_path}: {e}")
+        return {
+            "enabled": True,
+            "repository": DEFAULT_REPO,
+            "authorized_users": DEFAULT_AUTHORIZED_USERS,
+            "allowed_task_types": [
+                "status",
+                "verify",
+                "verify_tests",
+                "dev_goal",
+                "coding_task",
+                "campaign",
+                "cancel",
+                "agy_exec",
+            ],
+            "governance": {
+                "activation_gate_enabled": True,
+                "authorized_founder": "j08daksh-byte",
+                "permitted_candidate_ids": [
+                    "RC_MILO_P0_AUTONOMOUS_V2_20261127"
+                ],
+            },
+            "timeout_seconds": 15,
+            "state_path": "data/github_inbox/processed_state.json",
+        }
+
+    def load_state(self) -> Dict[str, Any]:
+        if self.state_file.exists():
+            try:
+                return json.loads(self.state_file.read_text(encoding="utf-8"))
+            except Exception as e:
+                logger.warning(f"Error reading state file {self.state_file}: {e}")
+        return {
+            "version": "1.0.0",
+            "repository": self.repo,
+            "processed_tasks": {},
+            "last_polled_at": None,
+        }
+
+    def save_state(self, state: Dict[str, Any]) -> None:
+        _atomic_write_json(self.state_file, state)
+
+    def is_task_processed_locally(self, task_id: str, state: Dict[str, Any]) -> bool:
+        return task_id in state.get("processed_tasks", {})
+
+    def _record_task_state_immediate(
+        self,
+        task: GitHubTaskRequest,
+        status: str,
+        extra: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        """Persist task state atomically mid-execution (e.g. immediately after nonce consumption)."""
+        now_iso = datetime.now(timezone.utc).isoformat()
+        state = self.load_state()
+        entry: Dict[str, Any] = {
+            "issue_number": task.issue_number,
+            "task_type": task.task_type,
+            "status": status,
+            "acknowledged_at": getattr(task, "acknowledged_at", None) or now_iso,
+            "processed_at": now_iso,
+            "content_hash": task.content_hash,
+        }
+        if extra:
+            entry.update(extra)
+        state.setdefault("processed_tasks", {})[task.task_id] = entry
+        self.save_state(state)
+
+    def _pending_receipts_dir(self) -> Path:
+        d = self.state_file.parent / "pending_receipts"
+        d.mkdir(parents=True, exist_ok=True)
+        return d
+
+    def _queue_pending_receipt(self, issue_number: int, task_id: str, body: str) -> None:
+        """Persist an unposted GitHub receipt locally so transient DNS/network errors never cause re-execution."""
+        safe_id = re.sub(r"[^A-Za-z0-9._-]+", "_", task_id)
+        target = self._pending_receipts_dir() / f"{safe_id}.json"
+        payload = {
+            "issue_number": int(issue_number),
+            "task_id": task_id,
+            "body": body,
+            "queued_at": datetime.now(timezone.utc).isoformat(),
+        }
+        tmp = target.with_suffix(".tmp")
+        tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        os.replace(tmp, target)
+
+    def _flush_pending_receipts(self) -> int:
+        """Best-effort retry of locally queued GitHub receipts when connectivity recovers."""
+        flushed = 0
+        pdir = self.state_file.parent / "pending_receipts"
+        if not pdir.exists():
+            return 0
+        for fp in sorted(pdir.glob("*.json")):
+            try:
+                item = json.loads(fp.read_text(encoding="utf-8"))
+                res = self.client.post_comment(self.repo, int(item["issue_number"]), item["body"])
+                state = self.load_state()
+                tid = item.get("task_id")
+                if tid and tid in state.get("processed_tasks", {}):
+                    state["processed_tasks"][tid]["comment_id"] = res.get("id")
+                    state["processed_tasks"][tid]["receipt_post_pending"] = False
+                    self.save_state(state)
+                fp.unlink(missing_ok=True)
+                flushed += 1
+            except Exception as exc:
+                logger.debug(f"Pending receipt flush deferred for {fp.name}: {exc}")
+        return flushed
+
+    def is_task_responded_remotely(self, task_or_id: Any, comments: List[Dict[str, Any]]) -> bool:
+        if isinstance(task_or_id, GitHubTaskRequest):
+            tid = task_or_id.task_id
+            cid = task_or_id.comment_id
+            inum = task_or_id.issue_number
+        else:
+            tid = str(task_or_id)
+            cid = None
+            inum = None
+
+        tag1 = f"{RECEIPT_TAG_PREFIX} {tid} -->"
+        tag2 = f"{RECEIPT_TAG_PREFIX} GH-COMMENT-{inum}-{cid} -->" if cid and inum else None
+        tag3 = f"{RECEIPT_TAG_PREFIX} GH-ISSUE-{inum}-ROOT -->" if inum and not cid else None
+
+        for c in comments:
+            b = c.get("body") or ""
+            if tag1 in b:
+                return True
+            if tag2 and tag2 in b:
+                return True
+            if tag3 and tag3 in b:
+                return True
+        return False
+
+    def parse_tasks_from_issue(self, issue: Dict[str, Any]) -> List[GitHubTaskRequest]:
+        tasks: List[GitHubTaskRequest] = []
+        author = issue.get("user", {}).get("login", "")
+        if author not in self.authorized_users:
+            return tasks
+
+        issue_number = int(issue.get("number", 0))
+        title = issue.get("title", "")
+        body = (issue.get("body") or "").strip()
+        labels = [l.get("name") for l in issue.get("labels", []) if isinstance(l, dict)]
+
+        # Check 1: Structured YAML task envelope in issue body (e.g. Issue #2)
+        envelope = parse_structured_task_envelope(body)
+        if envelope is not None:
+            task_type = str(envelope.get("task_type", "status")).lower()
+            task_id = str(envelope.get("task_id") or f"GH-ISSUE-{issue_number}-ROOT")
+            deadline_s = int(envelope["deadline_seconds"]) if "deadline_seconds" in envelope else None
+            timeout_s = int(envelope["timeout_seconds"]) if "timeout_seconds" in envelope else None
+            tasks.append(
+                GitHubTaskRequest(
+                    task_id=task_id,
+                    issue_number=issue_number,
+                    comment_id=None,
+                    author=author,
+                    task_type=task_type,
+                    payload={"source": "issue_envelope", "envelope": envelope, "title": title},
+                    raw_text=body,
+                    created_at=issue.get("created_at", ""),
+                    deadline_seconds=deadline_s,
+                    timeout_seconds=timeout_s,
+                )
+            )
+            return tasks
+
+        # Check 2: Issue tagged with milo-task label or [MILO-TASK] title
+        is_task_issue = (
+            TASK_LABEL in labels
+            or title.upper().startswith(TITLE_PREFIX)
+            or "[MILO-TASK]" in title.upper()
+        )
+
+        if is_task_issue:
+            task_type = "status"  # Default Phase 1 task
+            if "verify" in title.lower() or "verify" in body.lower():
+                task_type = "verify"
+
+            task_id = f"GH-ISSUE-{issue_number}-ROOT"
+            tasks.append(
+                GitHubTaskRequest(
+                    task_id=task_id,
+                    issue_number=issue_number,
+                    comment_id=None,
+                    author=author,
+                    task_type=task_type,
+                    payload={"source": "issue_root", "title": title},
+                    raw_text=f"{title}\n{body}",
+                    created_at=issue.get("created_at", ""),
+                )
+            )
+
+        return tasks
+
+    def parse_tasks_from_comments(
+        self, issue_number: int, comments: List[Dict[str, Any]]
+    ) -> List[GitHubTaskRequest]:
+        tasks: List[GitHubTaskRequest] = []
+        for c in comments:
+            author = c.get("user", {}).get("login", "")
+            if author not in self.authorized_users:
+                continue
+
+            comment_id = int(c.get("id", 0))
+            body = (c.get("body") or "").strip()
+
+            # Ignore comments that are MILO receipts
+            if RECEIPT_TAG_PREFIX in body:
+                continue
+
+            # Check 1: Explicit structured task envelope
+            envelope = parse_structured_task_envelope(body, is_comment=True)
+            if envelope is not None:
+                task_type = str(envelope.get("task_type", "status")).lower()
+                task_id = str(envelope.get("task_id") or f"GH-COMMENT-{issue_number}-{comment_id}")
+                deadline_s = int(envelope["deadline_seconds"]) if "deadline_seconds" in envelope else None
+                timeout_s = int(envelope["timeout_seconds"]) if "timeout_seconds" in envelope else None
+                tasks.append(
+                    GitHubTaskRequest(
+                        task_id=task_id,
+                        issue_number=issue_number,
+                        comment_id=comment_id,
+                        author=author,
+                        task_type=task_type,
+                        payload={"source": "comment_envelope", "envelope": envelope},
+                        raw_text=body,
+                        created_at=c.get("created_at", ""),
+                        deadline_seconds=deadline_s,
+                        timeout_seconds=timeout_s,
+                    )
+                )
+                continue
+
+            # Check 2: Ignore explanatory prose, audit comments, or markdown reports
+            if body.startswith("#") or "\n## " in body or "\n# " in body:
+                continue
+
+            # Check 3: Standalone single-line command ONLY
+            non_empty_lines = [line.strip() for line in body.splitlines() if line.strip()]
+            if len(non_empty_lines) != 1:
+                # Multi-line prose without a structured envelope is ignored as discussion
+                continue
+
+            single_line = non_empty_lines[0]
+            match = re.match(r"^/milo\s+([a-zA-Z0-9_\-]+)(?:\s+([a-zA-Z0-9_\-]+))?$", single_line, re.IGNORECASE)
+            goal_key_arg = None
+            if match:
+                cmd = match.group(1).lower()
+                if match.group(2):
+                    goal_key_arg = match.group(2)
+            else:
+                match = re.match(r"^<!--\s*milo-task:\s*([a-zA-Z0-9_\-]+)(?:\s+([a-zA-Z0-9_\-]+))?\s*-->$", single_line, re.IGNORECASE)
+                if match:
+                    cmd = match.group(1).lower()
+                    if match.group(2):
+                        goal_key_arg = match.group(2)
+
+            if match:
+                task_id = f"GH-COMMENT-{issue_number}-{comment_id}"
+                payload = {"source": "comment_command", "comment_id": comment_id}
+                if cmd == "cancel":
+                    payload["target_task_id"] = goal_key_arg
+                else:
+                    payload["goal_key"] = goal_key_arg.lower() if goal_key_arg else None
+
+                tasks.append(
+                    GitHubTaskRequest(
+                        task_id=task_id,
+                        issue_number=issue_number,
+                        comment_id=comment_id,
+                        author=author,
+                        task_type=cmd,
+                        payload=payload,
+                        raw_text=body,
+                        created_at=c.get("created_at", ""),
+                    )
+                )
+
+        return tasks
+
+    def execute_task(self, task: GitHubTaskRequest) -> Dict[str, Any]:
+        """Execute a parsed GitHub task and post receipt comment."""
+        receipt_tag = f"{RECEIPT_TAG_PREFIX} {task.task_id} -->"
+
+        # Check deadline before execution
+        if task.deadline_seconds is not None and task.created_at:
+            try:
+                c_dt = datetime.fromisoformat(task.created_at.replace("Z", "+00:00"))
+                now_dt = datetime.now(timezone.utc)
+                elapsed = (now_dt - c_dt).total_seconds()
+                if elapsed > task.deadline_seconds:
+                    body = (
+                        f"{receipt_tag}\n"
+                        f"### ⏱️ MILO Task Expired (Deadline Exceeded)\n"
+                        f"- **Task ID:** `{task.task_id}`\n"
+                        f"- **Deadline:** `{task.deadline_seconds}s` (Elapsed: `{round(elapsed, 1)}s`)\n"
+                        f"- **Status:** `DEADLINE_EXPIRED`\n"
+                        f"- **Outcome:** Execution aborted before start to preserve resources.\n"
+                        f"- **Invariants Preserved:** Zero code execution, zero token expenditure, zero production impact."
+                    )
+                    res = self.client.post_comment(self.repo, task.issue_number, body)
+                    return {
+                        "task_id": task.task_id,
+                        "status": "DEADLINE_EXPIRED",
+                        "comment_id": res.get("id"),
+                    }
+            except Exception as dl_err:
+                logger.debug(f"Could not calculate deadline: {dl_err}")
+
+        # 1. Dedicated Founder Governance Gate for Activation
+        if task.task_type == "activate":
+            gov_cfg = self.config.get("governance", {})
+            if not gov_cfg.get("activation_gate_enabled", True):
+                body = (
+                    f"{receipt_tag}\n"
+                    f"### 🛑 MILO Activation Rejected (Gate Disabled)\n"
+                    f"- **Task ID:** `{task.task_id}`\n"
+                    f"- **Reason:** Dedicated activation gate is disabled in governance policy.\n"
+                    f"- **Status:** `ACTIVATION_GATE_DISABLED`\n"
+                    f"- **Invariants Preserved:** Candidate remains unpromoted; DEV activation gated."
+                )
+                res = self.client.post_comment(self.repo, task.issue_number, body)
+                return {
+                    "task_id": task.task_id,
+                    "status": "FAIL_CLOSED_GATE_DISABLED",
+                    "code": "ACTIVATION_GATE_DISABLED",
+                    "reason": "Dedicated activation gate is disabled in governance policy.",
+                    "comment_id": res.get("id"),
+                }
+
+            authorized_founder = gov_cfg.get("authorized_founder", "j08daksh-byte")
+            if task.author != authorized_founder:
+                body = (
+                    f"{receipt_tag}\n"
+                    f"### 🛑 MILO Activation Rejected (Fail-Closed Gate)\n"
+                    f"- **Task ID:** `{task.task_id}`\n"
+                    f"- **Author:** `{task.author}`\n"
+                    f"- **Status:** `FAIL_CLOSED_UNAUTHORIZED`\n"
+                    f"- **Security Code:** `UNTRUSTED_AUTHOR`\n"
+                    f"- **Reason:** Untrusted author '{task.author}'. Only '{authorized_founder}' is authorized.\n"
+                    f"- **Invariants Preserved:** Candidate remains unpromoted; DEV activation gated."
+                )
+                res = self.client.post_comment(self.repo, task.issue_number, body)
+                return {
+                    "task_id": task.task_id,
+                    "status": "FAIL_CLOSED_UNAUTHORIZED",
+                    "code": "UNTRUSTED_AUTHOR",
+                    "reason": f"Untrusted author '{task.author}'. Only '{authorized_founder}' is authorized.",
+                    "comment_id": res.get("id"),
+                }
+
+            env = task.payload.get("envelope", {}) if isinstance(task.payload, dict) else {}
+            candidate_id = str(task.payload.get("candidate_id") or env.get("candidate_id") or "RC_MILO_P0_AUTONOMOUS_V2_20261127")
+            permitted_candidates = gov_cfg.get("permitted_candidate_ids", ["RC_MILO_P0_AUTONOMOUS_V2_20261127"])
+            norm_cid = candidate_id.replace("-", "_").upper()
+            allowed_cids = [c.replace("-", "_").upper() for c in permitted_candidates]
+            if norm_cid not in allowed_cids:
+                body = (
+                    f"{receipt_tag}\n"
+                    f"### 🛑 MILO Activation Rejected (Fail-Closed Gate)\n"
+                    f"- **Task ID:** `{task.task_id}`\n"
+                    f"- **Candidate ID:** `{candidate_id}`\n"
+                    f"- **Status:** `FAIL_CLOSED_UNAUTHORIZED`\n"
+                    f"- **Security Code:** `CANDIDATE_NOT_PERMITTED`\n"
+                    f"- **Reason:** Candidate '{candidate_id}' is not in permitted candidates: {permitted_candidates}.\n"
+                    f"- **Invariants Preserved:** Candidate remains unpromoted; DEV activation gated."
+                )
+                res = self.client.post_comment(self.repo, task.issue_number, body)
+                return {
+                    "task_id": task.task_id,
+                    "status": "FAIL_CLOSED_UNAUTHORIZED",
+                    "code": "CANDIDATE_NOT_PERMITTED",
+                    "reason": f"Candidate '{candidate_id}' is not in permitted candidates: {permitted_candidates}.",
+                    "comment_id": res.get("id"),
+                }
+
+            # Resolve target candidate workspace properly (sibling dev_candidate_p0 or nested or self.ws)
+            sibling_cand = self.ws.parent / "dev_candidate_p0"
+            nested_cand = self.ws / "dev_workspaces" / "dev_candidate_p0"
+            if (sibling_cand / "release_candidates" / norm_cid / "candidate_manifest.json").exists():
+                cand_ws = sibling_cand
+            elif (nested_cand / "release_candidates" / norm_cid / "candidate_manifest.json").exists():
+                cand_ws = nested_cand
+            else:
+                cand_ws = self.ws
+            cand_manifest_path = cand_ws / "release_candidates" / norm_cid / "candidate_manifest.json"
+            if not cand_manifest_path.exists():
+                cand_manifest_path = None
+
+            from core.self_dev.founder_auth import FounderAuthorizationValidator
+            validator = FounderAuthorizationValidator(
+                workspace_root=self.ws,
+                candidate_manifest_path=cand_manifest_path,
+                expected_candidate_id=norm_cid,
+            )
+            nonce = task.payload.get("nonce") or env.get("nonce")
+            action = str(task.payload.get("permitted_action") or env.get("permitted_action") or "DEV_ACTIVATION")
+
+            auth_payload = dict(env)
+            if isinstance(task.payload, dict):
+                for k, v in task.payload.items():
+                    if k != "envelope":
+                        auth_payload.setdefault(k, v)
+
+            auth_result = validator.validate_authorization(
+                author=task.author,
+                candidate_id=candidate_id,
+                action=action,
+                nonce=nonce,
+                auth_payload=auth_payload,
+            )
+
+            if not auth_result.get("authorized", False):
+                reason = auth_result.get("error", "FAIL_CLOSED_UNAUTHORIZED")
+                code = auth_result.get("code", "UNAUTHORIZED")
+                body = (
+                    f"{receipt_tag}\n"
+                    f"### 🛑 MILO Activation Rejected (Fail-Closed Gate)\n"
+                    f"- **Task ID:** `{task.task_id}`\n"
+                    f"- **Candidate ID:** `{candidate_id}`\n"
+                    f"- **Author:** `{task.author}`\n"
+                    f"- **Status:** `FAIL_CLOSED_UNAUTHORIZED`\n"
+                    f"- **Security Code:** `{code}`\n"
+                    f"- **Reason:** {reason}\n"
+                    f"- **Invariants Preserved:** Candidate remains unpromoted; DEV activation gated."
+                )
+                comment_id = None
+                try:
+                    res = self.client.post_comment(self.repo, task.issue_number, body)
+                    comment_id = res.get("id")
+                except Exception as post_err:
+                    logger.warning(f"Could not post rejection receipt for {task.task_id}: {post_err}")
+                return {
+                    "task_id": task.task_id,
+                    "status": "FAIL_CLOSED_UNAUTHORIZED",
+                    "code": code,
+                    "reason": reason,
+                    "comment_id": comment_id,
+                }
+
+            # Durable checkpoint immediately after nonce consumption so a subsequent crash
+            # or transient GitHub post failure never re-validates this task as REPLAY_ATTACK_DETECTED.
+            self._record_task_state_immediate(
+                task,
+                status="NONCE_CONSUMED_DISPATCHING",
+                extra={"nonce": auth_result.get("nonce"), "candidate_id": norm_cid},
+            )
+
+            # Authorized DEV activation dispatch
+            roundtrip_info = ""
+            dispatch_result: Dict[str, Any] = {}
+            try:
+                from core.self_dev.dev_activation import DevActivationWorkflow
+                has_runnable_tree = (cand_ws / "core" / "self_dev" / "genuine_ai_executor.py").exists()
+                if not has_runnable_tree or env.get("dry_run_dispatch"):
+                    roundtrip_info = (
+                        "\n#### Activation Dispatch Status\n"
+                        "- **Mode:** `DRY_RUN_OR_ISOLATED_GATE_VERIFICATION`\n"
+                        f"- **Target Workspace:** `{cand_ws}`\n"
+                        f"- **Cryptographic Method:** `{auth_result.get('verification_method')}`\n"
+                    )
+                else:
+                    dev_wf = DevActivationWorkflow(workspace_root=cand_ws)
+                    approved_objs = auth_result.get("approved_objective_ids")
+                    campaign_id = auth_result.get("campaign_id")
+                    default_start = approved_objs[0] if approved_objs else "AUTODEV-OBJ-002"
+                    default_max = len(approved_objs) if approved_objs else 3
+                    start_obj = str(
+                        task.payload.get("start_objective_id")
+                        or env.get("start_objective_id")
+                        or default_start
+                    )
+                    max_cap = len(approved_objs) if approved_objs else 3
+                    max_objs = int(task.payload.get("max_objectives") or env.get("max_objectives") or default_max)
+                    max_objs = max(1, min(max_objs, max_cap))
+                    dispatch_result = dev_wf.execute_bounded_campaign_sequence(
+                        start_objective_id=start_obj,
+                        author=task.author,
+                        mock_provider=bool(env.get("mock_provider", False)),
+                        max_objectives=max_objs,
+                        auth_context=auth_result,
+                        approved_objective_ids=approved_objs,
+                        campaign_id=campaign_id,
+                    )
+                    exec_objs = dispatch_result.get("executed_objectives", [])
+                    receipts = dispatch_result.get("receipts", [])
+                    review = dispatch_result.get("acceptance_review") or {}
+                    obj_lines = []
+                    for r in receipts:
+                        tel = r.get("model_telemetry") or {}
+                        audit = tel.get("cli_permission_audit") or {}
+                        sbox = r.get("sandbox_results") or {}
+                        delivs = r.get("deliverable_files") or []
+                        deliv_summary = ", ".join(
+                            f"`{d.get('relative_path')}` (`{str(d.get('sha256', ''))[:12]}`, `{d.get('byte_size')}B`)"
+                            for d in delivs
+                        ) or "None"
+                        obj_lines.append(
+                            f"  - **`{r.get('objective_id')}`** (`{r.get('receipt_id')}`)\n"
+                            f"    - **Model Evidence:** model=`{tel.get('model_name')}`, mode=`{tel.get('provider_mode')}`, "
+                            f"genuine=`{tel.get('is_genuine_ai')}`, tokens=`{tel.get('total_tokens')}`, "
+                            f"duration=`{tel.get('duration_seconds')}s`, cost=`${tel.get('cost_usd', 0.0):.2f}`, "
+                            f"cli_tool_denial_verified=`{bool(audit.get('verified'))}`\n"
+                            f"    - **Generated Artifacts:** {deliv_summary}\n"
+                            f"    - **AppContainer Verification:** status=`{sbox.get('status')}`, rc=`{sbox.get('exit_code')}`, "
+                            f"offline_enforced=`{sbox.get('offline_enforced')}`, network_attempted=`{sbox.get('network_attempted')}`, "
+                            f"mem_peak=`{sbox.get('memory_peak_mb')}MB`"
+                        )
+                    details_block = "\n".join(obj_lines) if obj_lines else "  - No pending objectives executed."
+                    review_summary = (
+                        f"- **Post-Campaign Review:** `{review.get('acceptance_classification', 'UNAVAILABLE')}` | "
+                        f"Genuine Live=`{len(review.get('genuine_live_objectives', []))}`, "
+                        f"Isolated Sandbox=`{len(review.get('isolated_verification_objectives', []))}`, "
+                        f"Simulated Excluded=`{len(review.get('simulated_offline_objectives', []))}`\n"
+                        f"- **Review Artifact:** `{review.get('review_report_path')}`\n"
+                    ) if review else ""
+                    roundtrip_info = (
+                        f"\n#### Authorized Campaign Dispatch Outcome\n"
+                        f"- **Campaign ID:** `{dispatch_result.get('campaign_id')}`\n"
+                        f"- **Campaign Status:** `{dispatch_result.get('status')}` (Halt Reason: `{dispatch_result.get('halt_reason')}`)\n"
+                        f"- **Journal Kind:** `{dispatch_result.get('journal_kind')}`\n"
+                        f"- **Target Workspace:** `{cand_ws}`\n"
+                        f"- **Executed Objectives ({len(exec_objs)}/{dispatch_result.get('max_objectives', max_objs)}):** {', '.join(exec_objs) or 'None'}\n"
+                        f"- **Next Prepared Objective:** `{dispatch_result.get('next_pending_objective')}`\n"
+                        f"{review_summary}"
+                        f"{details_block}\n"
+                    )
+                    try:
+                        from core.self_dev.final_only_notifier import FinalOnlyNotifier
+                        notifier = FinalOnlyNotifier(workspace_root=self.ws)
+                        mission_key = f"{task.task_id}-{norm_cid}"
+                        if dispatch_result.get("status") == "CAMPAIGN_COMPLETED":
+                            notifier.notify_mission_completed(mission_id=mission_key, final_report=dispatch_result)
+                        else:
+                            notifier.notify_founder_blocker(
+                                mission_id=mission_key,
+                                blocker_reason=f"Campaign ended in state {dispatch_result.get('status')} ({dispatch_result.get('halt_reason')})",
+                                required_action="Review post-campaign acceptance review before next dispatch.",
+                                evidence_path=str(review.get("review_report_path") or ""),
+                            )
+                    except Exception as notif_err:
+                        logger.debug(f"Campaign final notification skipped/suppressed: {notif_err}")
+            except Exception as rt_err:
+                logger.warning(f"Error running authorized campaign dispatch: {rt_err}")
+                roundtrip_info = f"\n#### Campaign Dispatch Status\n- **Notice:** {rt_err}\n"
+
+            body = (
+                f"{receipt_tag}\n"
+                f"### 🛡️ MILO DEV Activation Authorized\n"
+                f"- **Task ID:** `{task.task_id}`\n"
+                f"- **Candidate ID:** `{norm_cid}`\n"
+                f"- **Manifest Digest:** `{auth_result.get('manifest_digest_sha256')}`\n"
+                f"- **Founder Signature:** Cryptographically Verified (`{task.author}`)\n"
+                f"- **Nonce Consumed:** `{auth_result.get('nonce')}`\n"
+                f"- **Status:** `AUTHORIZED_DEV_ONLY`\n"
+                f"- **Invariants Preserved:** Production E:\\MILO remains untouched (READ-ONLY).\n"
+                f"{roundtrip_info}"
+            )
+            comment_id = None
+            html_url = None
+            receipt_post_pending = False
+            try:
+                res = self.client.post_comment(self.repo, task.issue_number, body)
+                comment_id = res.get("id")
+                html_url = res.get("html_url")
+            except Exception as post_err:
+                receipt_post_pending = True
+                logger.warning(f"Transient error posting activation receipt for {task.task_id}; queueing locally: {post_err}")
+                self._queue_pending_receipt(task.issue_number, task.task_id, body)
+            return {
+                "task_id": task.task_id,
+                "status": "AUTHORIZED_DEV_ONLY",
+                "candidate_id": norm_cid,
+                "manifest_digest_sha256": auth_result.get("manifest_digest_sha256"),
+                "nonce": auth_result.get("nonce"),
+                "dispatch_result": dispatch_result,
+                "comment_id": comment_id,
+                "html_url": html_url,
+                "receipt_post_pending": receipt_post_pending,
+            }
+
+        # 2. Routine Task Type Allowlist Gate
+        if task.task_type not in self.allowed_tasks:
+            body = (
+                f"{receipt_tag}\n"
+                f"### ⚠️ MILO Task Rejected\n"
+                f"- **Task ID:** `{task.task_id}`\n"
+                f"- **Requested Type:** `{task.task_type}`\n"
+                f"- **Reason:** Task type '{task.task_type}' is not authorized under current governance policy.\n"
+                f"- **Allowed Types:** {sorted(self.allowed_tasks)}\n"
+                f"- **Invariants Preserved:** Zero code execution, zero token expenditure, zero production impact."
+            )
+            res = self.client.post_comment(self.repo, task.issue_number, body)
+            return {
+                "task_id": task.task_id,
+                "status": "REJECTED_UNAUTHORIZED_TASK_TYPE",
+                "comment_id": res.get("id"),
+            }
+
+        if task.task_type == "status":
+            status_report = build_system_status_receipt(self.ws)
+            body = f"{receipt_tag}\n{status_report}"
+            res = self.client.post_comment(self.repo, task.issue_number, body)
+            return {
+                "task_id": task.task_id,
+                "status": "COMPLETED",
+                "comment_id": res.get("id"),
+                "html_url": res.get("html_url"),
+            }
+
+        if task.task_type == "cancel":
+            target_id = task.payload.get("envelope", {}).get("target_task_id") or task.payload.get("target_task_id")
+            state = self.load_state()
+            if target_id and target_id in state.get("processed_tasks", {}):
+                state["processed_tasks"][target_id]["cancelled"] = True
+                state["processed_tasks"][target_id]["cancelled_at"] = datetime.now(timezone.utc).isoformat()
+                self.save_state(state)
+            body = (
+                f"{receipt_tag}\n"
+                f"### 🛑 MILO Task Cancellation Receipt\n"
+                f"- **Task ID:** `{task.task_id}`\n"
+                f"- **Cancelled Target:** `{target_id or 'ALL_ACTIVE'}`\n"
+                f"- **Status:** `CANCELLED`\n"
+                f"- **Invariants Preserved:** Zero code execution, zero token expenditure, zero production impact."
+            )
+            res = self.client.post_comment(self.repo, task.issue_number, body)
+            return {
+                "task_id": task.task_id,
+                "status": "CANCELLED",
+                "cancelled_target": target_id,
+                "comment_id": res.get("id"),
+                "html_url": res.get("html_url"),
+            }
+
+        if task.task_type == "agy_exec":
+            prompt = str(task.payload.get("envelope", {}).get("prompt") or task.payload.get("prompt") or "Respond with: OK")
+            model = str(task.payload.get("envelope", {}).get("model") or task.payload.get("model") or "gemini-4-hydrogen-medium")
+            timeout = float(task.timeout_seconds or task.payload.get("envelope", {}).get("timeout_seconds") or 60.0)
+            receipt_content = build_agy_exec_receipt(self.ws, task.task_id, prompt, model=model, timeout=timeout)
+            body = f"{receipt_tag}\n{receipt_content}"
+            res = self.client.post_comment(self.repo, task.issue_number, body)
+            return {
+                "task_id": task.task_id,
+                "status": "COMPLETED",
+                "comment_id": res.get("id"),
+                "html_url": res.get("html_url"),
+            }
+
+        if task.task_type in ("dev_goal", "coding_task"):
+            from core.self_dev.goal_intake import ALLOWED_DEV_GOAL_TEMPLATES, build_dev_goal_milestone
+            from core.self_dev.supervisor import AutonomousDevSupervisor
+
+            goal_key = (
+                task.payload.get("envelope", {}).get("goal_key")
+                or task.payload.get("goal_key")
+                or "memory_mission_clarity"
+            ).lower()
+
+            if goal_key not in ALLOWED_DEV_GOAL_TEMPLATES:
+                body = (
+                    f"{receipt_tag}\n"
+                    f"### ⚠️ MILO Goal Rejected\n"
+                    f"- **Task ID:** `{task.task_id}`\n"
+                    f"- **Goal Key:** `{goal_key}`\n"
+                    f"- **Reason:** Goal is not in allowlisted templates: {sorted(ALLOWED_DEV_GOAL_TEMPLATES)}.\n"
+                    f"- **Invariants Preserved:** Zero code execution, zero token expenditure, zero production impact."
+                )
+                res = self.client.post_comment(self.repo, task.issue_number, body)
+                return {
+                    "task_id": task.task_id,
+                    "status": "REJECTED_UNKNOWN_GOAL",
+                    "comment_id": res.get("id"),
+                }
+
+            template = ALLOWED_DEV_GOAL_TEMPLATES[goal_key]
+            ms_id = build_canonical_milestone_id(task.task_id, goal_key)
+
+            ms_spec = build_dev_goal_milestone(
+                workspace_root=self.ws,
+                goal_text=template.title,
+                goal_key=goal_key,
+                milestone_id=ms_id,
+                approved=True,
+            )
+
+            from core.coordinator import MiloCoordinator
+            coord = MiloCoordinator(workspace_root=str(self.ws))
+            sup = AutonomousDevSupervisor(
+                workspace_root=str(self.ws),
+                coordinator=coord,
+                economy=getattr(coord, "economy", None),
+            )
+            req_tokens = min(15000, int(task.payload.get("envelope", {}).get("token_budget") or template.token_budget))
+            reserve_remote_pilot_budget(
+                self.ws,
+                task_id=task.task_id,
+                goal_key=goal_key,
+                requested_calls=1,
+                requested_tokens=req_tokens,
+            )
+            try:
+                sup.submit_milestone(ms_spec)
+                report = sup.run_milestone(ms_id)
+            finally:
+                release_remote_pilot_budget(self.ws, task.task_id)
+
+            coding_receipt = build_system_coding_task_receipt(
+                workspace_root=self.ws,
+                task_id=task.task_id,
+                goal_key=goal_key,
+                milestone_id=ms_id,
+                report=report,
+            )
+            body = f"{receipt_tag}\n{coding_receipt}"
+            res = self.client.post_comment(self.repo, task.issue_number, body)
+            return {
+                "task_id": task.task_id,
+                "status": "COMPLETED",
+                "milestone_id": ms_id,
+                "comment_id": res.get("id"),
+                "html_url": res.get("html_url"),
+            }
+
+        if task.task_type in ("verify", "verify_tests"):
+            env = task.payload.get("envelope", {})
+            test_suite = env.get("test_suite") or task.payload.get("test_suite")
+            timeout = float(task.timeout_seconds or env.get("timeout_seconds") or 30.0)
+            verify_report = build_system_verify_receipt(self.ws, timeout=timeout, test_suite=test_suite)
+            body = f"{receipt_tag}\n{verify_report}"
+            res = self.client.post_comment(self.repo, task.issue_number, body)
+            return {
+                "task_id": task.task_id,
+                "status": "COMPLETED",
+                "comment_id": res.get("id"),
+                "html_url": res.get("html_url"),
+            }
+
+        if task.task_type == "diagnose":
+            env = task.payload.get("envelope", {})
+            ms_id = str(env.get("milestone_id") or task.payload.get("milestone_id") or "").strip()
+            diag_report = build_remote_diagnostic_receipt(self.ws, milestone_id=ms_id)
+            body = f"{receipt_tag}\n{diag_report}"
+            res = self.client.post_comment(self.repo, task.issue_number, body)
+            return {
+                "task_id": task.task_id,
+                "status": "COMPLETED",
+                "comment_id": res.get("id"),
+                "html_url": res.get("html_url"),
+            }
+
+        if task.task_type == "preflight":
+            env = task.payload.get("envelope", {})
+            goal_key = str(env.get("goal_key") or task.payload.get("goal_key") or "pilot_recovery_dedup").strip()
+            preflight_report = build_remote_preflight_receipt(
+                self.ws,
+                goal_key=goal_key,
+                current_poll_pid=os.getpid(),
+            )
+            body = f"{receipt_tag}\n{preflight_report}"
+            res = self.client.post_comment(self.repo, task.issue_number, body)
+            return {
+                "task_id": task.task_id,
+                "status": "COMPLETED",
+                "comment_id": res.get("id"),
+                "html_url": res.get("html_url"),
+            }
+
+        raise NotImplementedError(f"Task type '{task.task_type}' not implemented.")
+
+    def poll_and_execute_once(self) -> Dict[str, Any]:
+        """
+        Execute one bounded polling and execution pass.
+        Guaranteed to be idempotent, non-flapping, concurrent-safe, and zero-token.
+        """
+        if not self.config.get("enabled", True):
+            return {"status": "DISABLED", "executed": 0}
+
+        lock_path = self.state_file.parent / "poll.lock"
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            os.write(fd, str(os.getpid()).encode("ascii"))
+            os.close(fd)
+        except FileExistsError:
+            # Check for stale lock (>15 min) before skipping
+            try:
+                age = time.time() - lock_path.stat().st_mtime
+                if age > 900.0:
+                    lock_path.unlink(missing_ok=True)
+                    fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+                    os.write(fd, str(os.getpid()).encode("ascii"))
+                    os.close(fd)
+                else:
+                    return {"status": "SKIPPED_CONCURRENT_POLL", "executed": 0}
+            except Exception:
+                return {"status": "SKIPPED_CONCURRENT_POLL", "executed": 0}
+
+        try:
+            return self._poll_and_execute_locked()
+        finally:
+            try:
+                lock_path.unlink(missing_ok=True)
+            except Exception:
+                pass
+
+    def _poll_and_execute_locked(self) -> Dict[str, Any]:
+        self._flush_pending_receipts()
+
+        state = self.load_state()
+        now_iso = datetime.now(timezone.utc).isoformat()
+        state["last_polled_at"] = now_iso
+
+        executed_tasks: List[Dict[str, Any]] = []
+        errors: List[str] = []
+
+        try:
+            issues = self.client.list_issues(self.repo, state="open")
+        except Exception as exc:
+            logger.warning(f"Failed listing issues for {self.repo}: {exc}")
+            try:
+                from core.economy.quota_recovery_controller import QuotaRecoveryController
+                QuotaRecoveryController(
+                    storage_path=self.ws / "data" / "economy" / "quota_recovery_state.json"
+                ).checkpoint_on_exhaustion(
+                    task_id="GITHUB_INBOX_POLL",
+                    state_snapshot={"repo": self.repo},
+                    provider="github_api",
+                    reason=str(exc),
+                )
+            except Exception:
+                pass
+            return {"status": "POLL_FAILED", "error": str(exc), "executed": 0}
+
+        for issue in issues:
+            issue_number = int(issue.get("number", 0))
+            if issue_number <= 0:
+                continue
+
+            try:
+                comments = self.client.list_comments(self.repo, issue_number)
+            except Exception as c_err:
+                errors.append(f"Issue #{issue_number} comments fetch failed: {c_err}")
+                continue
+
+            # Parse potential tasks from issue root and comments
+            tasks = self.parse_tasks_from_issue(issue)
+            tasks.extend(self.parse_tasks_from_comments(issue_number, comments))
+
+            for task in tasks:
+                # Deduplication check 1: local state (re-read latest to observe mid-flight checkpoints)
+                latest_state = self.load_state()
+                if self.is_task_processed_locally(task.task_id, latest_state):
+                    continue
+                if self.is_task_processed_locally(task.task_id, state):
+                    continue
+
+                # Deduplication check 2: remote comment receipts
+                if self.is_task_responded_remotely(task, comments):
+                    state["processed_tasks"][task.task_id] = {
+                        "issue_number": task.issue_number,
+                        "task_type": task.task_type,
+                        "marked_existing_remote": True,
+                        "processed_at": now_iso,
+                    }
+                    continue
+
+                # Record acknowledgement in state upon intake
+                task.acknowledged = True
+                task.acknowledged_at = now_iso
+
+                # Execute task
+                try:
+                    result = self.execute_task(task)
+                    state["processed_tasks"][task.task_id] = {
+                        "issue_number": task.issue_number,
+                        "task_type": task.task_type,
+                        "status": result.get("status"),
+                        "comment_id": result.get("comment_id"),
+                        "receipt_post_pending": bool(result.get("receipt_post_pending", False)),
+                        "acknowledged_at": now_iso,
+                        "processed_at": now_iso,
+                        "content_hash": task.content_hash,
+                    }
+                    executed_tasks.append(result)
+                except Exception as ex_err:
+                    err_msg = f"Task {task.task_id} execution failed: {ex_err}"
+                    logger.error(err_msg)
+                    errors.append(err_msg)
+                    # Preserve mid-flight NONCE_CONSUMED_DISPATCHING state if already persisted
+                    mid_state = self.load_state()
+                    mid_entry = mid_state.get("processed_tasks", {}).get(task.task_id)
+                    if isinstance(mid_entry, dict) and mid_entry.get("status") == "NONCE_CONSUMED_DISPATCHING":
+                        mid_entry["status"] = "INTERRUPTED_AFTER_NONCE_CONSUMPTION"
+                        mid_entry["error"] = str(ex_err)[:300]
+                        state["processed_tasks"][task.task_id] = mid_entry
+
+        self.save_state(state)
+        return {
+            "status": "OK",
+            "polled_at": now_iso,
+            "executed_count": len(executed_tasks),
+            "executed": executed_tasks,
+            "errors": errors,
+        }

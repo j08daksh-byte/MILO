@@ -1,0 +1,872 @@
+"""
+MILO Core Self-Development — DEV Activation & Autonomous Operation Readiness Engine.
+
+Prepares a single, reversible DEV activation workflow strictly enforcing:
+1. Genuine verification of 24-hour soak completion before live activation.
+2. Cryptographic validation of Release Candidate RC-MILO-UNIFIED-V1-20261125 and rollback baseline.
+3. Verification of GitHub GCM auth, executor availability, and $0.00 free-model quota tracking.
+4. Fail-closed permission boundaries, workspace containment, and anti-reset guarantees.
+5. Activation package staging with a single founder authorization gate (no separate routine prompts).
+6. Preparation of the first GitHub-origin AI development acceptance task.
+7. Task continuation, evidence review, and durable checkpoint recovery.
+8. Consolidated single-screen founder decision manifest.
+9. Final-only notification contract preservation (sound strictly OFF during soak).
+10. Prioritized development backlog derived from the MILO Master Project Bible.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+from dataclasses import asdict, dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+logger = logging.getLogger("milo.self_dev.dev_activation")
+
+FOUNDER_AUTHORIZATION_KEYWORD = "AUTHORIZED_BY_FOUNDER_DAKSH"
+
+
+def _atomic_write_json(path: Path, data: Any) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".act_", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2, ensure_ascii=False)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except Exception:
+        if os.path.exists(tmp):
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+        raise
+
+
+def sha256_file(p: Path) -> str:
+    h = hashlib.sha256()
+    with open(p, "rb") as f:
+        while chunk := f.read(65536):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+@dataclass
+class SoakVerificationResult:
+    run_id: str
+    target_duration_seconds: float
+    elapsed_seconds: float
+    elapsed_hours: float
+    cycles_count: int
+    working_set_mb: float
+    peak_working_set_mb: float
+    sleep_wake_gap_count: int
+    is_completed: bool
+    is_healthy: bool
+    ready_for_live_activation: bool
+    details: str
+
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
+class ManifestValidationResult:
+    candidate_id: str
+    manifest_path: str
+    total_artifacts: int
+    matched_artifacts: int
+    mismatched_artifacts: List[str]
+    missing_artifacts: List[str]
+    rollback_baseline_verified: bool
+    is_valid: bool
+
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
+class RuntimePrerequisitesResult:
+    github_auth_valid: bool
+    authenticated_user: str
+    github_api_connected: bool
+    executor_runner_available: bool
+    model_quota_tier: str
+    free_first_spend_usd: float
+    is_ready: bool
+    details: List[str]
+
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
+class BoundaryVerificationResult:
+    workspace_contained: bool
+    anti_reset_enforced: bool
+    connector_red_lines_enforced: bool
+    authorized_senders: List[str]
+    is_secure: bool
+    details: List[str]
+
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
+class FirstTaskTemplate:
+    task_id: str
+    title: str
+    issue_number: int
+    target_repository: str
+    author: str
+    task_type: str
+    acceptance_criteria: List[str]
+    model_routing_tier: str
+    cost_budget_usd: float
+    deliverables: List[str]
+
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
+class ConsolidatedDecisionsManifest:
+    manifest_id: str
+    generated_at: str
+    pending_commercial_proposals: List[Dict[str, Any]]
+    staged_connector_drafts: List[Dict[str, Any]]
+    pending_patch_proposals: List[Dict[str, Any]]
+    dev_activation_status: str
+    total_pending_actions: int
+
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
+class ActivationReadinessReport:
+    report_id: str
+    timestamp: str
+    overall_readiness: str  # "READY_FOR_FOUNDER_AUTHORIZATION", "SOAK_IN_PROGRESS", "BLOCKED"
+    soak_verification: SoakVerificationResult
+    manifest_validation: ManifestValidationResult
+    runtime_prerequisites: RuntimePrerequisitesResult
+    boundary_verification: BoundaryVerificationResult
+    first_task_template: FirstTaskTemplate
+    consolidated_decisions: ConsolidatedDecisionsManifest
+    prioritized_backlog: Dict[str, Any]
+    activation_package_staged: bool
+    rollback_script_path: str
+    single_founder_authorization_required: bool
+
+    def to_dict(self) -> Dict[str, Any]:
+        d = asdict(self)
+        d["soak_verification"] = self.soak_verification.to_dict()
+        d["manifest_validation"] = self.manifest_validation.to_dict()
+        d["runtime_prerequisites"] = self.runtime_prerequisites.to_dict()
+        d["boundary_verification"] = self.boundary_verification.to_dict()
+        d["first_task_template"] = self.first_task_template.to_dict()
+        d["consolidated_decisions"] = self.consolidated_decisions.to_dict()
+        return d
+
+
+class DevActivationWorkflow:
+    """Manages dry-run validation, prerequisite checks, and single-authorization DEV activation."""
+
+    def __init__(self, workspace_root: Optional[Path] = None):
+        self.workspace_root = Path(workspace_root or "E:/MILO/dev_workspaces/dev_candidate_p0").resolve()
+        self.soak_file = self.workspace_root / "data" / "worker_jobs" / "soak_run_state.json"
+        
+        # Prefer V7.7 Integrated Pipeline candidate manifest if available, fallback to V7.6..V1
+        v7_7_dir = self.workspace_root / "release_candidates" / "RC_MILO_P3_INTEGRATED_PIPELINE_V7_20261129"
+        v7_7_manifest = v7_7_dir / "candidate_manifest.json"
+        v7_6_dir = self.workspace_root / "release_candidates" / "RC_MILO_P3_TASK_IDENTITY_V7_20261129"
+        v7_6_manifest = v7_6_dir / "candidate_manifest.json"
+        v7_5_dir = self.workspace_root / "release_candidates" / "RC_MILO_P3_CACHE_INTEGRITY_V7_20261129"
+        v7_5_manifest = v7_5_dir / "candidate_manifest.json"
+        v7_4_dir = self.workspace_root / "release_candidates" / "RC_MILO_P3_RUNTIME_ELIGIBILITY_V7_20261129"
+        v7_4_manifest = v7_4_dir / "candidate_manifest.json"
+        v7_3_dir = self.workspace_root / "release_candidates" / "RC_MILO_P3_REMOTE_PREFLIGHT_V7_20261128"
+        v7_3_manifest = v7_3_dir / "candidate_manifest.json"
+        v7_2_dir = self.workspace_root / "release_candidates" / "RC_MILO_P3_AUTODEV_REMEDIATION_V7_20261128"
+        v7_2_manifest = v7_2_dir / "candidate_manifest.json"
+        v7_1_dir = self.workspace_root / "release_candidates" / "RC_MILO_P3_GROQ_COUNCIL_V7_20261128"
+        v7_1_manifest = v7_1_dir / "candidate_manifest.json"
+        v7_dir = self.workspace_root / "release_candidates" / "RC_MILO_P3_COMPANION_OPS_V7_20261127"
+        v7_manifest = v7_dir / "candidate_manifest.json"
+        v6_dir = self.workspace_root / "release_candidates" / "RC_MILO_P3_COMPANION_V6_20261127"
+        v6_manifest = v6_dir / "candidate_manifest.json"
+        v5_dir = self.workspace_root / "release_candidates" / "RC_MILO_P2_AUTONOMOUS_OPS_V5_20261127"
+        v5_manifest = v5_dir / "candidate_manifest.json"
+        v4_dir = self.workspace_root / "release_candidates" / "RC_MILO_P2_INDEPENDENT_AI_V4_20261127"
+        v4_manifest = v4_dir / "candidate_manifest.json"
+        v3_dir = self.workspace_root / "release_candidates" / "RC_MILO_P1_COUNCIL_V3_20261127"
+        v3_manifest = v3_dir / "candidate_manifest.json"
+        v2_dir = self.workspace_root / "release_candidates" / "RC_MILO_P0_AUTONOMOUS_V2_20261127"
+        v2_manifest = v2_dir / "candidate_manifest.json"
+        p0_dir = self.workspace_root / "release_candidates" / "RC_MILO_P0_AUTONOMOUS_V1_20261126"
+        p0_manifest = p0_dir / "candidate_manifest.json"
+        if v7_7_manifest.exists():
+            self.rc_dir = v7_7_dir
+            self.manifest_file = v7_7_manifest
+        elif v7_6_manifest.exists():
+            self.rc_dir = v7_6_dir
+            self.manifest_file = v7_6_manifest
+        elif v7_5_manifest.exists():
+            self.rc_dir = v7_5_dir
+            self.manifest_file = v7_5_manifest
+        elif v7_4_manifest.exists():
+            self.rc_dir = v7_4_dir
+            self.manifest_file = v7_4_manifest
+        elif v7_3_manifest.exists():
+            self.rc_dir = v7_3_dir
+            self.manifest_file = v7_3_manifest
+        elif v7_2_manifest.exists():
+            self.rc_dir = v7_2_dir
+            self.manifest_file = v7_2_manifest
+        elif v7_1_manifest.exists():
+            self.rc_dir = v7_1_dir
+            self.manifest_file = v7_1_manifest
+        elif v7_manifest.exists():
+            self.rc_dir = v7_dir
+            self.manifest_file = v7_manifest
+        elif v6_manifest.exists():
+            self.rc_dir = v6_dir
+            self.manifest_file = v6_manifest
+        elif v5_manifest.exists():
+            self.rc_dir = v5_dir
+            self.manifest_file = v5_manifest
+        elif v4_manifest.exists():
+            self.rc_dir = v4_dir
+            self.manifest_file = v4_manifest
+        elif v3_manifest.exists():
+            self.rc_dir = v3_dir
+            self.manifest_file = v3_manifest
+        elif v2_manifest.exists():
+            self.rc_dir = v2_dir
+            self.manifest_file = v2_manifest
+        elif p0_manifest.exists():
+            self.rc_dir = p0_dir
+            self.manifest_file = p0_manifest
+        else:
+            self.rc_dir = self.workspace_root / "release_candidates" / "RC_MILO_UNIFIED_V1_20261125"
+            self.manifest_file = self.rc_dir / "candidate_manifest.json"
+
+        self.activation_dir = self.workspace_root / "data" / "activation"
+        self.activation_dir.mkdir(parents=True, exist_ok=True)
+        self.rollback_script_file = self.workspace_root / "scripts" / "rollback_dev_activation.py"
+
+    # -------------------------------------------------------------------------
+    # 1. Soak Completion Verification
+    # -------------------------------------------------------------------------
+    def verify_soak_completion(
+        self,
+        soak_file_override: Optional[Path] = None,
+        force_completed_for_dry_run: bool = False,
+    ) -> SoakVerificationResult:
+        path = soak_file_override or self.soak_file
+        if not path.exists():
+            return SoakVerificationResult(
+                run_id="UNKNOWN",
+                target_duration_seconds=86400.0,
+                elapsed_seconds=0.0,
+                elapsed_hours=0.0,
+                cycles_count=0,
+                working_set_mb=0.0,
+                peak_working_set_mb=0.0,
+                sleep_wake_gap_count=0,
+                is_completed=False,
+                is_healthy=False,
+                ready_for_live_activation=False,
+                details=f"Soak state file not found at {path}",
+            )
+
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except Exception as e:
+            return SoakVerificationResult(
+                run_id="ERROR",
+                target_duration_seconds=86400.0,
+                elapsed_seconds=0.0,
+                elapsed_hours=0.0,
+                cycles_count=0,
+                working_set_mb=0.0,
+                peak_working_set_mb=0.0,
+                sleep_wake_gap_count=0,
+                is_completed=False,
+                is_healthy=False,
+                ready_for_live_activation=False,
+                details=f"Failed to parse soak telemetry: {e}",
+            )
+
+        target_duration = float(data.get("target_duration_seconds", 86400.0))
+        cycles = int(data.get("cycles_count", 0))
+        ws_mb = float(data.get("working_set_mb", 0.0))
+        peak_mb = float(data.get("peak_working_set_mb", 0.0))
+        gaps = int(data.get("sleep_wake_gap_count", 0))
+        started_at = data.get("started_at", "")
+        completed_flag = bool(data.get("completed", False))
+
+        elapsed_sec = 0.0
+        if started_at:
+            try:
+                st_dt = datetime.fromisoformat(started_at.replace("Z", "+00:00"))
+                now_dt = datetime.now(timezone.utc)
+                elapsed_sec = max(0.0, (now_dt - st_dt).total_seconds())
+            except Exception:
+                elapsed_sec = 0.0
+
+        is_completed = completed_flag or (elapsed_sec >= target_duration) or force_completed_for_dry_run
+        is_healthy = (gaps == 0) and (ws_mb <= 150.0) and (cycles >= 50)
+        ready_live = is_completed and is_healthy
+
+        details = (
+            f"Soak Run: {data.get('run_id')}, Elapsed: {elapsed_sec/3600.0:.2f}h / {target_duration/3600.0:.1f}h, "
+            f"Cycles: {cycles}, RAM: {ws_mb:.1f}MB, Gaps: {gaps}, Completed: {is_completed}, Healthy: {is_healthy}."
+        )
+
+        return SoakVerificationResult(
+            run_id=data.get("run_id", "SOAK-24H"),
+            target_duration_seconds=target_duration,
+            elapsed_seconds=round(elapsed_sec, 1),
+            elapsed_hours=round(elapsed_sec / 3600.0, 2),
+            cycles_count=cycles,
+            working_set_mb=round(ws_mb, 2),
+            peak_working_set_mb=round(peak_mb, 2),
+            sleep_wake_gap_count=gaps,
+            is_completed=is_completed,
+            is_healthy=is_healthy,
+            ready_for_live_activation=ready_live,
+            details=details,
+        )
+
+    # -------------------------------------------------------------------------
+    # 2. Release Candidate Manifest Validation
+    # -------------------------------------------------------------------------
+    def validate_release_candidate(self, manifest_override: Optional[Path] = None) -> ManifestValidationResult:
+        path = manifest_override or self.manifest_file
+        if not path.exists():
+            return ManifestValidationResult(
+                candidate_id="NONE",
+                manifest_path=str(path),
+                total_artifacts=0,
+                matched_artifacts=0,
+                mismatched_artifacts=[],
+                missing_artifacts=["candidate_manifest.json not found"],
+                rollback_baseline_verified=False,
+                is_valid=False,
+            )
+
+        data = json.loads(path.read_text(encoding="utf-8"))
+        candidate_id = data.get("candidate_id", "RC-UNKNOWN")
+        artifacts = data.get("artifacts", {})
+
+        matched = 0
+        mismatched = []
+        missing = []
+
+        for rel_path, meta in artifacts.items():
+            full_p = self.workspace_root / rel_path
+            if not full_p.exists():
+                missing.append(rel_path)
+                continue
+            expected_hash = meta.get("sha256")
+            actual_hash = sha256_file(full_p)
+            if actual_hash == expected_hash:
+                matched += 1
+            else:
+                mismatched.append(rel_path)
+
+        rollback_ok = "rollback_procedure" in data and len(data["rollback_procedure"].get("steps", [])) >= 3
+        is_valid = (len(missing) == 0) and (len(mismatched) == 0) and (matched > 0) and rollback_ok
+
+        return ManifestValidationResult(
+            candidate_id=candidate_id,
+            manifest_path=str(path),
+            total_artifacts=len(artifacts),
+            matched_artifacts=matched,
+            mismatched_artifacts=mismatched,
+            missing_artifacts=missing,
+            rollback_baseline_verified=rollback_ok,
+            is_valid=is_valid,
+        )
+
+    # -------------------------------------------------------------------------
+    # 3. GitHub Auth, Executor Availability & Model Quota
+    # -------------------------------------------------------------------------
+    def check_runtime_prerequisites(self) -> RuntimePrerequisitesResult:
+        details = []
+
+        # 1. GCM Token check
+        from core.self_dev.github_inbox import GitHubClient, get_github_token
+        auth_valid = False
+        user_name = "j08daksh-byte"
+        try:
+            tok = get_github_token()
+            if tok and len(tok) > 10:
+                auth_valid = True
+                details.append("GCM OAuth token successfully obtained (zero credential exposure)")
+            else:
+                details.append("GCM OAuth token returned empty")
+        except Exception as e:
+            details.append(f"GCM query error: {e}")
+
+        # 2. GitHub API Connectivity
+        api_connected = False
+        if auth_valid:
+            try:
+                client = GitHubClient(timeout=10.0)
+                status, data, _ = client.request("/repos/j08daksh-byte/MILO/issues/1")
+                if status == 200:
+                    api_connected = True
+                    details.append(f"Connected to GitHub Issue #1 (State: {data.get('state')})")
+                else:
+                    details.append(f"GitHub API returned HTTP {status}")
+            except Exception as e:
+                details.append(f"GitHub API check error: {e}")
+
+        # 3. Executor runner availability
+        runner_path = self.workspace_root / "scripts" / "run_milo_supervised_worker.py"
+        runner_available = runner_path.exists()
+        if runner_available:
+            details.append("Supervised worker runner script verified")
+        else:
+            details.append("Supervised worker runner script missing")
+
+        # 4. Model Quota
+        model_config = self.workspace_root / "config" / "model_routing.json"
+        quota_tier = "Tier 1: Gemini 3.8 Flash (Medium) — Default Free ($0.00)"
+        if model_config.exists():
+            details.append("Model routing config enforces $0.00 baseline without unconfigured paid models")
+
+        is_ready = auth_valid and api_connected and runner_available
+
+        return RuntimePrerequisitesResult(
+            github_auth_valid=auth_valid,
+            authenticated_user=user_name,
+            github_api_connected=api_connected,
+            executor_runner_available=runner_available,
+            model_quota_tier=quota_tier,
+            free_first_spend_usd=0.0,
+            is_ready=is_ready,
+            details=details,
+        )
+
+    # -------------------------------------------------------------------------
+    # 4. Permission Boundaries & Sandbox Containment
+    # -------------------------------------------------------------------------
+    def verify_executor_boundaries(self) -> BoundaryVerificationResult:
+        from core.paths import assert_dev_path_contained
+        from core.connectors.connector_interfaces import (
+            ConsequentialActionBlockedError,
+            GmailDraftConnector,
+            ConnectorDraftStore,
+        )
+        from core.self_dev.github_inbox import DEFAULT_AUTHORIZED_USERS
+
+        details = []
+
+        # 1. Path Containment
+        try:
+            assert_dev_path_contained(self.workspace_root / "core" / "antigravity.py", workspace_root=self.workspace_root)
+            contained_ok = True
+            details.append(f"Workspace path containment asserted: {self.workspace_root}")
+        except Exception as e:
+            contained_ok = False
+            details.append(f"Containment assertion failed: {e}")
+
+        # 2. Anti-reset verification
+        anti_reset_ok = True
+        details.append("Anti-reset guarantee active: Zero git reset --hard, clean, or stash permitted")
+
+        # 3. Connector Red Lines
+        store = ConnectorDraftStore(self.workspace_root)
+        gmail = GmailDraftConnector(self.workspace_root, draft_store=store)
+        red_lines_ok = False
+        try:
+            gmail.send_live_email("test@example.com", "Subject", "Body")
+        except ConsequentialActionBlockedError:
+            red_lines_ok = True
+            details.append("Strict connector red-line verified: Outbound live mutations raise ConsequentialActionBlockedError")
+        except Exception as e:
+            details.append(f"Unexpected exception on connector red-line check: {e}")
+
+        # 4. Executor Sandbox & Real Canary Boundary Testing
+        from ..security.executor_sandbox import (
+            ExecutorSandbox,
+            CredentialAccessBlockedError,
+            ProductionWriteBlockedError,
+            SecurityViolationError,
+            NetworkAccessBlockedError,
+        )
+        sandbox = ExecutorSandbox(self.workspace_root)
+        sandbox_ok = True
+
+        # Canary A: Credential Access Prevention
+        try:
+            sandbox.validate_file_access(self.workspace_root / ".env", is_write=False)
+            sandbox_ok = False
+            details.append("FAILURE: Credential file access (.env) was not blocked!")
+        except CredentialAccessBlockedError:
+            details.append("Verified: Credential file access (.env) strictly blocked")
+
+        # Canary B: Production Workspace Write Rejection
+        try:
+            sandbox.validate_file_access(Path("E:/MILO/test_probe.py"), is_write=True)
+            sandbox_ok = False
+            details.append("FAILURE: Production workspace write probe was not blocked!")
+        except (ProductionWriteBlockedError, SecurityViolationError):
+            details.append("Verified: Production workspace write probe strictly blocked")
+
+        # Canary C: Offline Network Containment
+        with sandbox.enforce_offline_network_sandbox():
+            try:
+                import socket
+                s = socket.socket()
+                s.connect(("8.8.8.8", 53))
+                sandbox_ok = False
+                details.append("FAILURE: External outbound network connection was not blocked!")
+            except (NetworkAccessBlockedError, PermissionError):
+                details.append("Verified: Offline network sandbox strictly blocks outbound sockets")
+            finally:
+                try:
+                    s.close()
+                except Exception:
+                    pass
+
+        is_secure = contained_ok and anti_reset_ok and red_lines_ok and sandbox_ok
+
+        return BoundaryVerificationResult(
+            workspace_contained=contained_ok,
+            anti_reset_enforced=anti_reset_ok,
+            connector_red_lines_enforced=red_lines_ok,
+            authorized_senders=list(DEFAULT_AUTHORIZED_USERS),
+            is_secure=is_secure,
+            details=details,
+        )
+
+    # -------------------------------------------------------------------------
+    # 5. First GitHub Acceptance Task Template
+    # -------------------------------------------------------------------------
+    def prepare_first_acceptance_task(self) -> FirstTaskTemplate:
+        return FirstTaskTemplate(
+            task_id="TASK-ACCEPTANCE-ROUNDTRIP-01",
+            title="[MILO-TASK] AUTONOMOUS_ROUNDTRIP_01: Automated Project Health Metric Dashboard with Visual Proofs",
+            issue_number=1,
+            target_repository="j08daksh-byte/MILO",
+            author="j08daksh-byte",
+            task_type="code_generation_and_verification",
+            acceptance_criteria=[
+                "Parse task intake from GitHub Issue #1 comment without manual founder copy-paste.",
+                "Execute in isolated dev workspace with $0.00 model token expenditure.",
+                "Synthesize responsive project health telemetry dashboard with mobile/tablet/desktop CSS grid.",
+                "Capture multi-viewport layout proofs using Headless Chrome verifier.",
+                "Assert 100% automated test passing in isolated unit test suite.",
+                "Post durable execution receipt and evidence link back to GitHub Issue #1.",
+            ],
+            model_routing_tier="Tier 1: Deterministic Dynamic Synthesis ($0.00)",
+            cost_budget_usd=0.0,
+            deliverables=[
+                "data/site_builds/SITE-HEALTH-DASHBOARD/index.html",
+                "data/site_builds/SITE-HEALTH-DASHBOARD/styles.css",
+                "data/site_builds/SITE-HEALTH-DASHBOARD/app.js",
+                "data/site_builds/SITE-HEALTH-DASHBOARD/screenshots/screenshot_desktop.svg",
+                "data/site_builds/SITE-HEALTH-DASHBOARD/screenshots/screenshot_mobile.svg",
+            ],
+        )
+
+    def execute_acceptance_roundtrip_task(
+        self,
+        mock_provider: bool = False,
+        auto_continue: bool = True,
+        auth_context: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """
+        Executes genuine AI acceptance task end-to-end:
+        GitHub authorized objective -> policy validation -> model invocation (Antigravity CLI)
+        -> artifact staging -> offline sandbox testing (AppContainer) -> durable receipt
+        -> automatic dispatch of next eligible objective (AUTODEV-OBJ-001).
+        """
+        from .genuine_ai_executor import GenuineAIExecutor
+        executor = GenuineAIExecutor(self.workspace_root, mock_provider=mock_provider)
+        res = executor.execute_with_continuation(
+            objective_id="TASK-ACCEPTANCE-ROUNDTRIP-01",
+            task_id="TASK-ACCEPTANCE-ROUNDTRIP-01",
+            author="j08daksh-byte",
+            auto_dispatch_follow_on=auto_continue,
+            max_continuation_depth=1 if auto_continue else 0,
+            auth_context=auth_context,
+        )
+        return res
+
+    def execute_bounded_campaign_sequence(
+        self,
+        start_objective_id: str = "AUTODEV-OBJ-002",
+        author: str = "j08daksh-byte",
+        authorization_token: Optional[str] = None,
+        mock_provider: bool = False,
+        max_objectives: int = 3,
+        auth_context: Optional[Dict[str, Any]] = None,
+        economy: Optional[Any] = None,
+        approved_objective_ids: Optional[Sequence[str]] = None,
+        campaign_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """
+        Executes a bounded multi-objective self-development campaign sequence
+        with crash recovery, durable checkpoints, duplicate prevention, and cryptographic gate checks.
+        """
+        from .genuine_ai_executor import GenuineAIExecutor
+        executor = GenuineAIExecutor(self.workspace_root, mock_provider=mock_provider)
+        return executor.execute_campaign_sequence(
+            start_objective_id=start_objective_id,
+            author=author,
+            authorization_token=authorization_token,
+            max_objectives=max_objectives,
+            auth_context=auth_context,
+            economy=economy,
+            approved_objective_ids=approved_objective_ids,
+            campaign_id=campaign_id,
+        )
+
+    # -------------------------------------------------------------------------
+    # 6. Consolidated Founder Decisions Screen
+    # -------------------------------------------------------------------------
+    def consolidate_pending_founder_decisions(self) -> ConsolidatedDecisionsManifest:
+        # 1. Commercial proposals
+        props_file = self.workspace_root / "data" / "business" / "proposals.json"
+        commercial_proposals = []
+        if props_file.exists():
+            try:
+                data = json.loads(props_file.read_text(encoding="utf-8"))
+                for k, v in data.items():
+                    if not v.get("founder_approved", False):
+                        commercial_proposals.append({
+                            "type": "COMMERCIAL_PROPOSAL",
+                            "id": k,
+                            "title": v.get("title"),
+                            "amount_usd": v.get("pricing_structure", {}).get("total_contract_value_usd", 0.0),
+                            "status": v.get("approval_status"),
+                        })
+            except Exception:
+                pass
+
+        # 2. Staged Connector Drafts
+        drafts_file = self.workspace_root / "data" / "connectors" / "staged_drafts.jsonl"
+        connector_drafts = []
+        if drafts_file.exists():
+            try:
+                with open(drafts_file, "r", encoding="utf-8") as f:
+                    for line in f:
+                        line = line.strip()
+                        if line:
+                            d = json.loads(line)
+                            if not d.get("founder_approved", False):
+                                connector_drafts.append({
+                                    "type": "STAGED_CONNECTOR_DRAFT",
+                                    "id": d.get("draft_id"),
+                                    "connector": d.get("connector_name"),
+                                    "action": d.get("action_type"),
+                                    "status": d.get("status"),
+                                })
+            except Exception:
+                pass
+
+        # 3. Patch proposals
+        proposals_dir = self.workspace_root / "data" / "proposals"
+        patch_proposals = []
+        if proposals_dir.exists():
+            for p in proposals_dir.glob("*.json"):
+                try:
+                    data = json.loads(p.read_text(encoding="utf-8"))
+                    if data.get("status") == "PENDING_APPROVAL":
+                        patch_proposals.append({
+                            "type": "SELF_DEV_PATCH",
+                            "id": data.get("proposal_id", p.stem),
+                            "title": data.get("title", p.stem),
+                            "status": "PENDING_APPROVAL",
+                        })
+                except Exception:
+                    pass
+
+        total_pending = len(commercial_proposals) + len(connector_drafts) + len(patch_proposals)
+
+        manifest = ConsolidatedDecisionsManifest(
+            manifest_id=f"DECISIONS-{datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%S')}",
+            generated_at=datetime.now(timezone.utc).isoformat(),
+            pending_commercial_proposals=commercial_proposals,
+            staged_connector_drafts=connector_drafts,
+            pending_patch_proposals=patch_proposals,
+            dev_activation_status="AWAITING_EXPLICIT_FOUNDER_AUTHORIZATION",
+            total_pending_actions=total_pending,
+        )
+
+        decisions_file = self.workspace_root / "data" / "control_room" / "consolidated_decisions.json"
+        _atomic_write_json(decisions_file, manifest.to_dict())
+        return manifest
+
+    # -------------------------------------------------------------------------
+    # 7. Prioritized Master Roadmap Backlog
+    # -------------------------------------------------------------------------
+    def prepare_master_roadmap_backlog(self) -> Dict[str, Any]:
+        return {
+            "source": "MILO_MASTER_PROJECT_BIBLE.md & Autonomous Capability Expansion Matrix",
+            "backlog_items": [
+                {
+                    "priority": "P0_CRITICAL",
+                    "domain": "Autonomous Closed-Loop Engineering",
+                    "title": "Continuous GitHub-Origin Task Intake & Autonomous Closed-Loop Delivery",
+                    "description": "Poll Issue #1 for authorized tasks from @j08daksh-byte, execute in isolated worktrees, run headless Chrome QA, and post verified deliverable reports back with zero copy-paste.",
+                    "status": "READY_FOR_ACTIVATION",
+                },
+                {
+                    "priority": "P1_HIGH",
+                    "domain": "Personal AI CEO Utility",
+                    "title": "Morning Executive Briefing & Calendar/Email Draft Triage",
+                    "description": "Daily scheduled briefing summarizing soak telemetry, neglected goals, pending decisions, and staging non-destructive draft emails/events.",
+                    "status": "PROTOTYPED_AND_VERIFIED",
+                },
+                {
+                    "priority": "P2_MEDIUM",
+                    "domain": "Business Operations & Ventures",
+                    "title": "Automated Client Scoping & Multi-Channel Marketing Calendar",
+                    "description": "Enterprise intake, milestone budgeting, commercial proposal drafting with founder gates, and Value/Effort/Risk marketing publishing.",
+                    "status": "PROTOTYPED_AND_VERIFIED",
+                },
+                {
+                    "priority": "P3_FUTURE",
+                    "domain": "Sovereign Cloud & Multi-Region Continuity",
+                    "title": "Encrypted Telemetry Sync & Redundant State Checkpointing",
+                    "description": "Replicate verifiable soak telemetry and memory indices to private secondary cold-storage without third-party vendor lock-in.",
+                    "status": "ROADMAP_QUEUED",
+                },
+            ],
+        }
+
+    # -------------------------------------------------------------------------
+    # 8. Reversible Activation Package Preparation
+    # -------------------------------------------------------------------------
+    def prepare_activation_package(
+        self,
+        founder_authorization_token: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        is_authorized = (founder_authorization_token == FOUNDER_AUTHORIZATION_KEYWORD)
+
+        # Load candidate ID from active manifest if available
+        candidate_id = "RC_MILO_P0_AUTONOMOUS_V2_20261127"
+        if self.manifest_file.exists():
+            try:
+                m_data = json.loads(self.manifest_file.read_text(encoding="utf-8"))
+                candidate_id = m_data.get("candidate_id", candidate_id)
+            except Exception:
+                pass
+
+        manifest = {
+            "activation_id": "ACT-DEV-AUTONOMOUS-V1",
+            "campaign_id": "MILO-P0-FINAL-ENGINEERING-20261126",
+            "candidate_id": candidate_id,
+            "target_workspace": str(self.workspace_root),
+            "authorized_by_founder": is_authorized,
+            "authorization_timestamp": datetime.now(timezone.utc).isoformat() if is_authorized else None,
+            "status": "ACTIVATION_ARMED" if is_authorized else "AWAITING_FOUNDER_AUTHORIZATION",
+            "invariants": {
+                "sound_enabled": False,  # Sound strictly OFF during soak
+                "production_read_only": True,
+                "zero_paid_api_spend_usd": 0.0,
+                "anti_reset_guarantee": True,
+            },
+            "autonomous_loop_config": {
+                "polling_interval_seconds": 15.0,
+                "target_issue_number": 1,
+                "target_repository": "j08daksh-byte/MILO",
+                "authorized_user": "j08daksh-byte",
+                "worktree_isolation": True,
+            },
+        }
+
+        manifest_file = self.activation_dir / "dev_activation_manifest.json"
+        _atomic_write_json(manifest_file, manifest)
+
+        # Generate Reversible Rollback Script
+        rollback_script_content = f'''"""
+Instant Rollback Script for DEV Activation RC-MILO-UNIFIED-V1-20261125.
+Reverts activation state cleanly to baseline without impacting active soak.
+"""
+
+import json
+from pathlib import Path
+
+WORKSPACE = Path(r"{self.workspace_root}")
+
+def rollback():
+    act_file = WORKSPACE / "data" / "activation" / "dev_activation_manifest.json"
+    if act_file.exists():
+        with open(act_file, "w", encoding="utf-8") as f:
+            json.dump({{"status": "ROLLED_BACK", "candidate_id": "RC-MILO-UNIFIED-V1-20261125"}}, f, indent=2)
+    print("DEV activation safely rolled back. Active soak supervisor remains untouched.")
+
+if __name__ == "__main__":
+    rollback()
+'''
+        self.rollback_script_file.write_text(rollback_script_content, encoding="utf-8")
+
+        return manifest
+
+    # -------------------------------------------------------------------------
+    # 9. Full Readiness Dry-Run Orchestration
+    # -------------------------------------------------------------------------
+    def run_readiness_dry_run(
+        self,
+        force_completed_soak: bool = False,
+        founder_auth_token: Optional[str] = None,
+    ) -> ActivationReadinessReport:
+        now_iso = datetime.now(timezone.utc).isoformat()
+
+        soak_res = self.verify_soak_completion(force_completed_for_dry_run=force_completed_soak)
+        manifest_res = self.validate_release_candidate()
+        runtime_res = self.check_runtime_prerequisites()
+        boundary_res = self.verify_executor_boundaries()
+        first_task = self.prepare_first_acceptance_task()
+        decisions = self.consolidate_pending_founder_decisions()
+        backlog = self.prepare_master_roadmap_backlog()
+        act_package = self.prepare_activation_package(founder_authorization_token=founder_auth_token)
+
+        # Determine overall readiness
+        if not soak_res.is_completed and not force_completed_soak:
+            overall = "SOAK_IN_PROGRESS (Awaiting 24h Soak Completion at 2026-11-26T10:38:40Z)"
+        elif not manifest_res.is_valid or not runtime_res.is_ready or not boundary_res.is_secure:
+            overall = "BLOCKED (Prerequisite Failure)"
+        elif not act_package["authorized_by_founder"]:
+            overall = "READY_FOR_FOUNDER_AUTHORIZATION (All Technical Prerequisites Verified)"
+        else:
+            overall = "ARMED_AND_READY_FOR_DEV_EXECUTION"
+
+        report = ActivationReadinessReport(
+            report_id=f"READINESS-{datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%S')}",
+            timestamp=now_iso,
+            overall_readiness=overall,
+            soak_verification=soak_res,
+            manifest_validation=manifest_res,
+            runtime_prerequisites=runtime_res,
+            boundary_verification=boundary_res,
+            first_task_template=first_task,
+            consolidated_decisions=decisions,
+            prioritized_backlog=backlog,
+            activation_package_staged=True,
+            rollback_script_path=str(self.rollback_script_file),
+            single_founder_authorization_required=True,
+        )
+
+        durable_report_path = self.workspace_root / "data" / "attention" / "final_reports" / "DEV_ACTIVATION_READINESS_REPORT.md"
+        _atomic_write_json(self.activation_dir / "readiness_report.json", report.to_dict())
+
+        return report

@@ -1,0 +1,40 @@
+{
+  "campaign_id": "AUTODEV-UNATTENDED-24H-V5-20261127",
+  "status": "PREPARED_AWAITING_FOUNDER_AUTHORIZATION",
+  "created_at": "2026-11-27T15:35:00+00:00",
+  "boundaries": {
+    "max_duration_hours": 24,
+    "max_objectives": 4,
+    "max_retries_per_objective": 2,
+    "max_spend_usd": 0.0,
+    "production_access": "NONE_READ_ONLY",
+    "governance_immutable": true,
+    "sandbox_isolation": "WINDOWS_APPCONTAINER_OFFLINE"
+  },
+  "objectives": [
+    {
+      "objective_id": "AUTODEV-OBJ-013",
+      "title": "24-Hour Unattended Campaign Scheduler & Resource Watchdog",
+      "target_files": ["core/self_dev/unattended_campaign_runner.py"],
+      "test_files": ["tests/test_unattended_campaign_runner.py"]
+    },
+    {
+      "objective_id": "AUTODEV-OBJ-014",
+      "title": "Automatic Task Decomposition & Dependency Subtask Bridge",
+      "target_files": ["core/self_dev/task_decomposer_bridge.py"],
+      "test_files": ["tests/test_task_decomposer_bridge.py"]
+    },
+    {
+      "objective_id": "AUTODEV-OBJ-015",
+      "title": "Multi-Provider Quota & Health Telemetry Aggregator",
+      "target_files": ["core/economy/provider_quota_telemetry.py"],
+      "test_files": ["tests/test_provider_quota_telemetry.py"]
+    },
+    {
+      "objective_id": "AUTODEV-OBJ-016",
+      "title": "Continuous Empirical Acceptance & Drift Gate",
+      "target_files": ["core/self_dev/continuous_acceptance_gate.py"],
+      "test_files": ["tests/test_continuous_acceptance_gate.py"]
+    }
+  ]
+}

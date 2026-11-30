@@ -1,0 +1,1422 @@
+"""
+MILO M13 Control Room — Unified Backend Service Layer.
+
+Adapts existing MILO subsystems (`MiloCoordinator`, `AutonomousDevSupervisor`,
+`FounderApprovalGate`, `FounderAttentionQueue`, `TokenQuotaEconomy`, `UsageLedger`,
+`MemoryIndex`, `IsolatedPatchPipeline`, `milo_control`, `run_milo_supervised_worker`)
+for the Control Room web/desktop interface without adding a second orchestrator.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import socket
+import sqlite3
+import subprocess
+import sys
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+from ..antigravity import sanitize_text
+from ..council.economy import EconomyMode, TokenQuotaEconomy
+from ..council.telemetry import UsageLedger
+from ..paths import PRODUCTION_ROOT, assert_dev_path_contained, is_production_root
+from ..self_dev.attention import FounderAttentionQueue, ResolutionState
+from ..self_dev.gate import FounderApprovalGate, GateApprovalError, cross_process_file_lock
+from ..self_dev.goal_intake import (
+    ALLOWED_DEV_GOAL_TEMPLATES,
+    GoalValidationError,
+    format_founder_summary,
+)
+from ..self_dev.isolation import OSIsolationManager
+from ..self_dev.models import ProposalStatus
+from ..self_dev.patch_pipeline import IsolatedPatchPipeline, PatchPipelineError
+from ..self_dev.supervisor import AutonomousDevSupervisor, MilestoneSpec, MilestoneState
+from .chat_service import MiloChatService
+from .preferences import NotificationPreferencesStore
+
+
+def _is_historical_demo_record(identifier: str) -> bool:
+    """Return True if a proposal_id or milestone_id is an archived demo or legacy pilot record."""
+    uid = str(identifier or "").upper()
+    return ("DEMO" in uid) or ("PILOT" in uid)
+
+
+SAFE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{1,95}$")
+_SECRET_FILENAME_RE = re.compile(
+    r"(?i)(\.env|token|secret|password|credential|private|api[_-]?key|\.key$|\.pem$|\.pfx$|^profile\.json$)"
+)
+_INLINE_SECRET_RE = re.compile(r"(?i)(bearer\s+[a-z0-9._-]+|sk-[a-z0-9]{10,}|token[\"':=\s]+[a-z0-9._-]{12,})")
+
+
+def _sanitize_public_text(text: Any, limit: int = 600) -> str:
+    raw = sanitize_text(str(text or ""))
+    masked = _INLINE_SECRET_RE.sub("[REDACTED_SECRET]", raw)
+    if len(masked) > limit:
+        return masked[: limit - 3] + "..."
+    return masked
+
+
+def _classify_mission_group(ms: Dict[str, Any]) -> str:
+    state = str(ms.get("state") or "").upper()
+    if state == MilestoneState.AWAITING_APPROVAL.value:
+        return "awaiting_approval"
+    if state in (MilestoneState.FAILED.value, MilestoneState.BLOCKED.value):
+        return "failed_blocked"
+    if state == MilestoneState.COMPLETED.value:
+        return "completed"
+    if state == MilestoneState.WAITING_FOR_WORKER.value:
+        return "waiting_for_worker"
+    if state == MilestoneState.RUNNING.value:
+        subtasks = ms.get("subtasks") or []
+        for s in subtasks:
+            if str(s.get("state") or "").upper() == MilestoneState.RUNNING.value:
+                sid = str(s.get("subtask_id") or "").upper()
+                title = str(s.get("title") or "").upper()
+                if "VERIFY" in sid or "VERIFY" in title or "PREVIEW" in sid or "PREVIEW" in title:
+                    return "verification"
+        return "running"
+    if state == MilestoneState.QUEUED.value:
+        return "queued"
+    return "queued"
+
+
+try:
+    import ctypes
+except ImportError:
+    ctypes = None
+import xml.etree.ElementTree as ET
+
+
+def _is_pid_alive(pid: int) -> bool:
+    if ctypes is None or sys.platform != "win32":
+        try:
+            os.kill(pid, 0)
+            return True
+        except OSError:
+            return False
+    try:
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        handle = ctypes.windll.kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+        if not handle:
+            return False
+        exit_code = ctypes.c_ulong()
+        ctypes.windll.kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code))
+        ctypes.windll.kernel32.CloseHandle(handle)
+        return exit_code.value == 259  # STILL_ACTIVE
+    except Exception:
+        return False
+
+
+def _query_scheduled_task_status(
+    task_name: str = "MILO-Dev-M2_6-Background-Supervisor",
+    ws: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """
+    Read Windows Task Scheduler info purely via direct filesystem / XML inspection.
+    Spawns ZERO processes and invokes NO shell/PowerShell, preventing disruptive terminal popups.
+    """
+    if sys.platform != "win32":
+        return {"supported": False, "task_name": task_name, "state": "UNSUPPORTED_OS"}
+
+    target_ws = ws or Path(ACTIVE_WORKSPACE_ROOT).resolve()
+    task_file = Path(r"C:\Windows\System32\Tasks") / task_name
+    if not task_file.exists():
+        return {
+            "supported": True,
+            "task_name": task_name,
+            "exists": False,
+            "state": "NOT_INSTALLED",
+        }
+
+    enabled = True
+    try:
+        raw = task_file.read_text(encoding="utf-16", errors="replace")
+        root = ET.fromstring(raw)
+        ns = {"t": "http://schemas.microsoft.com/windows/2004/02/mit/task"}
+        el = root.find(".//t:Settings/t:Enabled", ns)
+        if el is not None and el.text:
+            enabled = el.text.strip().lower() == "true"
+    except Exception:
+        pass
+
+    # Read runner_health.json to detect actual live running state
+    health_file = target_ws / "data" / "worker_jobs" / "runner_health.json"
+    health: Dict[str, Any] = {}
+    is_running = False
+    if health_file.exists():
+        try:
+            health = json.loads(health_file.read_text(encoding="utf-8"))
+            pid = health.get("pid")
+            if pid and _is_pid_alive(int(pid)):
+                is_running = True
+        except Exception:
+            pass
+
+    state = "Running" if is_running else ("Ready" if enabled else "Disabled")
+    return {
+        "supported": True,
+        "task_name": task_name,
+        "exists": True,
+        "enabled": enabled,
+        "state": state,
+        "last_run": health.get("started_at"),
+        "last_result": 0 if is_running else None,
+    }
+
+
+class ControlRoomService:
+    """Unified thread-safe read/action facade over MILO's real dev subsystems."""
+
+    def __init__(self, workspace_root: str | Path):
+        self.ws = Path(workspace_root).resolve()
+        if is_production_root(self.ws):
+            raise PermissionError(
+                f"Refusing to run MILO Control Room against READ-ONLY production '{self.ws}'."
+            )
+        self.data_dir = assert_dev_path_contained(self.ws / "data" / "control_room", self.ws)
+        self.data_dir.mkdir(parents=True, exist_ok=True)
+        self.previews_dir = assert_dev_path_contained(self.data_dir / "previews", self.ws)
+        self.previews_dir.mkdir(parents=True, exist_ok=True)
+        self.prefs = NotificationPreferencesStore(self.ws)
+        self._sched_cache: Optional[Dict[str, Any]] = None
+        self._sched_cached_at: float = 0.0
+        self._host_caps: Optional[Dict[str, Any]] = None
+        self._chat: Optional[MiloChatService] = None
+
+    @property
+    def chat_service(self) -> MiloChatService:
+        if self._chat is None:
+            self._chat = MiloChatService(
+                workspace_root=self.ws,
+                state_provider=self._chat_state_snapshot,
+                summary_provider=lambda ms_id: format_founder_summary(self.ws, milestone_id=ms_id),
+                goal_submitter=lambda text, key, confirmed: self.submit_goal(
+                    goal_text=text,
+                    template=key if key in ("autonomous_dev_loop", "site_generation") else "dev_goal",
+                    goal_key=key if key not in ("autonomous_dev_loop", "site_generation") else None,
+                    title=text,
+                    approved=confirmed,
+                ),
+                ai_responder=self._read_only_chat_ai_responder,
+            )
+        return self._chat
+
+    def _get_scheduler_status(self, force_refresh: bool = False) -> Dict[str, Any]:
+        now = time.monotonic()
+        if force_refresh or self._sched_cache is None or (now - self._sched_cached_at) > 15.0:
+            self._sched_cache = _query_scheduled_task_status(ws=self.ws)
+            self._sched_cached_at = now
+        return dict(self._sched_cache)
+
+    def _chat_state_snapshot(self) -> Dict[str, Any]:
+        from scripts.milo_control import collect_approvals, collect_status
+
+        status = collect_status(self.ws)
+        approvals = collect_approvals(self.ws, include_all=False)
+        ledger = UsageLedger(ledger_path=str(self.ws / "data" / "council_usage_ledger.jsonl"))
+        entries = [e.to_dict() for e in reversed(ledger.list_entries()[-8:])]
+        return {
+            **status,
+            "pending_proposals": approvals.get("proposals", []),
+            "pending_subtask_gates": approvals.get("subtask_gates", []),
+            "recent_activity": entries,
+        }
+
+    def _read_only_chat_ai_responder(self, prompt: str, snapshot: Dict[str, Any]) -> Dict[str, Any]:
+        """Bounded optional read-only AI responder — invoked ONLY on explicit user opt-in."""
+        from ..coordinator import MiloCoordinator
+
+        coord = MiloCoordinator(workspace_root=str(self.ws))
+        bounded_prompt = (
+            "You are MILO running in strict READ-ONLY Control Room advisory mode. "
+            "Do not propose bypassing approvals, modifying E:\\MILO production, or executing shell commands. "
+            f"Current snapshot: runner_state={(snapshot.get('runner_health') or {}).get('state')}, "
+            f"economy_mode={snapshot.get('economy_mode')}, "
+            f"pending_proposals={snapshot.get('pending_proposals_count')}.\n\n"
+            f"Founder question: {prompt}"
+        )
+        res = coord.antigravity.execute_task(
+            task_id=f"CHAT-AI-{int(time.time())}",
+            prompt=bounded_prompt,
+            model="gemini-4-hydrogen-low",
+            execution_policy="READ_ONLY",
+            timeout=45.0,
+        )
+        if not res.success:
+            raise RuntimeError(res.error or res.raw_stderr or "Antigravity worker did not succeed")
+        return {
+            "reply": _sanitize_public_text(res.output, limit=1800),
+            "tokens_used": int(res.total_tokens or 0),
+            "model": res.model_used,
+        }
+
+    def get_overview(self) -> Dict[str, Any]:
+        from scripts.milo_control import collect_approvals, collect_status
+
+        status = collect_status(self.ws)
+        ledger_path = assert_dev_path_contained(self.ws / "data" / "council_usage_ledger.jsonl", self.ws)
+        ledger = UsageLedger(ledger_path=str(ledger_path))
+        econ = TokenQuotaEconomy(ledger=ledger)
+        econ_summary = econ.get_status_summary()
+
+        recent_entries = [e.to_dict() for e in reversed(ledger.list_entries()[-12:])]
+        approvals = collect_approvals(self.ws, include_all=False)
+        missions_data = self.list_missions()
+        missions = missions_data["missions"]
+        jobs = missions_data["worker_jobs"]
+        notifs = self.list_notifications()
+        active_ms = [m for m in missions if m["ui_group"] in ("running", "waiting_for_worker", "verification")]
+        awaiting_ms = [m for m in missions if m["ui_group"] == "awaiting_approval"]
+        completed_ms = [m for m in missions if m["ui_group"] == "completed"]
+        failed_ms = [m for m in missions if m["ui_group"] == "failed_blocked"]
+
+        routing_cfg = self._read_model_routing_config()
+        proposals_all = approvals.get("proposals", [])
+        actionable_props = [p for p in proposals_all if not _is_historical_demo_record(p.get("proposal_id"))]
+        demo_props = [p for p in proposals_all if _is_historical_demo_record(p.get("proposal_id"))]
+        
+        gate_mgr = FounderApprovalGate(workspace_root=str(self.ws))
+        all_props_dict = {p.proposal_id: p for p in gate_mgr.list_proposals(status=None)}
+
+        gates_all = approvals.get("subtask_gates", [])
+        actionable_gates = []
+        for g in gates_all:
+            if str(g.get("state") or "") != MilestoneState.AWAITING_APPROVAL.value:
+                continue
+            if _is_historical_demo_record(g.get("milestone_id")):
+                continue
+            m = re.search(r"\b(PROP-[A-Za-z0-9_-]+)\b", str(g.get("title") or ""))
+            if m and m.group(1) in all_props_dict:
+                p_ref = all_props_dict[m.group(1)]
+                if p_ref.status == ProposalStatus.MERGED or p_ref.founder_approved:
+                    continue
+            actionable_gates.append(g)
+
+        demo_gates = [g for g in gates_all if g not in actionable_gates]
+        if self._host_caps is None:
+            self._host_caps = OSIsolationManager(self.ws).inspect_host_capabilities()
+        host_caps = self._host_caps
+
+        counts = {
+            "active": len(active_ms),
+            "queued": sum(1 for m in missions if m["ui_group"] == "queued"),
+            "awaiting_approval": len(awaiting_ms),
+            "completed": len(completed_ms),
+            "failed_blocked": len(failed_ms),
+            "pending_proposals": len(actionable_props),
+            "actionable_pending_proposals": len(actionable_props),
+            "historical_demo_proposals": len(demo_props),
+            "total_proposals_including_historical": len(proposals_all),
+            "pending_subtask_gates": len(actionable_gates),
+            "historical_subtask_gates": len(demo_gates),
+            "unread_notifications": notifs["unread_count"],
+            "unresolved_attention": notifs["unresolved_count"],
+            "active_worker_jobs": sum(
+                1 for j in jobs if str(j.get("status") or "").lower() in ("queued", "running", "starting")
+            ),
+        }
+        presence_info = self._build_human_status_summary(status, counts, active_ms)
+        return {
+            "generated_at": datetime.now(timezone.utc).isoformat(),
+            "workspace_root": str(self.ws),
+            "production_root": str(PRODUCTION_ROOT),
+            "status": status,
+            "economy": econ_summary,
+            "model_routing": routing_cfg,
+            "counts": counts,
+            "presence": presence_info,
+            "host_isolation_capabilities": host_caps,
+            "autonomy_boundaries": {
+                "antigravity_ide": "Control Room V2.1 design & workspace engineering edited by Antigravity IDE.",
+                "autonomous_supervisor": "Background runner executes approved allowlisted milestones and stops cleanly at gates.",
+                "test_sandbox": (
+                    "Win32 zero-capability AppContainer + Kernel JobObject sandbox operational for disposable snapshot testing."
+                    if host_caps.get("win32_appcontainer_supported")
+                    else "Win32 AppContainer unavailable; fallback to supervised workspace path checks."
+                ),
+                "unapplied_proposals": (
+                    f"{len(actionable_props)} actionable proposal(s) awaiting sign-off "
+                    f"({len(demo_props)} historical demo entry/entries archived); 0 auto-applied."
+                ),
+                "not_yet_supported": [
+                    "Unrestricted OS or shell execution",
+                    "Automated production deployment to E:\\MILO",
+                    "Docker / Hyper-V / Windows Sandbox VM isolation (not installed on Windows 11 Home; AppContainer + JobObject used instead)",
+                    "Live Personal Companion or Business Venture external connectors",
+                ],
+            },
+            "active_missions": active_ms[:6],
+            "awaiting_missions": awaiting_ms[:6],
+            "completed_missions": completed_ms[:6],
+            "recent_executions": recent_entries,
+            "recent_notifications": notifs["grouped_alerts"][:6],
+            "pending_proposals_preview": actionable_props[:5],
+            "actionable_proposals_preview": actionable_props[:5],
+            "historical_proposals_preview": demo_props[:5],
+            "scheduled_task": self._get_scheduler_status(force_refresh=False),
+            "latest_briefing": self.get_latest_briefing(),
+            "latest_site": self.list_sites()[0] if self.list_sites() else None,
+            "bridge": self.get_bridge_status(),
+            "active_campaign": self.get_active_campaign(),
+        }
+
+    def _build_human_status_summary(
+        self,
+        status: Dict[str, Any],
+        counts: Dict[str, int],
+        active_ms: List[Dict[str, Any]],
+    ) -> Dict[str, Any]:
+        health = status.get("runner_health") or {}
+        ctrl = status.get("runner_control") or {}
+        raw_state = str(health.get("state") or "STOPPED").upper()
+        paused = bool(ctrl.get("paused"))
+        stopped = bool(ctrl.get("stopped_by_founder"))
+        actionable_pend = counts.get("actionable_pending_proposals", counts["pending_proposals"]) + counts["pending_subtask_gates"]
+        demo_pend = counts.get("historical_demo_proposals", 0)
+
+        if active_ms:
+            top = active_ms[0]
+            group = top.get("ui_group")
+            pstate = "waiting" if group == "waiting_for_worker" else "working"
+            return {
+                "state": pstate,
+                "label": "Waiting on worker" if pstate == "waiting" else "Working",
+                "headline": f"Focused on {top.get('display_title') or top.get('title')}.",
+                "subline": f"Updating live from TaskStore · {actionable_pend} actionable item(s) waiting after.",
+            }
+        if stopped or raw_state == "STOPPED":
+            return {
+                "state": "approval" if actionable_pend else "idle",
+                "label": "Supervisor stopped",
+                "headline": (
+                    f"Everything is safely stopped — {actionable_pend} actionable decision(s) waiting for whenever you resume."
+                    if actionable_pend
+                    else "Background dispatch is stopped and your workspace is quiet."
+                ),
+                "subline": f"{demo_pend} historical demo item(s) archived in Approvals." if demo_pend else "Zero idle token spend.",
+            }
+        if paused or raw_state == "PAUSED":
+            return {
+                "state": "approval" if actionable_pend else "idle",
+                "label": "Paused",
+                "headline": (
+                    f"Dispatch is paused cleanly — {actionable_pend} decision(s) ready for review."
+                    if actionable_pend
+                    else "Dispatch is paused. Ask a question or resume whenever you're ready."
+                ),
+                "subline": "Deterministic chat and diff inspection remain ready at 0 tokens.",
+            }
+        if actionable_pend > 0:
+            return {
+                "state": "approval",
+                "label": "Ready for input",
+                "headline": f"All quiet in Dev M2.6 — {actionable_pend} decision(s) waiting for your review.",
+                "subline": "Background supervisor is healthy with zero idle token consumption.",
+            }
+        return {
+            "state": "idle",
+            "label": "Ready",
+            "headline": "Standing by cleanly in Dev M2.6.",
+            "subline": "No active tasks or pending gates. Ask anything or stage a bounded mission.",
+        }
+
+    def get_companion_summary(self, period: Optional[str] = None) -> Dict[str, Any]:
+        """Return end-to-end personal companion digest (habits, vault, decision journal, study, nudges) for Control Room."""
+        from core.assistant.executive_briefing import ExecutiveBriefingGenerator
+        gen = ExecutiveBriefingGenerator(self.ws)
+        return gen.get_companion_digest(period=period)
+
+    def search_companion_knowledge(self, query: str, limit: int = 5) -> List[Dict[str, Any]]:
+        """Retrieve matching notes from the isolated personal knowledge vault."""
+        from core.assistant.personal_knowledge_vault import PersonalKnowledgeVault
+        vault = PersonalKnowledgeVault(
+            vault_dir=self.ws / "data" / "companion" / "vault",
+            auto_index=True,
+        )
+        results = vault.search(query, limit=limit)
+        return [
+            {
+                "note_id": r.note.note_id,
+                "title": r.note.title,
+                "tags": list(r.note.tags),
+                "score": round(r.score, 4),
+                "snippet": r.note.content[:160],
+            }
+            for r in results
+        ]
+
+    def run_companion_study_workflow(
+        self,
+        *,
+        namespace: str,
+        topic: str,
+        start_at: Any,
+        duration_minutes: int,
+        reminder_lead_minutes: int = 15,
+    ) -> Dict[str, Any]:
+        """Execute multi-step study scheduling + reminder creation through CompanionWorkflowRunner."""
+        from core.assistant.companion_workflow_runner import CompanionWorkflowRunner
+        runner = CompanionWorkflowRunner()
+        res = runner.plan_study_workflow(
+            namespace=namespace,
+            topic=topic,
+            start_at=start_at,
+            duration_minutes=duration_minutes,
+            reminder_lead_minutes=reminder_lead_minutes,
+        )
+        return {
+            "success": res.success,
+            "run_id": res.run_id,
+            "namespace": res.namespace,
+            "workflow_name": res.workflow_name,
+            "steps": [{"step_name": s.step_name, "status": s.status, "entity_id": s.entity_id, "details": s.details} for s in res.steps],
+        }
+
+    def optimize_companion_schedule(
+        self,
+        *,
+        commitments: List[Any],
+        tasks: List[Any],
+    ) -> Dict[str, Any]:
+        """Optimize daily planning agenda using DailyScheduleOptimizer."""
+        from core.assistant.daily_schedule_optimizer import DailyScheduleOptimizer
+        optimizer = DailyScheduleOptimizer()
+        report = optimizer.optimize(
+            commitments=commitments,
+            tasks=tasks,
+        )
+        return report.to_dict()
+
+    def list_missions(self, group: Optional[str] = None, search: Optional[str] = None) -> Dict[str, Any]:
+        from scripts.milo_control import collect_tasks
+
+        raw = collect_tasks(self.ws)
+        jobs = raw.get("worker_jobs", [])
+        jobs_by_ms: Dict[str, List[Dict[str, Any]]] = {}
+        for j in jobs:
+            ms_id = str(j.get("milestone_id") or "")
+            jobs_by_ms.setdefault(ms_id, []).append(j)
+
+        runs_dir = assert_dev_path_contained(self.ws / "data" / "self_dev_runs", self.ws)
+        missions_enriched: List[Dict[str, Any]] = []
+        group_counts: Dict[str, int] = {
+            "all": 0,
+            "queued": 0,
+            "running": 0,
+            "waiting_for_worker": 0,
+            "verification": 0,
+            "completed": 0,
+            "failed_blocked": 0,
+            "awaiting_approval": 0,
+        }
+
+        q = (search or "").strip().lower()
+        for ms in raw.get("milestones", []):
+            ui_grp = _classify_mission_group(ms)
+            group_counts["all"] += 1
+            group_counts[ui_grp] = group_counts.get(ui_grp, 0) + 1
+
+            ms_id = str(ms.get("milestone_id") or "")
+            ms_jobs = jobs_by_ms.get(ms_id, [])
+            run_info: Dict[str, Any] = {}
+            ms_run_dir = runs_dir / ms_id
+            if ms_run_dir.exists() and ms_run_dir.is_dir():
+                for fname in ("goal_intake.json", "proposal_receipt.json", "preview/preview_bundle.json"):
+                    fpath = ms_run_dir / fname
+                    if fpath.exists():
+                        try:
+                            run_info[fname] = json.loads(fpath.read_text(encoding="utf-8"))
+                        except Exception:
+                            pass
+
+            timeline: List[Dict[str, Any]] = [
+                {
+                    "timestamp": ms.get("created_at"),
+                    "kind": "milestone",
+                    "label": f"Milestone created ({ms.get('milestone_id')})",
+                    "state": "CREATED",
+                    "detail": ms.get("title"),
+                }
+            ]
+            for s in ms.get("subtasks", []):
+                job_for_step = next(
+                    (j for j in ms_jobs if j.get("subtask_id") == s.get("subtask_id")),
+                    None,
+                )
+                timeline.append(
+                    {
+                        "timestamp": (job_for_step or {}).get("finished_at")
+                        or (job_for_step or {}).get("started_at")
+                        or ms.get("updated_at"),
+                        "kind": "subtask",
+                        "subtask_id": s.get("subtask_id"),
+                        "label": s.get("title"),
+                        "state": s.get("state"),
+                        "execution_mode": s.get("execution_mode"),
+                        "execution_policy": s.get("execution_policy"),
+                        "model": s.get("model") or (job_for_step or {}).get("model_used"),
+                        "requires_approval": bool(s.get("requires_approval")),
+                        "founder_approved": bool(s.get("founder_approved")),
+                        "error": s.get("error"),
+                        "evidence": s.get("evidence"),
+                        "worker_job": job_for_step,
+                    }
+                )
+
+            subtasks_list = ms.get("subtasks", [])
+            done_steps = sum(1 for s in subtasks_list if str(s.get("state") or "").upper() == "COMPLETED")
+            total_steps = len(subtasks_list)
+            current_step = next(
+                (s.get("title") for s in subtasks_list if str(s.get("state") or "").upper() != "COMPLETED"),
+                subtasks_list[-1].get("title") if subtasks_list else None,
+            )
+            raw_title = str(ms.get("title") or "")
+            clean_title = raw_title
+            if " (" in raw_title and raw_title.endswith(")"):
+                head_part, _, paren_part = raw_title.rpartition(" (")
+                if head_part.strip().rstrip(".").lower() == paren_part[:-1].strip().rstrip(".").lower():
+                    clean_title = head_part.strip()
+
+            item = {
+                **ms,
+                "display_title": clean_title,
+                "progress": {
+                    "completed": done_steps,
+                    "total": total_steps,
+                    "percent": int((done_steps / total_steps) * 100) if total_steps else 0,
+                    "current_step": current_step,
+                },
+                "ui_group": ui_grp,
+                "worker_jobs": ms_jobs,
+                "run_info": run_info,
+                "timeline": timeline,
+            }
+
+            if group and group != "all" and ui_grp != group:
+                continue
+            if q:
+                hay = f"{ms_id} {ms.get('title', '')} {ms.get('state', '')} {ms.get('error') or ''}".lower()
+                if q not in hay:
+                    continue
+            missions_enriched.append(item)
+
+        missions_enriched.sort(key=lambda m: str(m.get("updated_at") or m.get("created_at") or ""), reverse=True)
+        return {
+            "missions": missions_enriched,
+            "worker_jobs": jobs,
+            "group_counts": group_counts,
+        }
+
+    def _build_proposal_preview(self, proposal: Dict[str, Any]) -> Dict[str, Any]:
+        diffs_dict = proposal.get("diffs") or {}
+        combined_diff = "\n\n".join(
+            f"=== {path} ===\n{diff_text}" for path, diff_text in sorted(diffs_dict.items())
+        )
+        preview_info: Dict[str, Any] = {
+            "has_diffs": bool(combined_diff.strip()),
+            "combined_diff": combined_diff,
+            "static_checks": [],
+            "predicted_hashes": {},
+            "preview_status": "DIFF_LOADED" if combined_diff.strip() else "NO_DIFF_ATTACHED",
+            "preview_error": None,
+        }
+
+        # Check existing self_dev_runs preview artifacts first (fast, non-mutating)
+        runs_dir = assert_dev_path_contained(self.ws / "data" / "self_dev_runs", self.ws)
+        pid = str(proposal.get("proposal_id") or "")
+        if runs_dir.exists() and pid:
+            for psummary in runs_dir.glob("*/preview/preview_bundle.json"):
+                try:
+                    pdata = json.loads(psummary.read_text(encoding="utf-8"))
+                except Exception:
+                    continue
+                if pdata.get("proposal_id") == pid:
+                    preview_info["static_checks"] = pdata.get("static_validation") or []
+                    preview_info["predicted_hashes"] = pdata.get("predicted_hashes") or {}
+                    preview_info["preview_status"] = (
+                        (pdata.get("test_execution") or {}).get("status") or "VERIFIED_PREVIEW"
+                    )
+                    diff_file = psummary.parent / "preview_diff.patch"
+                    if diff_file.exists() and not combined_diff.strip():
+                        preview_info["combined_diff"] = diff_file.read_text(encoding="utf-8")
+                        preview_info["has_diffs"] = bool(preview_info["combined_diff"].strip())
+                    return preview_info
+
+        # Compute deterministic static preview when target files exist under core/tests/scripts/config
+        if proposal.get("target_files") and diffs_dict and SAFE_ID_RE.match(pid):
+            pipeline = IsolatedPatchPipeline(workspace_root=str(self.ws))
+            out_dir = assert_dev_path_contained(self.previews_dir / pid, self.ws)
+            try:
+                res = pipeline.preview_proposal(pid, out_dir)
+                preview_info["static_checks"] = res.get("static_validation") or []
+                preview_info["predicted_hashes"] = res.get("predicted_hashes") or {}
+                preview_info["preview_status"] = (
+                    (res.get("test_execution") or {}).get("status") or "PREVIEW_READY"
+                )
+            except (PatchPipelineError, FileNotFoundError, Exception) as exc:
+                preview_info["preview_status"] = "PREVIEW_INFO_ONLY"
+                preview_info["preview_error"] = str(exc)
+        return preview_info
+
+    def list_approvals(self, include_all: bool = True) -> Dict[str, Any]:
+        from scripts.milo_control import collect_approvals
+
+        raw = collect_approvals(self.ws, include_all=include_all)
+        enriched_proposals: List[Dict[str, Any]] = []
+        for p in raw.get("proposals", []):
+            is_demo = _is_historical_demo_record(p.get("proposal_id"))
+            enriched_proposals.append(
+                {
+                    **p,
+                    "is_historical_demo": is_demo,
+                    "origin_kind": "historical_demo" if is_demo else "actionable",
+                    "preview": self._build_proposal_preview(p),
+                }
+            )
+        enriched_proposals.sort(
+            key=lambda p: (
+                1 if (p.get("status") == ProposalStatus.AWAITING_APPROVAL.value and not p.get("is_historical_demo")) else 0,
+                1 if p.get("status") == ProposalStatus.AWAITING_APPROVAL.value else 0,
+                str(p.get("created_at") or ""),
+            ),
+            reverse=True,
+        )
+        enriched_gates: List[Dict[str, Any]] = []
+        gate_mgr = FounderApprovalGate(workspace_root=str(self.ws))
+        all_props_dict = {p.proposal_id: p for p in gate_mgr.list_proposals(status=None)}
+        for s in raw.get("subtask_gates", []):
+            is_hist_gate = _is_historical_demo_record(s.get("milestone_id"))
+            m = re.search(r"\b(PROP-[A-Za-z0-9_-]+)\b", str(s.get("title") or ""))
+            is_obsolete = False
+            if m and m.group(1) in all_props_dict:
+                p_ref = all_props_dict[m.group(1)]
+                if p_ref.status == ProposalStatus.MERGED or p_ref.founder_approved:
+                    is_obsolete = True
+            is_inactive = is_hist_gate or is_obsolete
+            enriched_gates.append(
+                {
+                    **s,
+                    "is_historical_demo": is_inactive,
+                    "is_obsolete_satisfied": is_obsolete,
+                    "origin_kind": "historical_demo" if is_inactive else "actionable",
+                }
+            )
+        return {
+            "proposals": enriched_proposals,
+            "subtask_gates": enriched_gates,
+            "pending_count": sum(
+                1 for p in enriched_proposals if p.get("status") == ProposalStatus.AWAITING_APPROVAL.value
+            )
+            + sum(
+                1 for s in enriched_gates if s.get("state") == MilestoneState.AWAITING_APPROVAL.value
+            ),
+            "actionable_pending_count": sum(
+                1
+                for p in enriched_proposals
+                if p.get("status") == ProposalStatus.AWAITING_APPROVAL.value and not p.get("is_historical_demo")
+            )
+            + sum(
+                1
+                for s in enriched_gates
+                if s.get("state") == MilestoneState.AWAITING_APPROVAL.value and not s.get("is_historical_demo")
+            ),
+        }
+
+    def decide_proposal(
+        self,
+        proposal_id: str,
+        decision: str,
+        notes: Optional[str] = None,
+        *,
+        confirm: bool = False,
+    ) -> Dict[str, Any]:
+        if not confirm:
+            raise PermissionError("Explicit confirmation (confirm=True) is required before deciding a proposal.")
+        if not SAFE_ID_RE.match(str(proposal_id or "")):
+            raise ValueError(f"Invalid proposal_id '{proposal_id}'.")
+        clean_decision = str(decision or "").strip().lower()
+        if clean_decision not in ("approve", "reject"):
+            raise ValueError("Decision must be 'approve' or 'reject'.")
+
+        gate = FounderApprovalGate(workspace_root=str(self.ws))
+        if clean_decision == "approve":
+            prop = gate.approve_proposal(proposal_id, founder_notes=notes or "Approved via MILO Control Room")
+        else:
+            prop = gate.reject_proposal(proposal_id, reason=notes or "Rejected via MILO Control Room")
+
+        queue = FounderAttentionQueue(workspace_root=str(self.ws))
+        for item in queue.list_items():
+            if (
+                item.milestone_id == proposal_id
+                or proposal_id in str(item.reason or "")
+                or proposal_id in str(item.evidence_path or "")
+            ):
+                queue.resolve_item(
+                    item_id=item.item_id,
+                    state=ResolutionState.RESOLVED,
+                    note=f"Proposal {clean_decision}ed via Control Room",
+                )
+
+        return {"proposal": prop.to_dict(), "decision": clean_decision}
+
+    def _build_supervisor(self) -> AutonomousDevSupervisor:
+        from ..coordinator import MiloCoordinator
+
+        coord = MiloCoordinator(workspace_root=str(self.ws))
+        return AutonomousDevSupervisor(coordinator=coord, workspace_root=str(self.ws))
+
+    def decide_subtask(
+        self,
+        milestone_id: str,
+        subtask_id: str,
+        decision: str,
+        notes: Optional[str] = None,
+        *,
+        confirm: bool = False,
+    ) -> Dict[str, Any]:
+        if not confirm:
+            raise PermissionError("Explicit confirmation (confirm=True) is required before deciding a gated subtask.")
+        if not SAFE_ID_RE.match(str(milestone_id or "")) or not SAFE_ID_RE.match(str(subtask_id or "")):
+            raise ValueError("Invalid milestone_id or subtask_id.")
+        clean_decision = str(decision or "").strip().lower()
+        if clean_decision not in ("approve", "reject"):
+            raise ValueError("Decision must be 'approve' or 'reject'.")
+
+        sup = self._build_supervisor()
+        if clean_decision == "approve":
+            ms = sup.approve_subtask(milestone_id, subtask_id, note=notes or "Approved via Control Room")
+        else:
+            ms = sup.load_milestone(milestone_id)
+            target = next((s for s in ms.subtasks if s.subtask_id == subtask_id), None)
+            if target is None:
+                raise KeyError(f"Subtask '{subtask_id}' not found in milestone '{milestone_id}'.")
+            if target.state != MilestoneState.AWAITING_APPROVAL:
+                raise GateApprovalError(
+                    f"Cannot reject subtask '{subtask_id}' in state '{target.state.value}'; must be AWAITING_APPROVAL."
+                )
+            reason = notes or "Rejected by founder via Control Room"
+            target.founder_approved = False
+            target.state = MilestoneState.BLOCKED
+            target.error = reason
+            target.evidence = {**(target.evidence or {}), "decision": "rejected", "reason": reason}
+            ms.state = MilestoneState.BLOCKED
+            ms.error = f"Founder rejected subtask '{subtask_id}': {reason}"
+            sup._save_milestone(ms)
+            sup.attention_queue.resolve_item(
+                milestone_id=milestone_id,
+                subtask_id=subtask_id,
+                state=ResolutionState.RESOLVED,
+                note=reason,
+            )
+        return {"milestone": ms.to_dict(), "decision": clean_decision}
+
+    def list_notifications(self, parent_mission_id: Optional[str] = None) -> Dict[str, Any]:
+        queue = FounderAttentionQueue(workspace_root=str(self.ws))
+        prefs = self.prefs.get_preferences()
+        read_ids = self.prefs.get_read_ids()
+
+        items = [it.to_dict() for it in queue.list_items()]
+        inbox = queue.notifier.list_notifications()
+        inbox_desc = list(reversed(inbox))
+
+        alerts: List[Dict[str, Any]] = []
+        seen_ids: set[str] = set()
+        for it in items:
+            iid = str(it.get("item_id") or "")
+            seen_ids.add(iid)
+            cat = str(it.get("category") or "ATTENTION")
+            ms_id = it.get("milestone_id")
+            if parent_mission_id and ms_id != parent_mission_id:
+                continue
+            alerts.append(
+                {
+                    "id": iid,
+                    "source": "attention_queue",
+                    "category": cat,
+                    "severity": str(it.get("severity") or "ACTION_REQUIRED"),
+                    "title": str(it.get("reason") or iid),
+                    "body": str(it.get("required_action") or ""),
+                    "resolution_state": str(it.get("resolution_state") or "OPEN"),
+                    "milestone_id": ms_id,
+                    "subtask_id": it.get("subtask_id"),
+                    "created_at": it.get("updated_at") or it.get("created_at"),
+                    "read": iid in read_ids,
+                    "delivered_by_prefs": self.prefs.category_enabled(cat, prefs),
+                }
+            )
+        for n in inbox_desc:
+            nid = str(n.get("notification_id") or "")
+            ref_item_id = str(n.get("item_id") or "")
+            if not nid or (ref_item_id and ref_item_id in seen_ids):
+                continue
+            seen_ids.add(nid)
+            cat = str(n.get("category") or "INFO")
+            ms_id = n.get("milestone_id")
+            if parent_mission_id and ms_id != parent_mission_id:
+                continue
+            alerts.append(
+                {
+                    "id": nid,
+                    "source": "notification_inbox",
+                    "category": cat,
+                    "severity": str(n.get("severity") or "INFO"),
+                    "title": str(n.get("reason") or nid),
+                    "body": str(n.get("required_action") or ""),
+                    "resolution_state": "LOGGED",
+                    "milestone_id": ms_id,
+                    "subtask_id": n.get("subtask_id"),
+                    "created_at": n.get("created_at"),
+                    "read": nid in read_ids,
+                    "delivered_by_prefs": self.prefs.category_enabled(cat, prefs),
+                }
+            )
+
+        last_toast_ok = next((bool(n.get("delivered_desktop")) for n in inbox_desc if "delivered_desktop" in n), False)
+        last_toast_status = next((n.get("desktop_delivery_status") for n in inbox_desc if n.get("desktop_delivery_status")), "desktop_toast_disabled_by_config")
+
+        alerts.sort(key=lambda a: str(a.get("created_at") or ""), reverse=True)
+        grouped_map: Dict[tuple[str, str], Dict[str, Any]] = {}
+        for a in alerts:
+            gkey = (a["category"], a["title"])
+            if gkey not in grouped_map:
+                grouped_map[gkey] = {
+                    **a,
+                    "occurrences": 1,
+                    "ids": [a["id"]],
+                }
+            else:
+                grp = grouped_map[gkey]
+                grp["occurrences"] += 1
+                grp["ids"].append(a["id"])
+                grp["read"] = grp["read"] and a["read"]
+        grouped_alerts = list(grouped_map.values())
+
+        unread_count = sum(1 for a in alerts if not a["read"] and a["delivered_by_prefs"])
+        unresolved_count = sum(
+            1 for a in alerts if a["source"] == "attention_queue" and a["resolution_state"] != ResolutionState.RESOLVED.value
+        )
+        return {
+            "alerts": alerts,
+            "grouped_alerts": grouped_alerts,
+            "unread_count": unread_count,
+            "unresolved_count": unresolved_count,
+            "preferences": prefs,
+            "delivery_channel": {
+                "backend": "LocalNotificationAdapter (data/notification_inbox.jsonl)",
+                "desktop_ui_alerts": True,
+                "os_native_toast": last_toast_ok,
+                "os_toast_status": last_toast_status,
+                "note": "In-app notifications & inbox persistence active; OS native toast status reflects latest LocalNotificationAdapter delivery.",
+            },
+        }
+
+    def update_notification_preferences(self, updates: Dict[str, Any]) -> Dict[str, Any]:
+        return self.prefs.update_preferences(updates)
+
+    def mark_notifications_read(self, notification_ids: List[str], *, read: bool = True) -> Dict[str, Any]:
+        updated = sorted(self.prefs.mark_read(notification_ids, read=read))
+        return {"read_ids": updated, "count": len(updated)}
+
+    def resolve_notification(
+        self,
+        item_id: str,
+        state: str = "RESOLVED",
+        note: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        if not SAFE_ID_RE.match(str(item_id or "")):
+            raise ValueError(f"Invalid attention item_id '{item_id}'.")
+        res_state = ResolutionState(str(state).upper())
+        queue = FounderAttentionQueue(workspace_root=str(self.ws))
+        updated = queue.resolve_item(item_id=item_id, state=res_state, note=note)
+        self.prefs.mark_read([item_id], read=True)
+        return {"item": updated.to_dict() if updated else None}
+
+    def control_runner(
+        self,
+        action: str,
+        reason: Optional[str] = None,
+        *,
+        confirm: bool = False,
+    ) -> Dict[str, Any]:
+        from scripts.run_milo_supervised_worker import read_runner_health, write_runner_control
+
+        clean = str(action or "").strip().lower()
+        if clean not in ("pause", "resume", "stop"):
+            raise ValueError("Unsupported control action. Must be 'pause', 'resume', or 'stop'.")
+        if clean == "stop" and not confirm:
+            raise PermissionError("Explicit confirmation (confirm=True) is required before stopping the runner.")
+
+        if clean == "pause":
+            ctrl = write_runner_control(
+                self.ws,
+                paused=True,
+                stop_requested=False,
+                reason=reason or "Paused via MILO Control Room",
+            )
+        elif clean == "resume":
+            ctrl = write_runner_control(
+                self.ws,
+                paused=False,
+                stop_requested=False,
+                stopped_by_founder=False,
+                reason=reason or "Resumed via MILO Control Room",
+            )
+        else:
+            ctrl = write_runner_control(
+                self.ws,
+                paused=True,
+                stop_requested=True,
+                stopped_by_founder=True,
+                reason=reason or "Stopped cleanly via MILO Control Room",
+            )
+        return {
+            "action": clean,
+            "runner_control": ctrl,
+            "runner_health": read_runner_health(self.ws),
+        }
+
+    def get_system_control_state(self, *, refresh_scheduler: bool = True) -> Dict[str, Any]:
+        from scripts.milo_control import collect_status
+
+        status = collect_status(self.ws)
+        ledger = UsageLedger(ledger_path=str(self.ws / "data" / "council_usage_ledger.jsonl"))
+        econ = TokenQuotaEconomy(ledger=ledger)
+        entries = [e.to_dict() for e in ledger.list_entries()]
+        last_success = next((e for e in reversed(entries) if e.get("success")), None)
+        last_error = next((e for e in reversed(entries) if not e.get("success")), None)
+
+        recent_logs: List[str] = []
+        srv_log = assert_dev_path_contained(self.data_dir / "server.log", self.ws)
+        if srv_log.exists():
+            try:
+                raw_lines = srv_log.read_text(encoding="utf-8", errors="replace").splitlines()[-30:]
+                recent_logs = [_sanitize_public_text(ln, limit=240) for ln in raw_lines if ln.strip()]
+            except Exception:
+                pass
+
+        return {
+            "status": status,
+            "economy": econ.get_status_summary(),
+            "last_successful_execution": last_success,
+            "last_failed_execution": last_error,
+            "scheduled_task": self._get_scheduler_status(force_refresh=refresh_scheduler),
+            "model_routing": self._read_model_routing_config(),
+            "server_logs": recent_logs,
+        }
+
+    def get_goal_catalog(self) -> Dict[str, Any]:
+        from scripts.milo_control import ALLOWLISTED_TEMPLATES
+
+        goals = [
+            {
+                "goal_key": g.goal_key,
+                "title": g.title,
+                "allowed_target_files": list(g.allowed_target_files),
+                "requires_approval_to_apply": True,
+            }
+            for g in ALLOWED_DEV_GOAL_TEMPLATES.values()
+        ]
+        return {
+            "templates": list(ALLOWLISTED_TEMPLATES),
+            "dev_goals": goals,
+        }
+
+    def submit_goal(
+        self,
+        *,
+        goal_text: Optional[str] = None,
+        template: str = "dev_goal",
+        goal_key: Optional[str] = None,
+        title: Optional[str] = None,
+        approved: bool = False,
+        with_approval_gate: bool = False,
+        milestone_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        from scripts.milo_control import build_allowlisted_milestone
+
+        if milestone_id and not SAFE_ID_RE.match(milestone_id):
+            raise ValueError(f"Invalid milestone_id '{milestone_id}'.")
+
+        spec = build_allowlisted_milestone(
+            self.ws,
+            template=template,
+            title=title,
+            milestone_id=milestone_id,
+            approved=bool(approved),
+            with_approval_gate=bool(with_approval_gate),
+            goal_text=goal_text,
+            goal_key=goal_key,
+        )
+        sup = self._build_supervisor()
+        submitted = sup.submit_milestone(spec)
+        return {"milestone": submitted.to_dict()}
+
+    def _read_model_routing_config(self) -> Dict[str, Any]:
+        cfg_path = self.ws / "config" / "model_routing.json"
+        if not cfg_path.exists():
+            return {"loaded": False, "tiers": []}
+        try:
+            raw = json.loads(cfg_path.read_text(encoding="utf-8"))
+        except Exception:
+            return {"loaded": False, "tiers": []}
+        tiers = raw.get("tiers") or raw.get("models") or raw
+        return {"loaded": True, "summary": tiers}
+
+    def _inspect_memory_db(self, rel_db_path: str) -> Dict[str, Any]:
+        db_path = assert_dev_path_contained(self.ws / rel_db_path, self.ws)
+        info: Dict[str, Any] = {
+            "relative_path": rel_db_path,
+            "exists": db_path.exists(),
+            "size_bytes": db_path.stat().st_size if db_path.exists() else 0,
+            "namespaces": [],
+            "recent_records": [],
+        }
+        if not db_path.exists():
+            return info
+
+        try:
+            uri = f"file:{db_path.as_posix()}?mode=ro"
+            with sqlite3.connect(uri, uri=True, timeout=2.0) as conn:
+                conn.row_factory = sqlite3.Row
+                tables = {
+                    r["name"]
+                    for r in conn.execute(
+                        "SELECT name FROM sqlite_master WHERE type='table'"
+                    ).fetchall()
+                }
+                if "memory_records" in tables:
+                    ns_rows = conn.execute(
+                        "SELECT namespace, COUNT(*) AS cnt, MAX(updated_at) AS last_updated "
+                        "FROM memory_records GROUP BY namespace ORDER BY cnt DESC"
+                    ).fetchall()
+                    info["namespaces"] = [dict(r) for r in ns_rows]
+                    rec_rows = conn.execute(
+                        "SELECT record_id, namespace, source_path, trust_level, updated_at, content "
+                        "FROM memory_records ORDER BY updated_at DESC LIMIT 12"
+                    ).fetchall()
+                    clean_recs = []
+                    for r in rec_rows:
+                        src = str(r["source_path"] or "")
+                        if _SECRET_FILENAME_RE.search(src):
+                            continue
+                        clean_recs.append(
+                            {
+                                "record_id": r["record_id"],
+                                "namespace": r["namespace"],
+                                "source_path": src,
+                                "trust_level": r["trust_level"],
+                                "updated_at": r["updated_at"],
+                                "excerpt": _sanitize_public_text(r["content"], limit=220),
+                            }
+                        )
+                    info["recent_records"] = clean_recs
+        except Exception as exc:
+            info["error"] = str(exc)
+        return info
+
+    def list_memory_and_workspaces(self) -> Dict[str, Any]:
+        memory_dbs = [
+            self._inspect_memory_db("data/memory_index/index.db"),
+            self._inspect_memory_db("data/m4_pilot/pilot_memory.db"),
+        ]
+        curated_files: List[Dict[str, Any]] = []
+        mem_dir = assert_dev_path_contained(self.ws / "memory", self.ws)
+        if mem_dir.exists() and mem_dir.is_dir():
+            for fp in sorted(mem_dir.rglob("*")):
+                if not fp.is_file():
+                    continue
+                if _SECRET_FILENAME_RE.search(fp.name):
+                    continue
+                if fp.suffix.lower() not in (".md", ".txt", ".json"):
+                    continue
+                rel = fp.relative_to(self.ws).as_posix()
+                try:
+                    preview = _sanitize_public_text(fp.read_text(encoding="utf-8"), limit=260)
+                except Exception:
+                    preview = "[unreadable text]"
+                curated_files.append(
+                    {
+                        "relative_path": rel,
+                        "size_bytes": fp.stat().st_size,
+                        "modified_at": datetime.fromtimestamp(
+                            fp.stat().st_mtime, tz=timezone.utc
+                        ).isoformat(),
+                        "excerpt": preview,
+                    }
+                )
+
+        workspaces = [
+            {
+                "id": "dev_m2_6",
+                "name": "MILO Development Runtime (dev_M2_6)",
+                "path": str(self.ws),
+                "mode": "READ_WRITE_DEV",
+                "active": True,
+                "status": "ONLINE",
+                "description": "Active development workspace separate from E:\\MILO (staged tests execute inside Win32 AppContainer + JobObject sandbox).",
+            },
+            {
+                "id": "production_baseline",
+                "name": "MILO Production Baseline (Read-Only)",
+                "path": str(PRODUCTION_ROOT),
+                "mode": "READ_ONLY_PROTECTED",
+                "active": False,
+                "status": "PROTECTED",
+                "description": "Immutable production directory enforced by core.paths & approval gates.",
+            },
+            {
+                "id": "personal_companion",
+                "name": "Personal Companion Space",
+                "path": None,
+                "mode": "PLANNED",
+                "active": False,
+                "status": "OFFLINE_PLANNED",
+                "description": "Reserved extensible namespace for study, routines & personal productivity (not yet connected).",
+            },
+            {
+                "id": "business_ventures",
+                "name": "Autonomous Business Ventures",
+                "path": None,
+                "mode": "PLANNED",
+                "active": False,
+                "status": "OFFLINE_PLANNED",
+                "description": "Reserved extensible workspace registry for future revenue units (offline).",
+            },
+        ]
+        return {
+            "workspaces": workspaces,
+            "memory_databases": memory_dbs,
+            "curated_memory_files": curated_files[:30],
+            "secret_hygiene": "Sensitive files (.env*, *token*, *secret*, *.key, *.pem, PROFILE.json) are strictly filtered out.",
+        }
+
+    def get_latest_briefing(self) -> Optional[Dict[str, Any]]:
+        """Retrieve the most recent Daily Mission Briefing."""
+        from ..briefing.mission_briefing import BriefingManager
+        mgr = BriefingManager(workspace_root=self.ws)
+        b = mgr.get_latest_briefing()
+        return b.to_dict() if b else None
+
+    def list_briefings(self, limit: int = 10) -> List[Dict[str, Any]]:
+        """List historical Daily Mission Briefings."""
+        from ..briefing.mission_briefing import BriefingManager
+        mgr = BriefingManager(workspace_root=self.ws)
+        return [b.to_dict() for b in mgr.list_briefings(limit=limit)]
+
+    def generate_briefing(self, generation_type: str = "ON_DEMAND") -> Dict[str, Any]:
+        """Generate a new Daily Mission Briefing on-demand (0 LLM tokens, $0 spend)."""
+        from ..briefing.mission_briefing import BriefingManager
+        mgr = BriefingManager(workspace_root=self.ws)
+        b = mgr.generate_briefing(generation_type=generation_type, force=True)
+        return b.to_dict()
+
+    def generate_site(
+        self,
+        brand_name: Optional[str] = None,
+        tagline: Optional[str] = None,
+        industry: Optional[str] = None,
+        description: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Trigger autonomous static website generation using MILO's AI worker."""
+        from ..site_builder.orchestrator import SiteBuilderOrchestrator
+        orch = SiteBuilderOrchestrator(workspace_root=self.ws)
+        if brand_name:
+            from ..site_builder.models import SiteBuildSpec
+            import time
+            sid = f"SITE-{brand_name.upper().replace(' ', '_')}-{int(time.time())}"
+            spec = SiteBuildSpec(
+                site_id=sid,
+                brand_name=brand_name,
+                tagline=tagline or "Haute Couture & Minimalist Luxury",
+                industry=industry or "luxury_fashion",
+                description=description or f"Luxury brand showcase for {brand_name}.",
+            )
+        else:
+            spec = orch.create_fashion_demo_spec()
+        rec = orch.build_website(spec, start_preview=True, capture_screenshots=True)
+        return rec.to_dict()
+
+    def list_sites(self) -> List[Dict[str, Any]]:
+        """List all generated site build records."""
+        from ..site_builder.orchestrator import SiteBuilderOrchestrator
+        orch = SiteBuilderOrchestrator(workspace_root=self.ws)
+        return [s.to_dict() for s in orch.list_sites()]
+
+    def get_site(self, site_id: str) -> Optional[Dict[str, Any]]:
+        """Retrieve a site build record by site_id."""
+        from ..site_builder.orchestrator import SiteBuilderOrchestrator
+        orch = SiteBuilderOrchestrator(workspace_root=self.ws)
+        s = orch.get_site(site_id)
+        return s.to_dict() if s else None
+
+    def start_site_preview(self, site_id: str) -> Dict[str, Any]:
+        """Ensure preview server is active for a given site."""
+        from ..site_builder.orchestrator import SiteBuilderOrchestrator
+        orch = SiteBuilderOrchestrator(workspace_root=self.ws)
+        s = orch.get_site(site_id)
+        if not s:
+            raise FileNotFoundError(f"Site '{site_id}' not found.")
+        dist_dir = Path(s.output_dir)
+        if not dist_dir.exists():
+            raise FileNotFoundError(f"Site output directory not found at '{dist_dir}'.")
+        from ..site_builder.preview_server import SitePreviewServer
+        srv = SitePreviewServer(root_dir=dist_dir)
+        url = srv.start()
+        orch._active_servers[site_id] = srv
+        s.preview_url = url
+        s.preview_port = srv.port
+        orch._save_record(s)
+        return {"site_id": site_id, "preview_url": url, "port": srv.port}
+
+    def get_site_quality(self, site_id: str) -> Dict[str, Any]:
+        """Retrieve visual quality checklist & client-readiness assessment for a site."""
+        from ..site_builder.orchestrator import SiteBuilderOrchestrator
+        from ..site_builder.quality_checklist import SiteQualityChecklistEvaluator
+        orch = SiteBuilderOrchestrator(workspace_root=self.ws)
+        s = orch.get_site(site_id)
+        if not s:
+            raise FileNotFoundError(f"Site '{site_id}' not found.")
+        if s.quality_checklist:
+            return s.quality_checklist
+        dist_dir = Path(s.output_dir)
+        if dist_dir.exists():
+            files = {f.name: f.read_text(encoding="utf-8") for f in dist_dir.glob("*") if f.is_file()}
+            chk = SiteQualityChecklistEvaluator().evaluate(files, brand_name=s.brand_name)
+            s.quality_checklist = chk
+            orch._save_record(s)
+            return chk
+        return {
+            "verdict": "PROTOTYPE_DEMO_ONLY",
+            "client_ready": False,
+            "verdict_message": "Site output directory not found.",
+            "checks": [],
+        }
+
+    def get_site_screenshot_path(self, site_id: str, filename: str) -> Optional[Path]:
+        """Return contained path to a generated responsive screenshot PNG."""
+        from ..paths import assert_dev_path_contained
+        from ..site_builder.orchestrator import SiteBuilderOrchestrator
+        orch = SiteBuilderOrchestrator(workspace_root=self.ws)
+        s = orch.get_site(site_id)
+        if not s:
+            return None
+        safe_name = Path(filename).name
+        shot_path = assert_dev_path_contained(self.ws / "data" / "site_builds" / site_id / "screenshots" / safe_name, self.ws)
+        return shot_path if shot_path.exists() else None
+
+    def get_bridge_status(self) -> Dict[str, Any]:
+        """Return live health and status of the ChatGPT Companion loopback bridge."""
+        token_path = self.ws / "memory" / "bridge_token.json"
+        token_info: Dict[str, Any] = {
+            "configured": False,
+            "created_at": None,
+            "allowed_extension_id": None,
+        }
+        if token_path.exists():
+            try:
+                tdata = json.loads(token_path.read_text(encoding="utf-8"))
+                token_info["configured"] = bool(tdata.get("auth_token") or tdata.get("token"))
+                token_info["created_at"] = tdata.get("created_at")
+                token_info["allowed_extension_id"] = tdata.get(
+                    "allowed_extension_id", "phjihmehiheiepdflpkkkbmajoknjknb"
+                )
+            except Exception:
+                pass
+
+        # Socket probe to 127.0.0.1:8765
+        is_running = False
+        try:
+            with socket.create_connection(("127.0.0.1", 8765), timeout=0.15):
+                is_running = True
+        except Exception:
+            is_running = False
+
+        obj_dir = self.ws / "data" / "objectives"
+        obj_count = len(list(obj_dir.glob("*.json"))) if obj_dir.exists() else 0
+
+        audit_path = self.ws / "data" / "bridge_audit.jsonl"
+        audit_events = 0
+        if audit_path.exists():
+            try:
+                with open(audit_path, "r", encoding="utf-8") as f:
+                    audit_events = sum(1 for _ in f)
+            except Exception:
+                pass
+
+        return {
+            "running": is_running,
+            "port": 8765,
+            "loopback_url": "http://127.0.0.1:8765",
+            "token_status": token_info,
+            "objectives_count": obj_count,
+            "audit_events_count": audit_events,
+            "pinned_extension_id": token_info.get("allowed_extension_id") or "phjihmehiheiepdflpkkkbmajoknjknb",
+        }
+
+    def list_bridge_objectives(self, limit: int = 50) -> List[Dict[str, Any]]:
+        """Return recently submitted bridge objectives with live linked supervisor progress."""
+        from ..bridge.supervisor_bridge import query_milestone_progress
+
+        obj_dir = self.ws / "data" / "objectives"
+        if not obj_dir.exists():
+            return []
+
+        results: List[Dict[str, Any]] = []
+        files = sorted(obj_dir.glob("*.json"), key=lambda p: p.stat().st_mtime, reverse=True)[:limit]
+        for f in files:
+            try:
+                data = json.loads(f.read_text(encoding="utf-8"))
+                obj_id = data.get("objective_id", f.stem)
+                clean_id = re.sub(r"[^A-Za-z0-9_-]", "_", obj_id)
+                ms_id = f"MS-{clean_id}"
+
+                progress = query_milestone_progress(ms_id, workspace_root=self.ws)
+                item: Dict[str, Any] = {
+                    "objective_id": obj_id,
+                    "title": data.get("title", ""),
+                    "category": data.get("category", "AUTONOMOUS_IMPROVEMENT"),
+                    "created_at": data.get("created_at"),
+                    "conversation_ref": data.get("conversation_ref"),
+                    "state": data.get("state", "RECEIVED"),
+                    "milestone_id": ms_id,
+                    "milestone_progress": progress,
+                }
+                if progress:
+                    item["live_state"] = progress.get("state")
+                    item["progress_pct"] = progress.get("progress_percentage", 0)
+                    item["active_subtask"] = progress.get("active_subtask")
+                    item["completed_subtasks"] = progress.get("completed_subtasks")
+                    item["total_subtasks"] = progress.get("total_subtasks")
+                    item["summary"] = progress.get("result_summary")
+                    item["composer_text"] = progress.get("result_summary")
+                results.append(item)
+            except Exception:
+                continue
+
+        return results
+
+    def get_active_campaign(self) -> Optional[Dict[str, Any]]:
+        """Return active autonomous self-development campaign summary if present."""
+        try:
+            from core.self_dev.campaign import AutonomousDevCampaignController
+
+            ctrl = AutonomousDevCampaignController(self.ws)
+            camp = ctrl.get_active_campaign()
+            return camp.to_dict() if camp else None
+        except Exception as ex:
+            logger.debug(f"Error querying active campaign: {ex}")
+            return None
+
+    def decide_campaign(self, campaign_id: str, decision: str, notes: Optional[str] = None) -> Dict[str, Any]:
+        """Record consolidated founder approval or rejection for a self-dev campaign."""
+        from core.self_dev.campaign import AutonomousDevCampaignController
+
+        ctrl = AutonomousDevCampaignController(self.ws)
+        camp = ctrl.decide_campaign(campaign_id, decision=decision, founder_notes=notes)
+        return camp.to_dict()
+

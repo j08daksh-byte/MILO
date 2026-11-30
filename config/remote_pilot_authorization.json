@@ -1,0 +1,14 @@
+{
+  "authorization_id": "PILOT-REMOTE-20261128-29",
+  "authorized_candidate_id": "RC_MILO_P3_INTEGRATED_PIPELINE_V7_20261129",
+  "window_start": "2026-11-28T06:00:00+00:00",
+  "expires_at": "2026-11-29T18:00:00+05:30",
+  "max_coding_calls": 5,
+  "max_aggregate_tokens": 75000,
+  "reserved_remaining_tokens": 45000,
+  "permitted_scope": "DEV_ONLY_READ_ONLY_STAGING",
+  "zero_spend_usd": 0.0,
+  "groq_allowed": false,
+  "paid_fallback_allowed": false,
+  "production_access": "none"
+}
