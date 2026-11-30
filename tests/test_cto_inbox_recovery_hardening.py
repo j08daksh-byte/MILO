@@ -591,3 +591,19 @@ def test_final_only_notifier_passes_resolved_workspace(tmp_path, monkeypatch):
     assert ok is True, f"unexpected reason: {reason}"
     assert reason == "three_beeps_played"
     assert seen == [tmp_path.resolve()]
+
+
+def test_step2_prompt_handles_large_target_files_with_ast_and_key_symbols():
+    from pathlib import Path
+    from core.self_dev.goal_intake import ALLOWED_DEV_GOAL_TEMPLATES, _build_bounded_prompt
+
+    ws = Path(__file__).resolve().parent.parent
+    sup_real = ws / "core" / "self_dev" / "supervisor.py"
+    if sup_real.exists():
+        tpl = ALLOWED_DEV_GOAL_TEMPLATES["mission_progress_telemetry"]
+        prompt = _build_bounded_prompt(
+            tpl, "PROP-REAL-CHECK", json.dumps(list(tpl.allowed_target_files)), workspace_root=ws
+        )
+        assert "class MilestoneReport:" in prompt
+        assert "def _build_report(" in prompt
+        assert len(prompt) < 16000

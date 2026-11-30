@@ -187,7 +187,9 @@ class DevActivationWorkflow:
         self.workspace_root = Path(workspace_root or "E:/MILO/dev_workspaces/dev_candidate_p0").resolve()
         self.soak_file = self.workspace_root / "data" / "worker_jobs" / "soak_run_state.json"
         
-        # Prefer V8.2 / V8.1 / V8 Recovery Hardening candidate manifest if available, fallback to V7.7..V1
+        # Prefer V8.3 / V8.2 / V8.1 / V8 Recovery Hardening candidate manifest if available, fallback to V7.7..V1
+        v8_3_dir = self.workspace_root / "release_candidates" / "RC_MILO_P3_RECOVERY_HARDENING_V8_3_20261130"
+        v8_3_manifest = v8_3_dir / "candidate_manifest.json"
         v8_2_dir = self.workspace_root / "release_candidates" / "RC_MILO_P3_RECOVERY_HARDENING_V8_2_20261130"
         v8_2_manifest = v8_2_dir / "candidate_manifest.json"
         v8_1_dir = self.workspace_root / "release_candidates" / "RC_MILO_P3_RECOVERY_HARDENING_V8_1_20261130"
@@ -222,7 +224,10 @@ class DevActivationWorkflow:
         v2_manifest = v2_dir / "candidate_manifest.json"
         p0_dir = self.workspace_root / "release_candidates" / "RC_MILO_P0_AUTONOMOUS_V1_20261126"
         p0_manifest = p0_dir / "candidate_manifest.json"
-        if v8_2_manifest.exists():
+        if v8_3_manifest.exists():
+            self.rc_dir = v8_3_dir
+            self.manifest_file = v8_3_manifest
+        elif v8_2_manifest.exists():
             self.rc_dir = v8_2_dir
             self.manifest_file = v8_2_manifest
         elif v8_1_manifest.exists():

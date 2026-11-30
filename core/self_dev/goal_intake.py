@@ -16,6 +16,7 @@ Security guarantees:
 
 from __future__ import annotations
 
+import ast
 import hashlib
 import json
 import re
@@ -23,7 +24,7 @@ import sys
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from ..paths import ACTIVE_WORKSPACE_ROOT, assert_dev_path_contained, is_production_root
 from .attention import FounderAttentionQueue, ResolutionState
@@ -279,7 +280,7 @@ def _active_candidate_digest(ws: Path) -> str:
 
 
 def _extract_bounded_python_blocks(source: str, keywords: Sequence[str], max_chars: int) -> str:
-    """Extract exact imports and relevant class/function blocks from a Python file without arbitrary truncation."""
+    """Extract imports and priority-ranked AST symbol blocks without arbitrary mid-line truncation."""
     if len(source) <= max_chars:
         return source
     lines = source.splitlines(keepends=True)
@@ -289,39 +290,64 @@ def _extract_bounded_python_blocks(source: str, keywords: Sequence[str], max_cha
         head = "".join(lines[:40])
         return head[:max_chars]
 
-    selected_ranges: List[Tuple[int, int]] = []
     kw_lower = [k.lower() for k in keywords if len(k) >= 3]
+    import_ranges: List[Tuple[int, int]] = []
+    scored_ranges: List[Tuple[int, int, int]] = []  # (priority_desc, start, end)
+
     for node in tree.body:
         start = int(getattr(node, "lineno", 1))
         end = int(getattr(node, "end_lineno", start))
         if isinstance(node, (ast.Import, ast.ImportFrom)):
-            selected_ranges.append((start, end))
-        elif isinstance(node, ast.ClassDef):
-            block_text = "".join(lines[start - 1 : end]).lower()
-            if any(k in node.name.lower() or k in block_text for k in kw_lower):
-                # Include class header + fields + matching methods, bounded cleanly
-                selected_ranges.append((start, min(end, start + 65)))
+            if import_ranges and start <= import_ranges[-1][1] + 2:
+                import_ranges[-1] = (import_ranges[-1][0], end)
             else:
-                selected_ranges.append((start, min(end, start + 15)))
+                import_ranges.append((start, end))
+        elif isinstance(node, ast.ClassDef):
+            name_low = node.name.lower()
+            name_hits = sum(1 for k in kw_lower if k in name_low)
+            class_body_lines = end - start + 1
+            if class_body_lines <= 40:
+                body_hits = sum(1 for k in kw_lower if k in "".join(lines[start - 1 : end]).lower())
+                prio = name_hits * 20 + body_hits + (15 if class_body_lines <= 20 and name_hits > 0 else 0)
+                scored_ranges.append((prio, start, end))
+            else:
+                # Extract class header + matching/essential methods cleanly
+                first_stmt_start = int(getattr(node.body[0], "lineno", start + 1)) if node.body else start + 1
+                header_end = max(start + 1, first_stmt_start - 1)
+                scored_ranges.append((name_hits * 10 + 5, start, header_end))
+                for child in node.body:
+                    if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                        c_start = int(getattr(child, "lineno", start))
+                        c_end = int(getattr(child, "end_lineno", c_start))
+                        c_text = "".join(lines[c_start - 1 : c_end]).lower()
+                        c_hits = sum(1 for k in kw_lower if k in child.name.lower() or k in c_text)
+                        if child.name == "__init__" or c_hits > 0:
+                            c_prio = c_hits * 5 + (6 if any(k in c_text for k in kw_lower if len(k) >= 10) else 0) + (3 if "return " in c_text else 0) + (4 if "report" in child.name.lower() else 0)
+                            scored_ranges.append((c_prio, c_start, min(c_end, c_start + 35)))
         elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            if any(k in node.name.lower() for k in kw_lower):
-                selected_ranges.append((start, min(end, start + 40)))
+            name_hits = sum(1 for k in kw_lower if k in node.name.lower())
+            if name_hits > 0:
+                scored_ranges.append((name_hits * 10, start, min(end, start + 35)))
 
-    if not selected_ranges:
-        selected_ranges.append((1, min(len(lines), 60)))
+    # Keep highest priority blocks first, then emit selected blocks in source line order
+    scored_ranges.sort(key=lambda item: (-item[0], item[1]))
+    chosen: List[Tuple[int, int]] = list(import_ranges)
+    total = sum(len(f"# lines {s}-{e}\n") + sum(len(lines[i - 1]) for i in range(s, e + 1)) for s, e in chosen)
+    for _prio, start, end in scored_ranges:
+        block_len = len(f"# lines {start}-{end}\n") + sum(len(lines[i - 1]) for i in range(start, end + 1))
+        if total + block_len > max_chars:
+            continue
+        chosen.append((start, end))
+        total += block_len
 
+    chosen.sort(key=lambda pair: pair[0])
     chunks: List[str] = []
-    total = 0
     seen_lines: set[int] = set()
-    for start, end in selected_ranges:
+    for start, end in chosen:
         block_lines = [lines[i - 1] for i in range(start, end + 1) if i not in seen_lines]
         if not block_lines:
             continue
-        block = f"# lines {start}-{end}\n" + "".join(block_lines)
-        if total + len(block) > max_chars:
-            break
-        chunks.append(block)
-        total += len(block)
+        chunks.append(f"# lines {start}-{end}\n" + "".join(block_lines))
         seen_lines.update(range(start, end + 1))
     return "\n".join(chunks)
 
@@ -335,23 +361,40 @@ def _build_target_source_context(
     if workspace_root is None:
         return ""
     ws = Path(workspace_root).resolve()
-    per_file_cap = max(1200, max_total_chars // max(1, len(template.allowed_target_files)))
-    keywords = re.findall(r"[A-Za-z0-9_]+", f"{template.goal_key} {template.title} {template.description}")
+    keywords: List[str] = []
+    for raw_tok in re.findall(r"[A-Za-z0-9_]+", f"{template.goal_key} {template.title} {template.description}"):
+        keywords.append(raw_tok)
+        for part in re.findall(r"[A-Z]?[a-z]+|[A-Z]+(?=[A-Z]|$)|[0-9]+", raw_tok):
+            keywords.append(part)
+        for sub in raw_tok.split("_"):
+            if sub:
+                keywords.append(sub)
     sections: List[str] = []
-    for rel in template.allowed_target_files:
-        norm_rel = rel.replace("\\", "/").strip()
-        target_path = assert_dev_path_contained(ws / norm_rel, ws)
+    remaining_budget = max_total_chars
+    targets_list = [rel.replace("\\", "/").strip() for rel in template.allowed_target_files]
+    # Process smaller/new files first so large files can use the remaining character budget
+    file_entries: List[Tuple[int, str, Path]] = []
+    for rel in targets_list:
+        tp = assert_dev_path_contained(ws / rel, ws)
+        sz = tp.stat().st_size if tp.is_file() else 0
+        file_entries.append((sz, rel, tp))
+    rendered: Dict[str, str] = {}
+    for idx, (_sz, norm_rel, target_path) in enumerate(sorted(file_entries, key=lambda x: x[0])):
         if not target_path.is_file():
-            sections.append(f"Target `{norm_rel}`: existing_file=false, baseline_sha256=__ABSENT__")
-            continue
-        raw_bytes = target_path.read_bytes()
-        sha = hashlib.sha256(raw_bytes).hexdigest()
-        text = raw_bytes.decode("utf-8", errors="replace")
-        snippet = _extract_bounded_python_blocks(text, keywords, per_file_cap) if norm_rel.endswith(".py") else text[:per_file_cap]
-        sections.append(
-            f"Target `{norm_rel}`: existing_file=true, baseline_sha256={sha}\n"
-            f"```python\n{snippet.rstrip()}\n```"
-        )
+            sec = f"Target `{norm_rel}`: existing_file=false, baseline_sha256=__ABSENT__"
+        else:
+            raw_bytes = target_path.read_bytes()
+            sha = hashlib.sha256(raw_bytes).hexdigest()
+            text = raw_bytes.decode("utf-8", errors="replace")
+            per_file_cap = max(1200, remaining_budget // max(1, len(file_entries) - idx))
+            snippet = _extract_bounded_python_blocks(text, keywords, per_file_cap) if norm_rel.endswith(".py") else text[:per_file_cap]
+            remaining_budget = max(0, remaining_budget - len(snippet))
+            sec = (
+                f"Target `{norm_rel}`: existing_file=true, baseline_sha256={sha}\n"
+                f"```python\n{snippet.rstrip()}\n```"
+            )
+        rendered[norm_rel] = sec
+    sections = [rendered[rel] for rel in targets_list]
     return "\n\n".join(sections)
 
 
