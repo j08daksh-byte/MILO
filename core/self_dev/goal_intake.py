@@ -326,13 +326,20 @@ def _build_bounded_prompt(template: AllowedDevGoalTemplate, proposal_ref: str, t
             '  }\n'
             "}"
         )
-    diffs_template = ",\n".join(f'    "{t}": "<patch or module content for {t}>"' for t in template.allowed_target_files)
+    diffs_template = ",\n".join(
+        f'    "{t}": {{"operation": "replace_anchor|create_file", "existing_file": true, '
+        f'"baseline_sha256": "<sha256_or___ABSENT__>", "target_symbol": "<symbol>", '
+        f'"anchor_text": "<exact_unique_source_anchor>", "replacement_text": "<replacement>"}}'
+        for t in template.allowed_target_files
+    )
     return (
         "STRICT READ-ONLY CODE PROPOSAL (NO FILE WRITES, NO TOOL CALLS).\n"
         f"Goal ({template.goal_key}): {template.title}\n"
         f"Description: {template.description}\n"
         f"Allowlisted targets ONLY (do NOT include any other file): {targets_json}\n"
-        f"Token budget: <= {template.token_budget}.\n\n"
+        f"Token budget: <= {template.token_budget}.\n"
+        "Edit Contract: For existing files use operation='replace_anchor' with exact unique anchor_text "
+        "and baseline_sha256; for new files use operation='create_file' with existing_file=false and content.\n\n"
         "Output Format:\n"
         "Return ONLY one valid JSON object (no markdown, no other text) with keys:\n"
         "{\n"

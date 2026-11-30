@@ -883,15 +883,31 @@ def _reconcile_milestone_budget(
         mark_remote_pilot_budget_uncertain(ws, task_id, "missing_milestone_report")
         return False
 
+    _NO_MODEL_STEPS = frozenset({
+        "STEP-1-CONTEXT",
+        "STEP-3-VALIDATE-PREVIEW",
+        "STEP-4-ISOLATED-STAGE-TEST",
+        "STEP-5-GOVERNANCE-REVIEW",
+        "STEP-6-STAGE-ONLY",
+    })
     for job in relevant_jobs:
         r_status, r_data, _ = registry.read_and_validate_receipt(job)
         if r_status != "VALID" or r_data is None:
             mark_remote_pilot_budget_uncertain(ws, task_id, f"unverified_receipt:{job.invocation_id}:{r_status}")
             return False
         usage = r_data.get("usage")
-        if not isinstance(usage, dict) or type(usage.get("total_tokens")) is not int:
+        if not isinstance(usage, dict):
             mark_remote_pilot_budget_uncertain(ws, task_id, f"incomplete_usage:{job.invocation_id}")
             return False
+        if type(usage.get("total_tokens")) is not int:
+            is_trusted_deterministic = (
+                (job.worker_type == "subprocess_raw" or r_data.get("model") == "deterministic-subprocess")
+                and job.subtask_id in _NO_MODEL_STEPS
+                and usage.get("usage_source") == "zero_model"
+            )
+            if not is_trusted_deterministic:
+                mark_remote_pilot_budget_uncertain(ws, task_id, f"incomplete_usage:{job.invocation_id}")
+                return False
 
     release_remote_pilot_budget(ws, task_id)
     return True
@@ -2376,6 +2392,7 @@ class GitHubInboxManager:
 
         executed_tasks: List[Dict[str, Any]] = []
         errors: List[str] = []
+        halt_remaining_coding = False
 
         try:
             issues = self.client.list_issues(self.repo, state="open")
@@ -2435,6 +2452,8 @@ class GitHubInboxManager:
                 # Commit a claim before any model-dependent side effect. On an interrupted
                 # dispatch, preserve the claim for reconciliation rather than replay blindly.
                 if task.task_type in ("coding_task", "dev_goal"):
+                    if halt_remaining_coding:
+                        continue
                     self._record_task_state_immediate(task, "DISPATCHING")
                 # Execute task
                 try:
@@ -2456,9 +2475,13 @@ class GitHubInboxManager:
                         safe_tid = re.sub(r"[^A-Za-z0-9._-]+", "_", str(task.task_id))
                         (self._pending_receipts_dir() / f"{safe_tid}.json").unlink(missing_ok=True)
                     executed_tasks.append(result)
+                    if task.task_type in ("coding_task", "dev_goal") and str(result.get("status", "")).upper() in ("FAILED", "RECOVERY_REQUIRED"):
+                        halt_remaining_coding = True
                 except InboxStateError:
                     raise
                 except Exception as ex_err:
+                    if task.task_type in ("coding_task", "dev_goal"):
+                        halt_remaining_coding = True
                     err_msg = f"Task {task.task_id} execution failed: {ex_err}"
                     logger.error(err_msg)
                     errors.append(err_msg)

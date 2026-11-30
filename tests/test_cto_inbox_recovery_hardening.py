@@ -340,3 +340,127 @@ def test_manifest_rejects_duplicate_normalized_paths_and_circular_auth(tmp_path)
     assert res.is_valid is False
     assert "duplicate_normalized_path:core/__init__.py" in res.mismatched_artifacts
     assert "circular_auth_binding:config/remote_pilot_authorization.json" in res.mismatched_artifacts
+
+
+def test_deterministic_zero_model_receipt_releases_while_model_step_holds(tmp_path):
+    from core.self_dev.github_inbox import _reconcile_milestone_budget
+    from core.self_dev.worker_registry import WorkerJobRecord, WorkerJobRegistry, compute_receipt_sha256
+
+    res_dir = tmp_path / "data" / "github_inbox"
+    res_dir.mkdir(parents=True)
+    res_file = res_dir / "pilot_budget_reservations.json"
+    res_file.write_text(json.dumps({
+        "TASK-DET": {"goal_key": "mission_progress_telemetry", "calls": 1, "tokens": 15000, "status": "RESERVED"}
+    }), encoding="utf-8")
+
+    reg = WorkerJobRegistry(workspace_root=tmp_path)
+    j_det, _ = reg.create_or_load_job(WorkerJobRecord(
+        milestone_id="MS-DET",
+        subtask_id="STEP-1-CONTEXT",
+        invocation_id="INV-DET-1",
+        run_nonce="NONCE-DET-1",
+        worker_type="subprocess_raw",
+        execution_policy="READ_ONLY",
+    ))
+    rpath = reg.receipt_path_for("INV-DET-1")
+    rpath.parent.mkdir(parents=True, exist_ok=True)
+    det_rec = {
+        "invocation_id": j_det.invocation_id,
+        "run_nonce": j_det.run_nonce,
+        "model": "deterministic-subprocess",
+        "usage": {"usage_source": "zero_model"},
+    }
+    det_rec["receipt_sha256"] = compute_receipt_sha256(det_rec)
+    rpath.write_text(json.dumps(det_rec), encoding="utf-8")
+    assert _reconcile_milestone_budget(tmp_path, "TASK-DET", "MS-DET", report=MagicMock(), exc=None) is True
+    assert "TASK-DET" not in json.loads(res_file.read_text(encoding="utf-8"))
+
+    # A model step (STEP-2-PROPOSE) without integer total_tokens MUST remain held
+    res_file.write_text(json.dumps({
+        "TASK-MOD": {"goal_key": "mission_progress_telemetry", "calls": 1, "tokens": 15000, "status": "RESERVED"}
+    }), encoding="utf-8")
+    j_mod, _ = reg.create_or_load_job(WorkerJobRecord(
+        milestone_id="MS-MOD",
+        subtask_id="STEP-2-PROPOSE",
+        invocation_id="INV-MOD-1",
+        run_nonce="NONCE-MOD-1",
+        worker_type="antigravity_cli",
+        execution_policy="SANDBOXED",
+    ))
+    rpath_m = reg.receipt_path_for("INV-MOD-1")
+    mod_rec = {
+        "invocation_id": j_mod.invocation_id,
+        "run_nonce": j_mod.run_nonce,
+        "model": "gemini-4-hydrogen-low",
+        "usage": {"usage_source": "zero_model"},
+    }
+    mod_rec["receipt_sha256"] = compute_receipt_sha256(mod_rec)
+    rpath_m.write_text(json.dumps(mod_rec), encoding="utf-8")
+    assert _reconcile_milestone_budget(tmp_path, "TASK-MOD", "MS-MOD", report=MagicMock(), exc=None) is False
+    assert json.loads(res_file.read_text(encoding="utf-8"))["TASK-MOD"]["status"] == "UNCERTAIN_SPEND_HELD"
+
+
+def test_structured_edit_contract_anchor_and_baseline_validation(tmp_path):
+    import hashlib
+    from core.self_dev.models import ProposalStatus, SelfDevProposal
+    from core.self_dev.patch_pipeline import IsolatedPatchPipeline, PatchValidationError
+
+    (tmp_path / "core").mkdir(parents=True)
+    target = tmp_path / "core" / "sample.py"
+    orig = b"class Demo:\n    def ping(self) -> str:\n        return 'ok'\n"
+    target.write_bytes(orig)
+    sha = hashlib.sha256(orig).hexdigest()
+
+    pipe = IsolatedPatchPipeline(workspace_root=str(tmp_path))
+    prop = SelfDevProposal(
+        proposal_id="PROP-STRUCT-1",
+        title="Structured edit",
+        description="Test structured edit contract",
+        category="DEV_OBJECTIVE",
+        target_files=["core/sample.py"],
+        diffs={
+            "core/sample.py": json.dumps({
+                "operation": "replace_anchor",
+                "existing_file": True,
+                "baseline_sha256": sha,
+                "target_symbol": "pong",
+                "anchor_text": "        return 'ok'\n",
+                "replacement_text": "        return 'ok'\n\n    def pong(self) -> str:\n        return 'pong'\n",
+            })
+        },
+        status=ProposalStatus.AWAITING_APPROVAL,
+    )
+    prev = pipe.preview_proposal(
+        prop,
+        preview_dir=str(tmp_path / "preview"),
+        allowed_targets=["core/sample.py"],
+        allow_new_files=True,
+    )
+    diff_text = (tmp_path / "preview" / "preview_diff.patch").read_text(encoding="utf-8")
+    assert "def pong(self)" in diff_text
+
+    # Wrong baseline_sha256 must fail closed
+    prop_bad = SelfDevProposal(
+        proposal_id="PROP-STRUCT-2",
+        title="Bad sha",
+        description="Test bad sha",
+        category="DEV_OBJECTIVE",
+        target_files=["core/sample.py"],
+        diffs={
+            "core/sample.py": json.dumps({
+                "operation": "replace_anchor",
+                "existing_file": True,
+                "baseline_sha256": "0" * 64,
+                "anchor_text": "        return 'ok'\n",
+                "replacement_text": "        return 'no'\n",
+            })
+        },
+        status=ProposalStatus.AWAITING_APPROVAL,
+    )
+    with pytest.raises(PatchValidationError, match="Baseline SHA-256 mismatch"):
+        pipe.preview_proposal(
+            prop_bad,
+            preview_dir=str(tmp_path / "preview_bad"),
+            allowed_targets=["core/sample.py"],
+            allow_new_files=True,
+        )
