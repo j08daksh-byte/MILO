@@ -730,7 +730,7 @@ def reserve_remote_pilot_budget(
         raise PermissionError(f"Goal '{goal_key}' not in ALLOWED_DEV_GOAL_TEMPLATES")
 
     wf_res = DevActivationWorkflow(workspace_root=ws).validate_release_candidate(
-        require_dependency_closure=bool(auth_cfg.get("require_dependency_closure", False))
+        require_dependency_closure=(True if auth_cfg.get("require_dependency_closure") else None)
     ).to_dict()
     if not wf_res.get("is_valid"):
         raise PermissionError("Active DEV candidate manifest failed integrity validation")
@@ -758,30 +758,31 @@ def reserve_remote_pilot_budget(
         raise PermissionError("Invalid positive bounds in config/remote_pilot_authorization.json")
 
     win_dt = datetime.fromisoformat(str(auth_cfg.get("window_start", "2026-11-28T06:00:00+00:00")))
-    used_calls = 0
-    used_tokens = 0
     receipts_dir = ws / "data" / "worker_jobs" / "receipts"
-    if receipts_dir.exists():
-        for rf in receipts_dir.glob("*.receipt.json"):
-            try:
-                rd = json.loads(rf.read_text(encoding="utf-8"))
-                toks = int((rd.get("usage") or {}).get("total_tokens") or 0)
-                model_name = str(rd.get("model") or "")
-                ts_raw = rd.get("completed_at") or rd.get("started_at") or ""
-                if toks > 0 and model_name != "deterministic-subprocess" and ts_raw:
-                    ts_dt = datetime.fromisoformat(str(ts_raw))
-                    if ts_dt.tzinfo is None:
-                        ts_dt = ts_dt.replace(tzinfo=timezone.utc)
-                    if ts_dt >= win_dt.astimezone(timezone.utc):
-                        used_calls += 1
-                        used_tokens += toks
-            except Exception as exc:
-                raise PermissionError("Unreadable worker receipt; budget cannot be reconciled") from exc
 
     res_file = ws / "data" / "github_inbox" / "pilot_budget_reservations.json"
     res_lock = ws / "data" / "github_inbox" / "pilot_budget.lock"
     lock_fd = _acquire_os_file_lock(res_lock)
     try:
+        used_calls = 0
+        used_tokens = 0
+        if receipts_dir.exists():
+            for rf in receipts_dir.glob("*.receipt.json"):
+                try:
+                    rd = json.loads(rf.read_text(encoding="utf-8"))
+                    toks = int((rd.get("usage") or {}).get("total_tokens") or 0)
+                    model_name = str(rd.get("model") or "")
+                    ts_raw = rd.get("completed_at") or rd.get("started_at") or ""
+                    if toks > 0 and model_name != "deterministic-subprocess" and ts_raw:
+                        ts_dt = datetime.fromisoformat(str(ts_raw))
+                        if ts_dt.tzinfo is None:
+                            ts_dt = ts_dt.replace(tzinfo=timezone.utc)
+                        if ts_dt >= win_dt.astimezone(timezone.utc):
+                            used_calls += 1
+                            used_tokens += toks
+                except Exception as exc:
+                    raise PermissionError("Unreadable worker receipt; budget cannot be reconciled") from exc
+
         reservations: Dict[str, Dict[str, Any]] = {}
         if res_file.exists():
             try:
@@ -861,14 +862,18 @@ def _reconcile_milestone_budget(
     report: Any = None,
     exc: Optional[BaseException] = None,
 ) -> bool:
-    """Reconcile reservation after coding execution. Returns True only if safely released."""
-    jobs_dir = ws / "data" / "worker_jobs" / "jobs"
-    receipts_dir = ws / "data" / "worker_jobs" / "receipts"
-    has_jobs = jobs_dir.exists() and any(jobs_dir.glob(f"{milestone_id}*"))
-    receipt_files = sorted(receipts_dir.glob(f"{milestone_id}*.receipt.json")) if receipts_dir.exists() else []
+    """Reconcile reservation using WorkerJobRegistry exact milestone_id and sealed receipts."""
+    from core.self_dev.worker_registry import WorkerJobRegistry
+
+    registry = WorkerJobRegistry(workspace_root=ws)
+    try:
+        relevant_jobs = [j for j in registry.list_jobs() if j.milestone_id == milestone_id]
+    except Exception:
+        mark_remote_pilot_budget_uncertain(ws, task_id, "unreadable_worker_registry")
+        return False
 
     if exc is not None:
-        if not has_jobs and not receipt_files:
+        if not relevant_jobs:
             release_remote_pilot_budget(ws, task_id)
             return True
         mark_remote_pilot_budget_uncertain(ws, task_id, f"execution_raised:{type(exc).__name__}")
@@ -878,19 +883,14 @@ def _reconcile_milestone_budget(
         mark_remote_pilot_budget_uncertain(ws, task_id, "missing_milestone_report")
         return False
 
-    if has_jobs and not receipt_files:
-        mark_remote_pilot_budget_uncertain(ws, task_id, "missing_worker_receipt")
-        return False
-
-    for rf in receipt_files:
-        try:
-            rd = json.loads(rf.read_text(encoding="utf-8"))
-            usage = rd.get("usage")
-            if not isinstance(usage, dict) or type(usage.get("total_tokens")) is not int:
-                mark_remote_pilot_budget_uncertain(ws, task_id, f"incomplete_usage:{rf.name}")
-                return False
-        except Exception:
-            mark_remote_pilot_budget_uncertain(ws, task_id, f"corrupt_receipt:{rf.name}")
+    for job in relevant_jobs:
+        r_status, r_data, _ = registry.read_and_validate_receipt(job)
+        if r_status != "VALID" or r_data is None:
+            mark_remote_pilot_budget_uncertain(ws, task_id, f"unverified_receipt:{job.invocation_id}:{r_status}")
+            return False
+        usage = r_data.get("usage")
+        if not isinstance(usage, dict) or type(usage.get("total_tokens")) is not int:
+            mark_remote_pilot_budget_uncertain(ws, task_id, f"incomplete_usage:{job.invocation_id}")
             return False
 
     release_remote_pilot_budget(ws, task_id)
@@ -2452,6 +2452,9 @@ class GitHubInboxManager:
                         "content_hash": task.content_hash,
                     }
                     self.save_state(state)
+                    if not result.get("receipt_post_pending", False) and result.get("comment_id"):
+                        safe_tid = re.sub(r"[^A-Za-z0-9._-]+", "_", str(task.task_id))
+                        (self._pending_receipts_dir() / f"{safe_tid}.json").unlink(missing_ok=True)
                     executed_tasks.append(result)
                 except InboxStateError:
                     raise

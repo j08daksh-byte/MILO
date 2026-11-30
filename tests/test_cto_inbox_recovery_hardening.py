@@ -138,6 +138,7 @@ def test_os_lock_blocks_concurrent_owner_without_age_stealing_and_recovers(tmp_p
 
 def test_uncertain_spend_held_when_execution_raises_or_receipt_corrupt(tmp_path):
     from core.self_dev.github_inbox import _reconcile_milestone_budget
+    from core.self_dev.worker_registry import WorkerJobRecord, WorkerJobRegistry, compute_receipt_sha256
 
     res_dir = tmp_path / "data" / "github_inbox"
     res_dir.mkdir(parents=True)
@@ -146,26 +147,55 @@ def test_uncertain_spend_held_when_execution_raises_or_receipt_corrupt(tmp_path)
         "TASK-1": {"goal_key": "pilot_recovery_dedup", "calls": 1, "tokens": 15000, "status": "RESERVED"}
     }), encoding="utf-8")
 
-    # Simulate worker job started, then run_milestone raised
-    jobs_dir = tmp_path / "data" / "worker_jobs" / "jobs"
-    jobs_dir.mkdir(parents=True)
-    (jobs_dir / "MS-1_STEP-2.json").write_text("{}", encoding="utf-8")
+    reg = WorkerJobRegistry(workspace_root=tmp_path)
+    reg.create_or_load_job(WorkerJobRecord(
+        milestone_id="MS-1",
+        subtask_id="STEP-2-PROPOSE",
+        invocation_id="INV-1",
+        run_nonce="NONCE-1",
+        worker_type="antigravity_cli",
+        execution_policy="SANDBOXED",
+    ))
     released = _reconcile_milestone_budget(tmp_path, "TASK-1", "MS-1", report=None, exc=RuntimeError("boom"))
     assert released is False
     data = json.loads(res_file.read_text(encoding="utf-8"))
     assert data["TASK-1"]["status"] == "UNCERTAIN_SPEND_HELD"
 
-    # Simulate corrupt worker receipt on TASK-2
+    # Unsealed / tampered receipt_sha256 on TASK-2 must fail closed and hold spend
     res_file.write_text(json.dumps({
         "TASK-2": {"goal_key": "pilot_recovery_dedup", "calls": 1, "tokens": 15000, "status": "RESERVED"}
     }), encoding="utf-8")
-    rec_dir = tmp_path / "data" / "worker_jobs" / "receipts"
-    rec_dir.mkdir(parents=True)
-    (rec_dir / "MS-2_STEP-2.receipt.json").write_text("{corrupt", encoding="utf-8")
+    job2, _ = reg.create_or_load_job(WorkerJobRecord(
+        milestone_id="MS-2",
+        subtask_id="STEP-2-PROPOSE",
+        invocation_id="INV-2",
+        run_nonce="NONCE-2",
+        worker_type="antigravity_cli",
+        execution_policy="SANDBOXED",
+    ))
+    rpath2 = reg.receipt_path_for("INV-2")
+    rpath2.parent.mkdir(parents=True, exist_ok=True)
+    rpath2.write_text(json.dumps({
+        "invocation_id": "INV-2",
+        "run_nonce": "NONCE-2",
+        "usage": {"total_tokens": 100},
+        "receipt_sha256": "0" * 64,
+    }), encoding="utf-8")
     released2 = _reconcile_milestone_budget(tmp_path, "TASK-2", "MS-2", report=MagicMock(), exc=None)
     assert released2 is False
-    data2 = json.loads(res_file.read_text(encoding="utf-8"))
-    assert data2["TASK-2"]["status"] == "UNCERTAIN_SPEND_HELD"
+    assert json.loads(res_file.read_text(encoding="utf-8"))["TASK-2"]["status"] == "UNCERTAIN_SPEND_HELD"
+
+    # Properly sealed receipt with integer usage releases cleanly
+    valid_rec = {
+        "invocation_id": job2.invocation_id,
+        "run_nonce": job2.run_nonce,
+        "usage": {"total_tokens": 100},
+    }
+    valid_rec["receipt_sha256"] = compute_receipt_sha256(valid_rec)
+    rpath2.write_text(json.dumps(valid_rec), encoding="utf-8")
+    released3 = _reconcile_milestone_budget(tmp_path, "TASK-2", "MS-2", report=MagicMock(), exc=None)
+    assert released3 is True
+    assert "TASK-2" not in json.loads(res_file.read_text(encoding="utf-8"))
 
 
 def test_restart_reconciliation_converges_without_replay(tmp_path):
@@ -201,12 +231,36 @@ def test_dependency_closed_candidate_manifest_detects_missing_and_mutated(tmp_pa
     import hashlib
     from core.self_dev.dev_activation import DevActivationWorkflow
 
-    (tmp_path / "core").mkdir()
-    (tmp_path / "core" / "__init__.py").write_bytes(b"")
+    for rel in [
+        "core/__init__.py",
+        "core/self_dev/__init__.py",
+        "scripts/run_milo_supervised_worker.py",
+        "scripts/self_dev_step.py",
+        "config/github_inbox.json",
+        "config/model_routing.json",
+        "config/milo_policy.json",
+        "pytest.ini",
+    ]:
+        p = tmp_path / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(b"{}\n" if rel.endswith(".json") else b"")
     (tmp_path / "core" / "a.py").write_bytes(b"import core.b\n")
     (tmp_path / "core" / "b.py").write_bytes(b"X = 1\n")
     mpath = tmp_path / "manifest.json"
     rollback = {"steps": ["s1", "s2", "s3"]}
+    base_arts = {
+        rel: {"sha256": hashlib.sha256((tmp_path / rel).read_bytes()).hexdigest()}
+        for rel in [
+            "core/__init__.py",
+            "core/self_dev/__init__.py",
+            "scripts/run_milo_supervised_worker.py",
+            "scripts/self_dev_step.py",
+            "config/github_inbox.json",
+            "config/model_routing.json",
+            "config/milo_policy.json",
+            "pytest.ini",
+        ]
+    }
 
     # Missing core/b.py from manifest -> must fail closed when require_dependency_closure=True
     mpath.write_text(json.dumps({
@@ -214,7 +268,7 @@ def test_dependency_closed_candidate_manifest_detects_missing_and_mutated(tmp_pa
         "require_dependency_closure": True,
         "rollback_procedure": rollback,
         "artifacts": {
-            "core/__init__.py": {"sha256": hashlib.sha256(b"").hexdigest()},
+            **base_arts,
             "core/a.py": {"sha256": hashlib.sha256(b"import core.b\n").hexdigest()},
         },
     }), encoding="utf-8")
@@ -229,7 +283,7 @@ def test_dependency_closed_candidate_manifest_detects_missing_and_mutated(tmp_pa
         "require_dependency_closure": True,
         "rollback_procedure": rollback,
         "artifacts": {
-            "core/__init__.py": {"sha256": hashlib.sha256(b"").hexdigest()},
+            **base_arts,
             "core/a.py": {"sha256": hashlib.sha256(b"import core.b\n").hexdigest()},
             "core/b.py": {"sha256": hashlib.sha256(b"X = 1\n").hexdigest()},
         },
@@ -239,3 +293,50 @@ def test_dependency_closed_candidate_manifest_detects_missing_and_mutated(tmp_pa
     r3 = wf.validate_release_candidate(manifest_override=mpath)
     assert r3.is_valid is False
     assert "core/b.py" in r3.mismatched_artifacts
+
+
+def test_manifest_rejects_duplicate_normalized_paths_and_circular_auth(tmp_path):
+    import hashlib
+    from core.self_dev.dev_activation import DevActivationWorkflow
+
+    for rel in [
+        "core/__init__.py",
+        "core/self_dev/__init__.py",
+        "scripts/run_milo_supervised_worker.py",
+        "scripts/self_dev_step.py",
+        "config/github_inbox.json",
+        "config/model_routing.json",
+        "config/milo_policy.json",
+        "config/remote_pilot_authorization.json",
+        "pytest.ini",
+    ]:
+        p = tmp_path / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(b"{}\n" if rel.endswith(".json") else b"")
+
+    mpath = tmp_path / "manifest.json"
+    arts = {}
+    for rel in [
+        "core/__init__.py",
+        "core/self_dev/__init__.py",
+        "scripts/run_milo_supervised_worker.py",
+        "scripts/self_dev_step.py",
+        "config/github_inbox.json",
+        "config/model_routing.json",
+        "config/milo_policy.json",
+        "config/remote_pilot_authorization.json",
+        "pytest.ini",
+    ]:
+        arts[rel] = {"sha256": hashlib.sha256((tmp_path / rel).read_bytes()).hexdigest()}
+    # Add Windows backslash duplicate of core/__init__.py
+    arts["core\\__init__.py"] = {"sha256": hashlib.sha256(b"").hexdigest()}
+    mpath.write_text(json.dumps({
+        "candidate_id": "RC_CONFLICT",
+        "require_dependency_closure": True,
+        "rollback_procedure": {"steps": ["s1", "s2", "s3"]},
+        "artifacts": arts,
+    }), encoding="utf-8")
+    res = DevActivationWorkflow(workspace_root=tmp_path).validate_release_candidate(manifest_override=mpath)
+    assert res.is_valid is False
+    assert "duplicate_normalized_path:core/__init__.py" in res.mismatched_artifacts
+    assert "circular_auth_binding:config/remote_pilot_authorization.json" in res.mismatched_artifacts

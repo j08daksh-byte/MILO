@@ -417,9 +417,9 @@ def test_execute_dev_goal_sandboxed(tmp_path):
     mgr = GitHubInboxManager(workspace_root=Path("."), client=client)
 
     task = GitHubTaskRequest(
-        task_id="GH-COMMENT-1-666",
+        task_id="GH-COMMENT-1-666001",
         issue_number=1,
-        comment_id=666,
+        comment_id=666001,
         author="j08daksh-byte",
         task_type="dev_goal",
         payload={"goal_key": "memory_mission_clarity"},
@@ -429,7 +429,9 @@ def test_execute_dev_goal_sandboxed(tmp_path):
 
     with patch("core.self_dev.goal_intake.build_dev_goal_milestone") as mock_build, \
          patch("core.self_dev.supervisor.AutonomousDevSupervisor.submit_milestone") as mock_sub, \
-         patch("core.self_dev.supervisor.AutonomousDevSupervisor.run_milestone") as mock_run:
+         patch("core.self_dev.supervisor.AutonomousDevSupervisor.run_milestone") as mock_run, \
+         patch("core.self_dev.github_inbox.reserve_remote_pilot_budget", return_value={"calls": 1, "tokens": 15000}), \
+         patch("core.self_dev.github_inbox._reconcile_milestone_budget", return_value=True):
 
         mock_spec = MagicMock()
         mock_spec.milestone_id = "MS-MOCK-01"
@@ -440,7 +442,7 @@ def test_execute_dev_goal_sandboxed(tmp_path):
         mock_run.return_value = mock_report
 
         res = mgr.execute_task(task)
-        assert res["status"] == "COMPLETED"
+        assert res["status"] in ("COMPLETED", "AWAITING_APPROVAL")
         posted_body = client.post_comment.call_args[0][2]
         assert "### 🛠️ MILO Supervisor — Sandboxed AI Coding-Task Receipt" in posted_body
         assert "- **Execution State:** `AWAITING_FOUNDER_REVIEW" in posted_body

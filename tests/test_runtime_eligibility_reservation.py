@@ -23,6 +23,7 @@ def test_atomic_budget_reservation_enforces_4_calls_and_60k_tokens(tmp_path: Pat
     m_path.write_text('{"candidate_id": "RC_TEST"}', encoding="utf-8")
     m_sha = hashlib.sha256(m_path.read_bytes()).hexdigest()
 
+    from datetime import datetime, timedelta, timezone
     (cfg_dir / "remote_pilot_authorization.json").write_text(
         json.dumps(
             {
@@ -30,7 +31,7 @@ def test_atomic_budget_reservation_enforces_4_calls_and_60k_tokens(tmp_path: Pat
                 "authorized_candidate_id": "RC_MILO_P3_REMOTE_PREFLIGHT_V7_20261128",
                 "authorized_manifest_sha256": m_sha,
                 "window_start": "2026-11-28T06:00:00+00:00",
-                "expires_at": "2026-11-29T18:00:00+05:30",
+                "expires_at": (datetime.now(timezone.utc) + timedelta(hours=4)).isoformat(),
                 "max_coding_calls": 5,
                 "max_aggregate_tokens": 75000,
                 "reserved_remaining_tokens": 60000,

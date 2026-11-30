@@ -378,18 +378,27 @@ class DevActivationWorkflow:
         matched = 0
         mismatched = []
         missing = []
+        normalized_seen: Dict[str, str] = {}
+        normalized_keys: set[str] = set()
 
         for rel_path, meta in artifacts.items():
-            full_p = self.workspace_root / rel_path
+            norm_rel = str(rel_path).replace("\\", "/")
+            if norm_rel in normalized_seen:
+                mismatched.append(f"duplicate_normalized_path:{norm_rel}")
+                continue
+            normalized_seen[norm_rel] = rel_path
+            normalized_keys.add(norm_rel)
+
+            full_p = self.workspace_root / norm_rel
             if not full_p.exists():
-                missing.append(rel_path)
+                missing.append(norm_rel)
                 continue
             expected_hash = meta.get("sha256")
             actual_hash = sha256_file(full_p)
             if actual_hash == expected_hash:
                 matched += 1
             else:
-                mismatched.append(rel_path)
+                mismatched.append(norm_rel)
 
         enforce_closure = (
             require_dependency_closure
@@ -397,7 +406,22 @@ class DevActivationWorkflow:
             else bool(data.get("require_dependency_closure", False))
         )
         if enforce_closure and artifacts:
-            missing.extend(self._find_missing_manifest_dependencies(set(artifacts.keys())))
+            if "config/remote_pilot_authorization.json" in normalized_keys:
+                mismatched.append("circular_auth_binding:config/remote_pilot_authorization.json")
+            missing.extend(self._find_missing_manifest_dependencies(normalized_keys))
+            required_inventory = [
+                "core/__init__.py",
+                "core/self_dev/__init__.py",
+                "scripts/run_milo_supervised_worker.py",
+                "scripts/self_dev_step.py",
+                "config/github_inbox.json",
+                "config/model_routing.json",
+                "config/milo_policy.json",
+                "pytest.ini",
+            ]
+            for req_rel in required_inventory:
+                if req_rel not in normalized_keys:
+                    missing.append(f"missing_required_inventory:{req_rel}")
 
         rollback_ok = "rollback_procedure" in data and len(data["rollback_procedure"].get("steps", [])) >= 3
         is_valid = (len(missing) == 0) and (len(mismatched) == 0) and (matched > 0) and rollback_ok
