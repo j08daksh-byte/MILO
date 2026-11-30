@@ -50,6 +50,10 @@ class GitHubAuthRequiredError(RuntimeError):
     """Raised when no valid GitHub credentials can be obtained locally."""
 
 
+class InboxStateError(RuntimeError):
+    """Persistent inbox state cannot safely be read; never silently replay work."""
+
+
 class GitHubApiError(RuntimeError):
     """Raised when GitHub REST API returns an unexpected error."""
 
@@ -642,6 +646,11 @@ def reserve_remote_pilot_budget(
         raise PermissionError("Missing config/remote_pilot_authorization.json")
     auth_cfg = json.loads(auth_path.read_text(encoding="utf-8"))
 
+    if type(requested_calls) is not int or requested_calls < 1:
+        raise PermissionError("Invalid requested call count")
+    if type(requested_tokens) is not int or requested_tokens < 1:
+        raise PermissionError("Invalid requested token count")
+
     now_utc = datetime.now(timezone.utc)
     exp_dt = datetime.fromisoformat(str(auth_cfg["expires_at"]))
     if now_utc >= exp_dt.astimezone(timezone.utc):
@@ -654,11 +663,15 @@ def reserve_remote_pilot_budget(
     if not wf_res.get("is_valid"):
         raise PermissionError("Active DEV candidate manifest failed integrity validation")
     exp_cid = auth_cfg.get("authorized_candidate_id")
-    if exp_cid and wf_res.get("candidate_id") != exp_cid:
+    if not exp_cid or not auth_cfg.get("authorized_manifest_sha256"):
+        raise PermissionError("Pilot authorization lacks explicit candidate binding")
+    if wf_res.get("candidate_id") != exp_cid:
         raise PermissionError(f"Candidate mismatch: {wf_res.get('candidate_id')} != {exp_cid}")
     exp_sha = auth_cfg.get("authorized_manifest_sha256")
     m_path = Path(str(wf_res.get("manifest_path", "")))
-    if exp_sha and m_path.exists():
+    if not m_path.is_file():
+        raise PermissionError("Authorized candidate manifest missing")
+    if exp_sha:
         actual_sha = hashlib.sha256(m_path.read_bytes()).hexdigest()
         if actual_sha != exp_sha:
             raise PermissionError(f"Manifest SHA-256 mismatch: {actual_sha} != {exp_sha}")
@@ -681,8 +694,8 @@ def reserve_remote_pilot_budget(
                     if ts_dt >= win_dt.astimezone(timezone.utc):
                         used_calls += 1
                         used_tokens += toks
-            except Exception:
-                pass
+            except Exception as exc:
+                raise PermissionError("Unreadable worker receipt; budget cannot be reconciled") from exc
 
     res_file = ws / "data" / "github_inbox" / "pilot_budget_reservations.json"
     res_lock = ws / "data" / "github_inbox" / "pilot_budget.lock"
@@ -694,8 +707,16 @@ def reserve_remote_pilot_budget(
         if res_file.exists():
             try:
                 reservations = json.loads(res_file.read_text(encoding="utf-8"))
-            except Exception:
-                reservations = {}
+            except Exception as exc:
+                raise PermissionError("Unreadable pilot reservation ledger") from exc
+        if not isinstance(reservations, dict) or any(
+            not isinstance(v, dict) or type(v.get("calls")) is not int
+            or type(v.get("tokens")) is not int or v["calls"] < 1 or v["tokens"] < 1
+            for v in reservations.values()
+        ):
+            raise PermissionError("Invalid pilot reservation ledger")
+        if task_id in reservations:
+            raise PermissionError("Task already has an unresolved pilot reservation")
         active_calls = sum(int(v.get("calls", 0)) for v in reservations.values())
         active_tokens = sum(int(v.get("tokens", 0)) for v in reservations.values())
 
@@ -716,10 +737,7 @@ def reserve_remote_pilot_budget(
             "tokens": requested_tokens,
             "reserved_at": now_utc.isoformat(),
         }
-        tmp_fd, tmp_name = tempfile.mkstemp(dir=str(res_file.parent), suffix=".tmp")
-        with os.fdopen(tmp_fd, "w", encoding="utf-8") as fh:
-            json.dump(reservations, fh, indent=2)
-        os.replace(tmp_name, res_file)
+        _atomic_write_json(res_file, reservations)
         return reservations[task_id]
     finally:
         res_lock.unlink(missing_ok=True)
@@ -740,10 +758,7 @@ def release_remote_pilot_budget(ws: Path, task_id: str) -> None:
         reservations = json.loads(res_file.read_text(encoding="utf-8"))
         if task_id in reservations:
             del reservations[task_id]
-            tmp_fd, tmp_name = tempfile.mkstemp(dir=str(res_file.parent), suffix=".tmp")
-            with os.fdopen(tmp_fd, "w", encoding="utf-8") as fh:
-                json.dump(reservations, fh, indent=2)
-            os.replace(tmp_name, res_file)
+            _atomic_write_json(res_file, reservations)
     finally:
         res_lock.unlink(missing_ok=True)
 
@@ -1360,9 +1375,14 @@ class GitHubInboxManager:
     def load_state(self) -> Dict[str, Any]:
         if self.state_file.exists():
             try:
-                return json.loads(self.state_file.read_text(encoding="utf-8"))
-            except Exception as e:
-                logger.warning(f"Error reading state file {self.state_file}: {e}")
+                state = json.loads(self.state_file.read_text(encoding="utf-8"))
+                if not isinstance(state, dict) or not isinstance(state.get("processed_tasks"), dict):
+                    raise ValueError("Invalid processed task state")
+                if state.get("repository", self.repo) != self.repo:
+                    raise ValueError("Inbox repository mismatch")
+                return state
+            except (OSError, ValueError, TypeError) as exc:
+                raise InboxStateError("Inbox state unreadable; dispatch blocked pending recovery") from exc
         return {
             "version": "1.0.0",
             "repository": self.repo,
@@ -1413,9 +1433,7 @@ class GitHubInboxManager:
             "body": body,
             "queued_at": datetime.now(timezone.utc).isoformat(),
         }
-        tmp = target.with_suffix(".tmp")
-        tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
-        os.replace(tmp, target)
+        _atomic_write_json(target, payload)
 
     def _flush_pending_receipts(self) -> int:
         """Best-effort retry of locally queued GitHub receipts when connectivity recovers."""
@@ -1426,9 +1444,18 @@ class GitHubInboxManager:
         for fp in sorted(pdir.glob("*.json")):
             try:
                 item = json.loads(fp.read_text(encoding="utf-8"))
-                res = self.client.post_comment(self.repo, int(item["issue_number"]), item["body"])
                 state = self.load_state()
-                tid = item.get("task_id")
+                tid = item["task_id"]
+                issue_number = int(item["issue_number"])
+                marker = f"{RECEIPT_TAG_PREFIX} {tid} -->"
+                if marker not in item["body"]:
+                    raise ValueError("Pending receipt lacks canonical marker")
+                comments = self.client.list_comments(self.repo, issue_number)
+                existing = next((c for c in comments if marker in (c.get("body") or "")
+                                 and c.get("user", {}).get("login") in self.authorized_users), None)
+                if existing is None and len(comments) >= 500:
+                    continue  # bounded pagination cannot prove that delivery did not occur
+                res = existing if existing is not None else self.client.post_comment(self.repo, issue_number, item["body"])
                 if tid and tid in state.get("processed_tasks", {}):
                     state["processed_tasks"][tid]["comment_id"] = res.get("id")
                     state["processed_tasks"][tid]["receipt_post_pending"] = False
@@ -2045,13 +2072,25 @@ class GitHubInboxManager:
                 report=report,
             )
             body = f"{receipt_tag}\n{coding_receipt}"
-            res = self.client.post_comment(self.repo, task.issue_number, body)
+            # Persist the delivery before network I/O; uncertain delivery must not rerun coding.
+            self._queue_pending_receipt(task.issue_number, task.task_id, body)
+            pending = True
+            res = {}
+            try:
+                res = self.client.post_comment(self.repo, task.issue_number, body)
+                pending = not bool(res.get("id"))
+            except Exception:
+                logger.warning("Coding receipt delivery uncertain; durable outbox retained")
+            # Retain outbox until the poll persists final state and reconciles the remote marker.
+            report_state = getattr(report, "state", None)
+            status = str(getattr(report_state, "value", report_state) or "RECOVERY_REQUIRED")
             return {
                 "task_id": task.task_id,
-                "status": "COMPLETED",
+                "status": status,
                 "milestone_id": ms_id,
                 "comment_id": res.get("id"),
                 "html_url": res.get("html_url"),
+                "receipt_post_pending": pending,
             }
 
         if task.task_type in ("verify", "verify_tests"):
@@ -2130,6 +2169,9 @@ class GitHubInboxManager:
 
         try:
             return self._poll_and_execute_locked()
+        except InboxStateError:
+            return {"status": "BLOCKED_INBOX_STATE", "executed_count": 0,
+                    "error": "Unreadable inbox state; preserved without dispatch or overwrite"}
         finally:
             try:
                 lock_path.unlink(missing_ok=True)
@@ -2137,6 +2179,7 @@ class GitHubInboxManager:
                 pass
 
     def _poll_and_execute_locked(self) -> Dict[str, Any]:
+        self.load_state()  # verify durable state before any receipt publication
         self._flush_pending_receipts()
 
         state = self.load_state()
@@ -2201,9 +2244,15 @@ class GitHubInboxManager:
                 task.acknowledged = True
                 task.acknowledged_at = now_iso
 
+                # Commit a claim before any model-dependent side effect. On an interrupted
+                # dispatch, preserve the claim for reconciliation rather than replay blindly.
+                if task.task_type in ("coding_task", "dev_goal"):
+                    self._record_task_state_immediate(task, "DISPATCHING")
                 # Execute task
                 try:
                     result = self.execute_task(task)
+                    state = self.load_state()
+                    state["last_polled_at"] = now_iso
                     state["processed_tasks"][task.task_id] = {
                         "issue_number": task.issue_number,
                         "task_type": task.task_type,
@@ -2214,7 +2263,10 @@ class GitHubInboxManager:
                         "processed_at": now_iso,
                         "content_hash": task.content_hash,
                     }
+                    self.save_state(state)
                     executed_tasks.append(result)
+                except InboxStateError:
+                    raise
                 except Exception as ex_err:
                     err_msg = f"Task {task.task_id} execution failed: {ex_err}"
                     logger.error(err_msg)
@@ -2222,10 +2274,14 @@ class GitHubInboxManager:
                     # Preserve mid-flight NONCE_CONSUMED_DISPATCHING state if already persisted
                     mid_state = self.load_state()
                     mid_entry = mid_state.get("processed_tasks", {}).get(task.task_id)
-                    if isinstance(mid_entry, dict) and mid_entry.get("status") == "NONCE_CONSUMED_DISPATCHING":
-                        mid_entry["status"] = "INTERRUPTED_AFTER_NONCE_CONSUMPTION"
-                        mid_entry["error"] = str(ex_err)[:300]
-                        state["processed_tasks"][task.task_id] = mid_entry
+                    if isinstance(mid_entry, dict) and mid_entry.get("status") in ("NONCE_CONSUMED_DISPATCHING", "DISPATCHING"):
+                        mid_entry["status"] = ("INTERRUPTED_AFTER_NONCE_CONSUMPTION"
+                                               if mid_entry["status"] == "NONCE_CONSUMED_DISPATCHING"
+                                               else "RECOVERY_REQUIRED")
+                        mid_entry["error"] = "Interrupted dispatch; reconcile durable execution evidence before retry"
+                        state = mid_state
+                        state["last_polled_at"] = now_iso
+                        self.save_state(state)
 
         self.save_state(state)
         return {
