@@ -84,3 +84,158 @@ def test_nonpositive_budget_rejected_before_model(tmp_path, calls, tokens):
     with pytest.raises(PermissionError, match="Invalid requested"):
         reserve_remote_pilot_budget(tmp_path, task_id="fixture", goal_key="pilot_recovery_dedup",
                                     requested_calls=calls, requested_tokens=tokens)
+
+
+def test_corrupt_config_and_missing_authority_fail_closed(tmp_path):
+    cfg_dir = tmp_path / "config"
+    cfg_dir.mkdir(parents=True)
+    (cfg_dir / "github_inbox.json").write_text("{bad json", encoding="utf-8")
+    with pytest.raises(InboxStateError, match="Unreadable inbox config"):
+        GitHubInboxManager(workspace_root=tmp_path, client=MagicMock())
+
+    with pytest.raises(InboxStateError, match="missing repository or authorized_users"):
+        GitHubInboxManager(
+            workspace_root=tmp_path,
+            client=MagicMock(),
+            config={"repository": "j08daksh-byte/MILO", "authorized_users": []},
+        )
+
+
+def test_incomplete_pagination_and_ambiguous_response_fail_closed(monkeypatch):
+    from core.self_dev.github_inbox import GitHubApiError, GitHubClient
+
+    client = GitHubClient(token="dummy_test_token_value")
+    full_page = [{"id": i} for i in range(100)]
+    monkeypatch.setattr(client, "request", lambda *a, **kw: (200, full_page, {"link": '<next>; rel="next"'}))
+    with pytest.raises(GitHubApiError, match="Incomplete comment pagination"):
+        client.list_comments("j08daksh-byte/MILO", 3, max_pages=1)
+
+    monkeypatch.setattr(client, "request", lambda *a, **kw: (200, {}, {}))
+    with pytest.raises(GitHubApiError, match="Ambiguous comment creation"):
+        client.post_comment("j08daksh-byte/MILO", 3, "hello")
+
+
+def test_os_lock_blocks_concurrent_owner_without_age_stealing_and_recovers(tmp_path):
+    import os
+    from core.self_dev.github_inbox import _acquire_os_file_lock, _release_os_file_lock
+
+    mgr = manager(tmp_path)
+    lock_path = mgr.state_file.parent / "poll.lock"
+    fd = _acquire_os_file_lock(lock_path)
+    try:
+        # Backdate mtime by 1 hour (> 900s); OS lock must still prevent stealing!
+        old = 1_600_000_000
+        os.utime(lock_path, (old, old))
+        res = mgr.poll_and_execute_once()
+        assert res["status"] == "SKIPPED_CONCURRENT_POLL"
+    finally:
+        _release_os_file_lock(fd)
+
+    # After owner releases / dies, next poll succeeds immediately even if lock file exists
+    res2 = mgr.poll_and_execute_once()
+    assert res2["status"] == "OK"
+
+
+def test_uncertain_spend_held_when_execution_raises_or_receipt_corrupt(tmp_path):
+    from core.self_dev.github_inbox import _reconcile_milestone_budget
+
+    res_dir = tmp_path / "data" / "github_inbox"
+    res_dir.mkdir(parents=True)
+    res_file = res_dir / "pilot_budget_reservations.json"
+    res_file.write_text(json.dumps({
+        "TASK-1": {"goal_key": "pilot_recovery_dedup", "calls": 1, "tokens": 15000, "status": "RESERVED"}
+    }), encoding="utf-8")
+
+    # Simulate worker job started, then run_milestone raised
+    jobs_dir = tmp_path / "data" / "worker_jobs" / "jobs"
+    jobs_dir.mkdir(parents=True)
+    (jobs_dir / "MS-1_STEP-2.json").write_text("{}", encoding="utf-8")
+    released = _reconcile_milestone_budget(tmp_path, "TASK-1", "MS-1", report=None, exc=RuntimeError("boom"))
+    assert released is False
+    data = json.loads(res_file.read_text(encoding="utf-8"))
+    assert data["TASK-1"]["status"] == "UNCERTAIN_SPEND_HELD"
+
+    # Simulate corrupt worker receipt on TASK-2
+    res_file.write_text(json.dumps({
+        "TASK-2": {"goal_key": "pilot_recovery_dedup", "calls": 1, "tokens": 15000, "status": "RESERVED"}
+    }), encoding="utf-8")
+    rec_dir = tmp_path / "data" / "worker_jobs" / "receipts"
+    rec_dir.mkdir(parents=True)
+    (rec_dir / "MS-2_STEP-2.receipt.json").write_text("{corrupt", encoding="utf-8")
+    released2 = _reconcile_milestone_budget(tmp_path, "TASK-2", "MS-2", report=MagicMock(), exc=None)
+    assert released2 is False
+    data2 = json.loads(res_file.read_text(encoding="utf-8"))
+    assert data2["TASK-2"]["status"] == "UNCERTAIN_SPEND_HELD"
+
+
+def test_restart_reconciliation_converges_without_replay(tmp_path):
+    mgr = manager(tmp_path)
+    # 1. Task with pending receipt converges to CONVERGED_PENDING_RECEIPT and flushes
+    tid1 = "GH-COMMENT-1-9001"
+    body1 = f"<!-- milo-task-receipt: {tid1} -->\nDone"
+    mgr._queue_pending_receipt(1, tid1, body1)
+    # 2. Task with no milestone/receipt converges to RECOVERY_REQUIRED + holds budget
+    tid2 = "GH-COMMENT-1-9002"
+    (tmp_path / "data" / "github_inbox" / "pilot_budget_reservations.json").write_text(
+        json.dumps({tid2: {"goal_key": "pilot_recovery_dedup", "calls": 1, "tokens": 15000, "status": "RESERVED"}}),
+        encoding="utf-8",
+    )
+    state = mgr.load_state()
+    state["processed_tasks"][tid1] = {"status": "DISPATCHING", "issue_number": 1}
+    state["processed_tasks"][tid2] = {"status": "DISPATCHING", "issue_number": 1}
+    mgr.save_state(state)
+    mgr.client.post_comment.return_value = {"id": 888, "html_url": "https://example.invalid/888"}
+
+    res = mgr.poll_and_execute_once()
+    assert res["status"] == "OK"
+    after = mgr.load_state()["processed_tasks"]
+    assert after[tid1]["status"] == "CONVERGED_PENDING_RECEIPT"
+    assert after[tid1]["comment_id"] == 888
+    assert after[tid2]["status"] == "RECOVERY_REQUIRED"
+    assert "automatic replay blocked" in after[tid2]["action_required"]
+    held = json.loads((tmp_path / "data" / "github_inbox" / "pilot_budget_reservations.json").read_text(encoding="utf-8"))
+    assert held[tid2]["status"] == "UNCERTAIN_SPEND_HELD"
+
+
+def test_dependency_closed_candidate_manifest_detects_missing_and_mutated(tmp_path):
+    import hashlib
+    from core.self_dev.dev_activation import DevActivationWorkflow
+
+    (tmp_path / "core").mkdir()
+    (tmp_path / "core" / "__init__.py").write_bytes(b"")
+    (tmp_path / "core" / "a.py").write_bytes(b"import core.b\n")
+    (tmp_path / "core" / "b.py").write_bytes(b"X = 1\n")
+    mpath = tmp_path / "manifest.json"
+    rollback = {"steps": ["s1", "s2", "s3"]}
+
+    # Missing core/b.py from manifest -> must fail closed when require_dependency_closure=True
+    mpath.write_text(json.dumps({
+        "candidate_id": "RC_TEST",
+        "require_dependency_closure": True,
+        "rollback_procedure": rollback,
+        "artifacts": {
+            "core/__init__.py": {"sha256": hashlib.sha256(b"").hexdigest()},
+            "core/a.py": {"sha256": hashlib.sha256(b"import core.b\n").hexdigest()},
+        },
+    }), encoding="utf-8")
+    wf = DevActivationWorkflow(workspace_root=tmp_path)
+    r1 = wf.validate_release_candidate(manifest_override=mpath)
+    assert r1.is_valid is False
+    assert "missing_dependency:core/b.py" in r1.missing_artifacts
+
+    # Include core/b.py -> passes; then mutate core/b.py -> fails
+    mpath.write_text(json.dumps({
+        "candidate_id": "RC_TEST",
+        "require_dependency_closure": True,
+        "rollback_procedure": rollback,
+        "artifacts": {
+            "core/__init__.py": {"sha256": hashlib.sha256(b"").hexdigest()},
+            "core/a.py": {"sha256": hashlib.sha256(b"import core.b\n").hexdigest()},
+            "core/b.py": {"sha256": hashlib.sha256(b"X = 1\n").hexdigest()},
+        },
+    }), encoding="utf-8")
+    assert wf.validate_release_candidate(manifest_override=mpath).is_valid is True
+    (tmp_path / "core" / "b.py").write_bytes(b"X = 2\n")
+    r3 = wf.validate_release_candidate(manifest_override=mpath)
+    assert r3.is_valid is False
+    assert "core/b.py" in r3.mismatched_artifacts

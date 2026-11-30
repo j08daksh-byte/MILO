@@ -353,7 +353,11 @@ class DevActivationWorkflow:
     # -------------------------------------------------------------------------
     # 2. Release Candidate Manifest Validation
     # -------------------------------------------------------------------------
-    def validate_release_candidate(self, manifest_override: Optional[Path] = None) -> ManifestValidationResult:
+    def validate_release_candidate(
+        self,
+        manifest_override: Optional[Path] = None,
+        require_dependency_closure: Optional[bool] = None,
+    ) -> ManifestValidationResult:
         path = manifest_override or self.manifest_file
         if not path.exists():
             return ManifestValidationResult(
@@ -387,6 +391,14 @@ class DevActivationWorkflow:
             else:
                 mismatched.append(rel_path)
 
+        enforce_closure = (
+            require_dependency_closure
+            if require_dependency_closure is not None
+            else bool(data.get("require_dependency_closure", False))
+        )
+        if enforce_closure and artifacts:
+            missing.extend(self._find_missing_manifest_dependencies(set(artifacts.keys())))
+
         rollback_ok = "rollback_procedure" in data and len(data["rollback_procedure"].get("steps", [])) >= 3
         is_valid = (len(missing) == 0) and (len(mismatched) == 0) and (matched > 0) and rollback_ok
 
@@ -400,6 +412,50 @@ class DevActivationWorkflow:
             rollback_baseline_verified=rollback_ok,
             is_valid=is_valid,
         )
+
+    def _find_missing_manifest_dependencies(self, artifact_keys: set[str]) -> List[str]:
+        """Verify every local core.*/scripts.* import of manifest Python files is also in the manifest."""
+        import ast
+
+        norm_keys = {k.replace("\\", "/") for k in artifact_keys}
+        missing_deps: set[str] = set()
+        for rel in sorted(norm_keys):
+            if not rel.endswith(".py"):
+                continue
+            full_p = self.workspace_root / rel
+            if not full_p.is_file():
+                continue
+            try:
+                tree = ast.parse(full_p.read_text(encoding="utf-8"))
+            except Exception:
+                missing_deps.add(f"unparseable_python:{rel}")
+                continue
+            pkg = ".".join(Path(rel).with_suffix("").parts[:-1])
+            mods: set[str] = set()
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        if alias.name.startswith(("core.", "scripts.")) or alias.name in ("core", "scripts"):
+                            mods.add(alias.name)
+                elif isinstance(node, ast.ImportFrom):
+                    mod = node.module or ""
+                    if node.level > 0 and pkg:
+                        parts = pkg.split(".")
+                        base = ".".join(parts[: len(parts) - (node.level - 1)])
+                        mod = f"{base}.{mod}" if mod else base
+                    if mod.startswith(("core.", "scripts.")) or mod in ("core", "scripts"):
+                        mods.add(mod)
+                        for alias in node.names:
+                            mods.add(f"{mod}.{alias.name}")
+            for mod in mods:
+                parts = mod.split(".")
+                c1 = "/".join(parts) + ".py"
+                c2 = "/".join(parts) + "/__init__.py"
+                if (self.workspace_root / c1).is_file() and c1 not in norm_keys:
+                    missing_deps.add(f"missing_dependency:{c1}")
+                elif (self.workspace_root / c2).is_file() and c2 not in norm_keys:
+                    missing_deps.add(f"missing_dependency:{c2}")
+        return sorted(missing_deps)
 
     # -------------------------------------------------------------------------
     # 3. GitHub Auth, Executor Availability & Model Quota

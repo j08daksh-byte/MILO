@@ -54,6 +54,54 @@ class InboxStateError(RuntimeError):
     """Persistent inbox state cannot safely be read; never silently replay work."""
 
 
+def _acquire_os_file_lock(lock_path: Path) -> int:
+    """Acquire a non-blocking OS-kernel-enforced exclusive file lock.
+
+    Handles owner death automatically because the OS kernel releases the lock
+    immediately when the owning process exits, preventing concurrent owners
+    without unsafe age-based lock stealing.
+    """
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR)
+    try:
+        if os.name == "nt":
+            import msvcrt
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        os.lseek(fd, 0, os.SEEK_SET)
+        os.ftruncate(fd, 0)
+        os.write(fd, f"{os.getpid()}\n".encode("ascii"))
+        return fd
+    except Exception:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        raise
+
+
+def _release_os_file_lock(fd: int) -> None:
+    """Release an OS-kernel-enforced exclusive file lock and close its descriptor."""
+    try:
+        if os.name == "nt":
+            import msvcrt
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(fd, fcntl.LOCK_UN)
+    except OSError:
+        pass
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
 class GitHubApiError(RuntimeError):
     """Raised when GitHub REST API returns an unexpected error."""
 
@@ -167,11 +215,23 @@ class GitHubClient:
         req = urllib.request.Request(url, data=data_bytes, headers=headers, method=method)
         try:
             with urllib.request.urlopen(req, timeout=self._timeout) as resp:
-                status = resp.status
+                status = int(resp.status)
+                if status < 200 or status >= 300:
+                    raise GitHubApiError(f"Unexpected HTTP status {status} for {method} {url}")
                 body = resp.read().decode("utf-8")
                 res_headers = {k.lower(): v for k, v in resp.headers.items()}
-                parsed = json.loads(body) if body.strip() else {}
+                if not body.strip():
+                    if method.upper() == "GET":
+                        raise GitHubApiError(f"Empty JSON response for GET {url}")
+                    parsed: Any = {}
+                else:
+                    try:
+                        parsed = json.loads(body)
+                    except json.JSONDecodeError as je:
+                        raise GitHubApiError(f"Invalid JSON response for {method} {url}") from je
                 return status, parsed, res_headers
+        except GitHubApiError:
+            raise
         except urllib.error.HTTPError as he:
             err_body = he.read().decode("utf-8", errors="replace")
             logger.warning(f"GitHub API HTTPError {he.code} for {method} {url}: {err_body[:200]}")
@@ -204,12 +264,20 @@ class GitHubClient:
         all_comments: List[Dict[str, Any]] = []
         page = 1
         while page <= max_pages:
-            status, data, _ = self.request(f"/repos/{repo}/issues/{issue_number}/comments?per_page=100&page={page}")
-            if not isinstance(data, list) or not data:
+            status, data, headers = self.request(f"/repos/{repo}/issues/{issue_number}/comments?per_page=100&page={page}")
+            if not isinstance(data, list):
+                raise GitHubApiError(f"Unexpected non-list comments payload for issue #{issue_number}")
+            if not data:
                 break
             all_comments.extend(data)
-            if len(data) < 100:
+            link_hdr = str(headers.get("link", ""))
+            has_next = 'rel="next"' in link_hdr or "rel='next'" in link_hdr
+            if len(data) < 100 and not has_next:
                 break
+            if page == max_pages and (len(data) >= 100 or has_next):
+                raise GitHubApiError(
+                    f"Incomplete comment pagination after {max_pages} pages for issue #{issue_number}"
+                )
             page += 1
         return all_comments
 
@@ -220,6 +288,8 @@ class GitHubClient:
             method="POST",
             payload={"body": clean_body},
         )
+        if not isinstance(data, dict) or not isinstance(data.get("id"), int) or data["id"] <= 0:
+            raise GitHubApiError("Ambiguous comment creation response without valid comment id")
         return data
 
 
@@ -659,22 +729,33 @@ def reserve_remote_pilot_budget(
     if goal_key not in ALLOWED_DEV_GOAL_TEMPLATES:
         raise PermissionError(f"Goal '{goal_key}' not in ALLOWED_DEV_GOAL_TEMPLATES")
 
-    wf_res = DevActivationWorkflow(workspace_root=ws).validate_release_candidate().to_dict()
+    wf_res = DevActivationWorkflow(workspace_root=ws).validate_release_candidate(
+        require_dependency_closure=bool(auth_cfg.get("require_dependency_closure", False))
+    ).to_dict()
     if not wf_res.get("is_valid"):
         raise PermissionError("Active DEV candidate manifest failed integrity validation")
     exp_cid = auth_cfg.get("authorized_candidate_id")
-    if not exp_cid or not auth_cfg.get("authorized_manifest_sha256"):
+    exp_sha = auth_cfg.get("authorized_manifest_sha256")
+    if not exp_cid or not isinstance(exp_sha, str) or len(exp_sha) != 64:
         raise PermissionError("Pilot authorization lacks explicit candidate binding")
     if wf_res.get("candidate_id") != exp_cid:
         raise PermissionError(f"Candidate mismatch: {wf_res.get('candidate_id')} != {exp_cid}")
-    exp_sha = auth_cfg.get("authorized_manifest_sha256")
     m_path = Path(str(wf_res.get("manifest_path", "")))
     if not m_path.is_file():
         raise PermissionError("Authorized candidate manifest missing")
-    if exp_sha:
-        actual_sha = hashlib.sha256(m_path.read_bytes()).hexdigest()
-        if actual_sha != exp_sha:
-            raise PermissionError(f"Manifest SHA-256 mismatch: {actual_sha} != {exp_sha}")
+    actual_sha = hashlib.sha256(m_path.read_bytes()).hexdigest()
+    if actual_sha != exp_sha:
+        raise PermissionError(f"Manifest SHA-256 mismatch: {actual_sha} != {exp_sha}")
+
+    max_calls = auth_cfg.get("max_coding_calls")
+    max_tokens = auth_cfg.get("max_aggregate_tokens")
+    reserved_cap = auth_cfg.get("reserved_remaining_tokens")
+    if (
+        type(max_calls) is not int or max_calls < 1
+        or type(max_tokens) is not int or max_tokens < 1
+        or type(reserved_cap) is not int or reserved_cap < 1
+    ):
+        raise PermissionError("Invalid positive bounds in config/remote_pilot_authorization.json")
 
     win_dt = datetime.fromisoformat(str(auth_cfg.get("window_start", "2026-11-28T06:00:00+00:00")))
     used_calls = 0
@@ -699,9 +780,7 @@ def reserve_remote_pilot_budget(
 
     res_file = ws / "data" / "github_inbox" / "pilot_budget_reservations.json"
     res_lock = ws / "data" / "github_inbox" / "pilot_budget.lock"
-    res_lock.parent.mkdir(parents=True, exist_ok=True)
-    fd = os.open(str(res_lock), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-    os.close(fd)
+    lock_fd = _acquire_os_file_lock(res_lock)
     try:
         reservations: Dict[str, Dict[str, Any]] = {}
         if res_file.exists():
@@ -712,6 +791,7 @@ def reserve_remote_pilot_budget(
         if not isinstance(reservations, dict) or any(
             not isinstance(v, dict) or type(v.get("calls")) is not int
             or type(v.get("tokens")) is not int or v["calls"] < 1 or v["tokens"] < 1
+            or v.get("status", "RESERVED") not in ("RESERVED", "UNCERTAIN_SPEND_HELD")
             for v in reservations.values()
         ):
             raise PermissionError("Invalid pilot reservation ledger")
@@ -719,10 +799,6 @@ def reserve_remote_pilot_budget(
             raise PermissionError("Task already has an unresolved pilot reservation")
         active_calls = sum(int(v.get("calls", 0)) for v in reservations.values())
         active_tokens = sum(int(v.get("tokens", 0)) for v in reservations.values())
-
-        max_calls = int(auth_cfg.get("max_coding_calls", 5))
-        max_tokens = int(auth_cfg.get("max_aggregate_tokens", 75000))
-        reserved_cap = int(auth_cfg.get("reserved_remaining_tokens", 60000))
 
         if (used_calls + active_calls + requested_calls) > max_calls:
             raise PermissionError(f"Pilot call budget exceeded: {used_calls}+{active_calls}+{requested_calls} > {max_calls}")
@@ -735,32 +811,90 @@ def reserve_remote_pilot_budget(
             "goal_key": goal_key,
             "calls": requested_calls,
             "tokens": requested_tokens,
+            "status": "RESERVED",
             "reserved_at": now_utc.isoformat(),
         }
         _atomic_write_json(res_file, reservations)
         return reservations[task_id]
     finally:
-        res_lock.unlink(missing_ok=True)
+        _release_os_file_lock(lock_fd)
 
 
 def release_remote_pilot_budget(ws: Path, task_id: str) -> None:
-    """Release an in-flight pilot budget reservation after milestone completion/failure."""
-    import tempfile
-
+    """Release an in-flight pilot budget reservation after verified reconciliation."""
     res_file = ws / "data" / "github_inbox" / "pilot_budget_reservations.json"
     res_lock = ws / "data" / "github_inbox" / "pilot_budget.lock"
     if not res_file.exists():
         return
-    res_lock.parent.mkdir(parents=True, exist_ok=True)
-    fd = os.open(str(res_lock), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-    os.close(fd)
+    lock_fd = _acquire_os_file_lock(res_lock)
     try:
         reservations = json.loads(res_file.read_text(encoding="utf-8"))
         if task_id in reservations:
             del reservations[task_id]
             _atomic_write_json(res_file, reservations)
     finally:
-        res_lock.unlink(missing_ok=True)
+        _release_os_file_lock(lock_fd)
+
+
+def mark_remote_pilot_budget_uncertain(ws: Path, task_id: str, reason: str) -> None:
+    """Hold a pilot budget reservation when spend/outcome is uncertain; never release unknown spend."""
+    res_file = ws / "data" / "github_inbox" / "pilot_budget_reservations.json"
+    res_lock = ws / "data" / "github_inbox" / "pilot_budget.lock"
+    if not res_file.exists():
+        return
+    lock_fd = _acquire_os_file_lock(res_lock)
+    try:
+        reservations = json.loads(res_file.read_text(encoding="utf-8"))
+        if isinstance(reservations, dict) and task_id in reservations and isinstance(reservations[task_id], dict):
+            reservations[task_id]["status"] = "UNCERTAIN_SPEND_HELD"
+            reservations[task_id]["held_reason"] = str(reason)[:240]
+            reservations[task_id]["held_at"] = datetime.now(timezone.utc).isoformat()
+            _atomic_write_json(res_file, reservations)
+    finally:
+        _release_os_file_lock(lock_fd)
+
+
+def _reconcile_milestone_budget(
+    ws: Path,
+    task_id: str,
+    milestone_id: str,
+    report: Any = None,
+    exc: Optional[BaseException] = None,
+) -> bool:
+    """Reconcile reservation after coding execution. Returns True only if safely released."""
+    jobs_dir = ws / "data" / "worker_jobs" / "jobs"
+    receipts_dir = ws / "data" / "worker_jobs" / "receipts"
+    has_jobs = jobs_dir.exists() and any(jobs_dir.glob(f"{milestone_id}*"))
+    receipt_files = sorted(receipts_dir.glob(f"{milestone_id}*.receipt.json")) if receipts_dir.exists() else []
+
+    if exc is not None:
+        if not has_jobs and not receipt_files:
+            release_remote_pilot_budget(ws, task_id)
+            return True
+        mark_remote_pilot_budget_uncertain(ws, task_id, f"execution_raised:{type(exc).__name__}")
+        return False
+
+    if report is None:
+        mark_remote_pilot_budget_uncertain(ws, task_id, "missing_milestone_report")
+        return False
+
+    if has_jobs and not receipt_files:
+        mark_remote_pilot_budget_uncertain(ws, task_id, "missing_worker_receipt")
+        return False
+
+    for rf in receipt_files:
+        try:
+            rd = json.loads(rf.read_text(encoding="utf-8"))
+            usage = rd.get("usage")
+            if not isinstance(usage, dict) or type(usage.get("total_tokens")) is not int:
+                mark_remote_pilot_budget_uncertain(ws, task_id, f"incomplete_usage:{rf.name}")
+                return False
+        except Exception:
+            mark_remote_pilot_budget_uncertain(ws, task_id, f"corrupt_receipt:{rf.name}")
+            return False
+
+    release_remote_pilot_budget(ws, task_id)
+    return True
 
 
 def build_remote_preflight_receipt(
@@ -1330,11 +1464,19 @@ class GitHubInboxManager:
         config: Optional[Dict[str, Any]] = None,
     ):
         self.ws = resolve_workspace_root(workspace_root)
-        self.config = config or self._load_config()
+        self.config = config if config is not None else self._load_config()
+        if not isinstance(self.config, dict):
+            raise InboxStateError("Invalid inbox configuration: expected JSON object")
         self.client = client or GitHubClient(timeout=float(self.config.get("timeout_seconds", 15)))
-        self.repo = self.config.get("repository", DEFAULT_REPO)
-        self.authorized_users = set(self.config.get("authorized_users", DEFAULT_AUTHORIZED_USERS))
-        self.allowed_tasks = set(self.config.get("allowed_task_types", ["status"]))
+        self.repo = str(self.config.get("repository") or "").strip()
+        auth_users = self.config.get("authorized_users")
+        if not self.repo or not isinstance(auth_users, list) or not [u for u in auth_users if str(u).strip()]:
+            raise InboxStateError("Invalid inbox configuration: missing repository or authorized_users")
+        self.authorized_users = {str(u).strip() for u in auth_users if str(u).strip()}
+        allowed = self.config.get("allowed_task_types", ["status"])
+        if not isinstance(allowed, list):
+            raise InboxStateError("Invalid inbox configuration: allowed_task_types must be a list")
+        self.allowed_tasks = set(allowed)
         self.state_file = assert_dev_path_contained(
             self.ws / self.config.get("state_path", "data/github_inbox/processed_state.json"),
             self.ws,
@@ -1344,9 +1486,12 @@ class GitHubInboxManager:
         cfg_path = self.ws / "config" / "github_inbox.json"
         if cfg_path.exists():
             try:
-                return json.loads(cfg_path.read_text(encoding="utf-8"))
+                loaded = json.loads(cfg_path.read_text(encoding="utf-8"))
             except Exception as e:
-                logger.warning(f"Failed to parse {cfg_path}: {e}")
+                raise InboxStateError(f"Unreadable inbox config {cfg_path}: {e}") from e
+            if not isinstance(loaded, dict):
+                raise InboxStateError(f"Invalid inbox config {cfg_path}: expected JSON object")
+            return loaded
         return {
             "enabled": True,
             "repository": DEFAULT_REPO,
@@ -2058,11 +2203,14 @@ class GitHubInboxManager:
                 requested_calls=1,
                 requested_tokens=req_tokens,
             )
+            report = None
             try:
                 sup.submit_milestone(ms_spec)
                 report = sup.run_milestone(ms_id)
-            finally:
-                release_remote_pilot_budget(self.ws, task.task_id)
+            except Exception as exc:
+                _reconcile_milestone_budget(self.ws, task.task_id, ms_id, report=None, exc=exc)
+                raise
+            _reconcile_milestone_budget(self.ws, task.task_id, ms_id, report=report, exc=None)
 
             coding_receipt = build_system_coding_task_receipt(
                 workspace_root=self.ws,
@@ -2148,24 +2296,10 @@ class GitHubInboxManager:
             return {"status": "DISABLED", "executed": 0}
 
         lock_path = self.state_file.parent / "poll.lock"
-        lock_path.parent.mkdir(parents=True, exist_ok=True)
         try:
-            fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-            os.write(fd, str(os.getpid()).encode("ascii"))
-            os.close(fd)
-        except FileExistsError:
-            # Check for stale lock (>15 min) before skipping
-            try:
-                age = time.time() - lock_path.stat().st_mtime
-                if age > 900.0:
-                    lock_path.unlink(missing_ok=True)
-                    fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-                    os.write(fd, str(os.getpid()).encode("ascii"))
-                    os.close(fd)
-                else:
-                    return {"status": "SKIPPED_CONCURRENT_POLL", "executed": 0}
-            except Exception:
-                return {"status": "SKIPPED_CONCURRENT_POLL", "executed": 0}
+            lock_fd = _acquire_os_file_lock(lock_path)
+        except OSError:
+            return {"status": "SKIPPED_CONCURRENT_POLL", "executed": 0}
 
         try:
             return self._poll_and_execute_locked()
@@ -2173,13 +2307,67 @@ class GitHubInboxManager:
             return {"status": "BLOCKED_INBOX_STATE", "executed_count": 0,
                     "error": "Unreadable inbox state; preserved without dispatch or overwrite"}
         finally:
-            try:
-                lock_path.unlink(missing_ok=True)
-            except Exception:
-                pass
+            _release_os_file_lock(lock_fd)
+
+    def _reconcile_in_flight_tasks(self, state: Dict[str, Any]) -> bool:
+        """Converge interrupted DISPATCHING claims against durable local evidence without replay."""
+        processed = state.get("processed_tasks", {})
+        changed = False
+        now_iso = datetime.now(timezone.utc).isoformat()
+        for tid, entry in list(processed.items()):
+            if not isinstance(entry, dict):
+                continue
+            status = entry.get("status")
+            if status not in ("DISPATCHING", "NONCE_CONSUMED_DISPATCHING"):
+                continue
+
+            safe_tid = re.sub(r"[^A-Za-z0-9._-]+", "_", str(tid))
+            pending_file = self._pending_receipts_dir() / f"{safe_tid}.json"
+            if pending_file.exists():
+                entry["status"] = "CONVERGED_PENDING_RECEIPT"
+                entry["receipt_post_pending"] = True
+                entry["reconciled_at"] = now_iso
+                changed = True
+                continue
+
+            # Check canonical milestone files matching this task ID
+            ms_dir = self.ws / "data" / "milestones"
+            matched_ms_state = None
+            if ms_dir.exists():
+                for mf in sorted(ms_dir.glob("*.json")):
+                    try:
+                        md = json.loads(mf.read_text(encoding="utf-8"))
+                        ms_id_val = str(md.get("milestone_id") or mf.stem)
+                        if tid in ms_id_val or safe_tid in ms_id_val:
+                            matched_ms_state = str(md.get("state") or md.get("status") or "")
+                            break
+                    except Exception:
+                        matched_ms_state = "CORRUPT_MILESTONE"
+                        break
+
+            if matched_ms_state in ("COMPLETED", "STAGED_SANDBOX_TESTS_PASSED", "FAILED", "REJECTED"):
+                entry["status"] = matched_ms_state
+                entry["reconciled_at"] = now_iso
+                changed = True
+            else:
+                entry["status"] = (
+                    "INTERRUPTED_AFTER_NONCE_CONSUMPTION"
+                    if status == "NONCE_CONSUMED_DISPATCHING"
+                    else "RECOVERY_REQUIRED"
+                )
+                entry["action_required"] = (
+                    "Reconcile milestone and worker receipt evidence before manual re-authorization; "
+                    "automatic replay blocked"
+                )
+                entry["reconciled_at"] = now_iso
+                mark_remote_pilot_budget_uncertain(self.ws, str(tid), "interrupted_dispatch_reconcile")
+                changed = True
+        return changed
 
     def _poll_and_execute_locked(self) -> Dict[str, Any]:
-        self.load_state()  # verify durable state before any receipt publication
+        state = self.load_state()  # verify durable state before any receipt publication
+        if self._reconcile_in_flight_tasks(state):
+            self.save_state(state)
         self._flush_pending_receipts()
 
         state = self.load_state()
