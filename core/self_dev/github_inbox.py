@@ -2270,21 +2270,8 @@ class GitHubInboxManager:
             template = ALLOWED_DEV_GOAL_TEMPLATES[goal_key]
             ms_id = build_canonical_milestone_id(task.task_id, goal_key)
 
-            ms_spec = build_dev_goal_milestone(
-                workspace_root=self.ws,
-                goal_text=template.title,
-                goal_key=goal_key,
-                milestone_id=ms_id,
-                approved=True,
-            )
-
-            from core.coordinator import MiloCoordinator
-            coord = MiloCoordinator(workspace_root=str(self.ws))
-            sup = AutonomousDevSupervisor(
-                workspace_root=str(self.ws),
-                coordinator=coord,
-                economy=getattr(coord, "economy", None),
-            )
+            # Validate baseline, checkout containment, goal scope, and reserve budget
+            # strictly BEFORE initializing coordinator/supervisor state on disk.
             req_tokens = min(15000, int(task.payload.get("envelope", {}).get("token_budget") or template.token_budget))
             reserve_remote_pilot_budget(
                 self.ws,
@@ -2295,6 +2282,21 @@ class GitHubInboxManager:
             )
             report = None
             try:
+                from core.coordinator import MiloCoordinator
+
+                ms_spec = build_dev_goal_milestone(
+                    workspace_root=self.ws,
+                    goal_text=template.title,
+                    goal_key=goal_key,
+                    milestone_id=ms_id,
+                    approved=True,
+                )
+                coord = MiloCoordinator(workspace_root=str(self.ws))
+                sup = AutonomousDevSupervisor(
+                    workspace_root=str(self.ws),
+                    coordinator=coord,
+                    economy=getattr(coord, "economy", None),
+                )
                 sup.submit_milestone(ms_spec)
                 report = sup.run_milestone(ms_id)
             except Exception as exc:

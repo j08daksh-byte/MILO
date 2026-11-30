@@ -22,7 +22,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from ..paths import ACTIVE_WORKSPACE_ROOT
+from ..paths import ACTIVE_WORKSPACE_ROOT, resolve_runtime_context_paths
 from ..task_store import TaskStore
 from .conflict import ConflictDetector
 from .decisions import DecisionLogger
@@ -68,8 +68,10 @@ class ContextStore:
         decision_logger: Optional[DecisionLogger] = None,
     ):
         self.workspace_root = Path(workspace_root).resolve()
-        self.memory_dir = Path(memory_dir or (self.workspace_root / "memory"))
-        self.state_dir = self.memory_dir / "state"
+        ctx_paths = resolve_runtime_context_paths(self.workspace_root, memory_dir=memory_dir)
+        self.memory_dir = ctx_paths["read_memory_dir"]
+        self.runtime_state_dir = ctx_paths["runtime_base"]
+        self.state_dir = ctx_paths["state_dir"]
         self.history_dir = self.state_dir / "history"
         self.state_dir.mkdir(parents=True, exist_ok=True)
         self.history_dir.mkdir(parents=True, exist_ok=True)
@@ -78,7 +80,7 @@ class ContextStore:
         # Initialize collaborator stores
         self.task_store = task_store or TaskStore(storage_dir=str(self.workspace_root / "data" / "tasks"))
         self.decision_logger = decision_logger or DecisionLogger(
-            decisions_dir=str(self.memory_dir / "decisions")
+            decisions_dir=str(ctx_paths["decisions_dir"])
         )
         self.conflict_detector = ConflictDetector(workspace_root=str(self.workspace_root))
 

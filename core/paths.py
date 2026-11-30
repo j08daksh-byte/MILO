@@ -55,9 +55,36 @@ def default_storage_manifest(
         "milestones": str(root / "data" / "milestones"),
         "usage_ledger": str(root / "data" / "council_usage_ledger.jsonl"),
         "memory_index": str(root / "data" / "memory_index"),
+        "context_state": str(root / "data" / "context_state"),
         "runner_control": str(root / "data" / "worker_jobs" / "runner_control.json"),
         "runner_health": str(root / "data" / "worker_jobs" / "runner_health.json"),
         "dev_workspaces_base": str(root / "dev_workspaces"),
+    }
+
+
+def resolve_runtime_context_paths(
+    workspace_root: Optional[Union[str, Path]] = None,
+    memory_dir: Optional[Union[str, Path]] = None,
+) -> Dict[str, Path]:
+    """
+    Resolve ContextStore state/decision runtime directories inside explicit permitted
+    non-executable roots (`data/context_state` on clean Git-native checkouts, or legacy
+    `memory/` when `memory_dir` is explicitly provided or legacy state already exists).
+    """
+    root = resolve_workspace_root(workspace_root)
+    read_memory_dir = Path(memory_dir).resolve() if memory_dir else (root / "memory")
+    has_legacy_state = (read_memory_dir / "state" / "project_state.json").exists() or (
+        read_memory_dir / "decisions" / "index.json"
+    ).exists()
+    if memory_dir is not None or has_legacy_state:
+        runtime_base = read_memory_dir
+    else:
+        runtime_base = root / "data" / "context_state"
+    return {
+        "read_memory_dir": read_memory_dir,
+        "runtime_base": runtime_base,
+        "state_dir": runtime_base / "state",
+        "decisions_dir": runtime_base / "decisions",
     }
 
 

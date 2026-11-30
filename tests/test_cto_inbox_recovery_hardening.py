@@ -778,3 +778,225 @@ def test_git_native_commit_tree_identity_and_dirty_rejection(tmp_path):
     bad_res = wf.validate_git_native_baseline(expected_commit_sha=commit_sha, expected_tree_sha=tree_sha)
     assert bad_res.is_valid is False
     assert "dirty_tracked_file:core/__init__.py" in bad_res.mismatched_artifacts
+
+
+def test_qualified_ast_symbol_ownership_validation(tmp_path):
+    import hashlib
+    from core.self_dev.models import ProposalStatus, SelfDevProposal
+    from core.self_dev.patch_pipeline import IsolatedPatchPipeline, PatchValidationError
+
+    (tmp_path / "core" / "context").mkdir(parents=True)
+    target = tmp_path / "core" / "context" / "memory_index.py"
+    orig = (
+        "class OtherClass:\n"
+        "    def keep(self) -> None:\n"
+        "        pass\n\n"
+        "class MemoryIndex:\n"
+        "    def delete_record(self, record_id: str) -> None:\n"
+        "        pass\n"
+    ).encode("utf-8")
+    target.write_bytes(orig)
+    sha = hashlib.sha256(orig).hexdigest()
+    pipe = IsolatedPatchPipeline(workspace_root=str(tmp_path))
+
+    # 1. Valid AST ownership: list_namespaces defined directly on MemoryIndex
+    good_prop = SelfDevProposal(
+        proposal_id="PROP-AST-OK",
+        title="Valid AST method ownership",
+        description="Test AST ownership",
+        category="DEV_OBJECTIVE",
+        target_files=["core/context/memory_index.py"],
+        diffs={
+            "core/context/memory_index.py": json.dumps({
+                "operation": "replace_anchor",
+                "existing_file": True,
+                "baseline_sha256": sha,
+                "target_symbol": "MemoryIndex.list_namespaces",
+                "anchor_text": "    def delete_record(self, record_id: str) -> None:\n        pass",
+                "replacement_text": (
+                    "    def delete_record(self, record_id: str) -> None:\n        pass\n\n"
+                    "    def list_namespaces(self) -> list[str]:\n        return []"
+                ),
+            })
+        },
+        status=ProposalStatus.AWAITING_APPROVAL,
+    )
+    prev = pipe.preview_proposal(good_prop, preview_dir=tmp_path / "prev_ok", allowed_targets=["core/context/memory_index.py"])
+    assert prev["trusted_source_untouched"] is True
+
+    # 2. Method defined inside OtherClass MUST fail MemoryIndex.list_namespaces ownership
+    wrong_owner = SelfDevProposal(
+        proposal_id="PROP-AST-WRONG-CLS",
+        title="Wrong class ownership",
+        description="Should fail AST ownership",
+        category="DEV_OBJECTIVE",
+        target_files=["core/context/memory_index.py"],
+        diffs={
+            "core/context/memory_index.py": json.dumps({
+                "operation": "replace_anchor",
+                "existing_file": True,
+                "baseline_sha256": sha,
+                "target_symbol": "MemoryIndex.list_namespaces",
+                "anchor_text": "    def keep(self) -> None:\n        pass",
+                "replacement_text": (
+                    "    def keep(self) -> None:\n        pass\n\n"
+                    "    def list_namespaces(self) -> list[str]:\n        return []"
+                ),
+            })
+        },
+        status=ProposalStatus.AWAITING_APPROVAL,
+    )
+    with pytest.raises(PatchValidationError, match="AST ownership verification failed"):
+        pipe.preview_proposal(wrong_owner, preview_dir=tmp_path / "prev_wrong_cls", allowed_targets=["core/context/memory_index.py"])
+
+    # 3. Substring/comment-only mention MUST fail AST ownership
+    comment_only = SelfDevProposal(
+        proposal_id="PROP-AST-COMMENT",
+        title="Comment substring only",
+        description="Should fail AST ownership",
+        category="DEV_OBJECTIVE",
+        target_files=["core/context/memory_index.py"],
+        diffs={
+            "core/context/memory_index.py": json.dumps({
+                "operation": "replace_anchor",
+                "existing_file": True,
+                "baseline_sha256": sha,
+                "target_symbol": "MemoryIndex.list_namespaces",
+                "anchor_text": "    def delete_record(self, record_id: str) -> None:\n        pass",
+                "replacement_text": "    def delete_record(self, record_id: str) -> None:\n        # MemoryIndex.list_namespaces placeholder\n        pass",
+            })
+        },
+        status=ProposalStatus.AWAITING_APPROVAL,
+    )
+    with pytest.raises(PatchValidationError, match="AST ownership verification failed"):
+        pipe.preview_proposal(comment_only, preview_dir=tmp_path / "prev_comment", allowed_targets=["core/context/memory_index.py"])
+
+
+def test_reservation_before_coordinator_and_runtime_state_in_data(tmp_path):
+    import subprocess
+    from datetime import datetime, timedelta, timezone
+    from core.coordinator import MiloCoordinator
+    from core.self_dev.dev_activation import DevActivationWorkflow
+
+    subprocess.check_call(["git", "init", str(tmp_path)])
+    subprocess.check_call(["git", "-C", str(tmp_path), "config", "user.email", "test@example.invalid"])
+    subprocess.check_call(["git", "-C", str(tmp_path), "config", "user.name", "MILO Test"])
+    for rel in [
+        ".gitattributes",
+        "core/__init__.py",
+        "core/self_dev/__init__.py",
+        "scripts/run_milo_supervised_worker.py",
+        "scripts/self_dev_step.py",
+        "config/github_inbox.json",
+        "config/model_routing.json",
+        "config/milo_policy.json",
+        "pytest.ini",
+    ]:
+        p = tmp_path / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        if rel == "config/github_inbox.json":
+            p.write_text(json.dumps({
+                "enabled": True,
+                "repository": "j08daksh-byte/MILO",
+                "authorized_users": ["j08daksh-byte"],
+                "allowed_task_types": ["dev_goal", "coding_task"],
+            }), encoding="utf-8")
+        else:
+            p.write_bytes(b"{}\n" if rel.endswith(".json") else (b"# ok\n" if rel.endswith(".py") else b"* text=auto eol=lf\n"))
+    subprocess.check_call(["git", "-C", str(tmp_path), "add", "--", "."])
+    subprocess.check_call(["git", "-C", str(tmp_path), "commit", "-m", "rb"])
+    rb_sha = subprocess.check_output(["git", "-C", str(tmp_path), "rev-parse", "HEAD"], text=True).strip()
+    (tmp_path / "core" / "mod.py").write_bytes(b"X = 1\n")
+    subprocess.check_call(["git", "-C", str(tmp_path), "add", "--", "core/mod.py"])
+    subprocess.check_call(["git", "-C", str(tmp_path), "commit", "-m", "base"])
+    commit_sha = subprocess.check_output(["git", "-C", str(tmp_path), "rev-parse", "HEAD"], text=True).strip()
+    tree_sha = subprocess.check_output(["git", "-C", str(tmp_path), "rev-parse", "HEAD^{tree}"], text=True).strip()
+
+    (tmp_path / "config" / "remote_pilot_authorization.json").write_text(json.dumps({
+        "authorization_id": "PILOT-ORDER",
+        "authorized_workspace_root": str(tmp_path),
+        "authorized_commit_sha": commit_sha,
+        "authorized_tree_sha": tree_sha,
+        "authorized_rollback_commit_sha": rb_sha,
+        "authorized_goal_keys": ["memory_index_list_namespaces"],
+        "window_start": "2026-11-28T06:00:00+00:00",
+        "expires_at": (datetime.now(timezone.utc) + timedelta(hours=4)).isoformat(),
+        "max_coding_calls": 2,
+        "max_aggregate_tokens": 30000,
+        "reserved_remaining_tokens": 30000,
+    }), encoding="utf-8")
+
+    # 1. MiloCoordinator initialization keeps runtime state strictly in data/context_state/, not untracked memory/
+    coord = MiloCoordinator(workspace_root=str(tmp_path))
+    assert not (tmp_path / "memory" / "state").exists()
+    assert (tmp_path / "data" / "context_state" / "state" / "project_state.json").exists()
+    assert DevActivationWorkflow(workspace_root=tmp_path).validate_git_native_baseline(
+        expected_commit_sha=commit_sha,
+        expected_tree_sha=tree_sha,
+        expected_rollback_commit_sha=rb_sha,
+    ).is_valid is True
+
+    # 2. execute_task reserves BEFORE coordinator init and cleans up reservation if coordinator init raises
+    mgr = GitHubInboxManager(workspace_root=tmp_path, client=MagicMock())
+    req = GitHubTaskRequest(
+        task_id="GH-COMMENT-3-ORDER",
+        issue_number=3,
+        comment_id=999001,
+        author="j08daksh-byte",
+        task_type="dev_goal",
+        payload={"envelope": {"milo_task_version": 1, "action": "dev_goal", "goal_key": "memory_index_list_namespaces"}},
+        raw_text="",
+        created_at=datetime.now(timezone.utc).isoformat(),
+    )
+    from unittest.mock import patch
+    with patch("core.coordinator.MiloCoordinator", side_effect=RuntimeError("boom_on_init")):
+        with pytest.raises(RuntimeError, match="boom_on_init"):
+            mgr.execute_task(req)
+    res_file = tmp_path / "data" / "github_inbox" / "pilot_budget_reservations.json"
+    assert json.loads(res_file.read_text(encoding="utf-8")) == {}
+
+
+def test_intervention_audio_workspace_preference_binding_and_durable_fallback(tmp_path, monkeypatch):
+    from core.control_room.preferences import NotificationPreferencesStore
+    from core.self_dev.attention import AttentionCategory, FounderAttentionQueue
+    from core.self_dev.master_audio_gate import MasterAudioGate
+
+    (tmp_path / "data" / "attention").mkdir(parents=True, exist_ok=True)
+    store = NotificationPreferencesStore(tmp_path)
+    store.update_preferences({"sound_enabled": True, "do_not_disturb": False, "critical_errors": True})
+
+    # Inside pytest, MasterAudioGate stays muted and writes durable fallback without force or repeats
+    assert MasterAudioGate.is_audio_allowed(tmp_path) is False
+    q = FounderAttentionQueue(workspace_root=str(tmp_path))
+    it1, created1 = q.raise_item(
+        category=AttentionCategory.TASK_FAILED,
+        milestone_id="MS-NOTIF-1",
+        subtask_id="STEP-3-VALIDATE-PREVIEW",
+        reason="Preview blocked",
+        required_action="Inspect failure",
+    )
+    assert created1 is True
+    inbox_lines = (tmp_path / "data" / "attention" / "notification_inbox.jsonl").read_text(encoding="utf-8").splitlines()
+    assert len(inbox_lines) == 1
+    rec1 = json.loads(inbox_lines[0])
+    assert rec1["delivery_mode"] == "durable_inbox_fallback"
+    assert rec1["audio_alert_triggered"] is False
+
+    # Repeated unresolved raise deduplicates cleanly without spamming inbox
+    _, created2 = q.raise_item(
+        category=AttentionCategory.TASK_FAILED,
+        milestone_id="MS-NOTIF-1",
+        subtask_id="STEP-3-VALIDATE-PREVIEW",
+        reason="Preview blocked",
+        required_action="Inspect failure",
+    )
+    assert created2 is False
+    assert len((tmp_path / "data" / "attention" / "notification_inbox.jsonl").read_text(encoding="utf-8").splitlines()) == 1
+
+    # Outside pytest env and without soak, workspace preference binding allows audio without requiring MILO_SOUND_ENABLED
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+    monkeypatch.delenv("UNITTEST_ACTIVE", raising=False)
+    monkeypatch.delenv("MILO_SOUND_ENABLED", raising=False)
+    assert MasterAudioGate.is_audio_allowed(tmp_path) is True
+    store.update_preferences({"do_not_disturb": True})
+    assert MasterAudioGate.is_audio_allowed(tmp_path) is False

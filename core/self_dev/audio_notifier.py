@@ -515,31 +515,39 @@ def play_three_beeps_async(
     category: Optional[str] = None,
     workspace_root: Optional[Path] = None,
     force: bool = False,
-) -> None:
+) -> bool:
     """
-    Play 3 beeps in a detached daemon thread. Never blocks the supervisor.
+    Play 3 beeps in a detached daemon thread respecting MasterAudioGate and workspace binding.
+    Returns True when playback thread was scheduled, False when gated/disabled.
     """
     if not force and not should_play_sound_for_category(category, workspace_root):
-        return
+        return False
+    try:
+        from .master_audio_gate import MasterAudioGate
+        if not MasterAudioGate.is_audio_allowed(workspace_root):
+            return False
+    except Exception:
+        return False
 
     def _worker():
         try:
-            play_three_beeps_sync()
+            play_three_beeps_sync(workspace_root=workspace_root)
         except Exception as e:
             logger.warning(f"Audio notification thread error: {e}")
 
     t = threading.Thread(target=_worker, name="milo-audio-beep", daemon=True)
     t.start()
+    return True
 
 
 def test_sound(workspace_root: Optional[Path] = None) -> Dict[str, Any]:
-    """Force audible playback of 3 beeps immediately for testing."""
-    success = play_three_beeps_sync()
+    """Play 3 beeps honoring workspace preference and MasterAudioGate binding."""
+    success = play_three_beeps_sync(workspace_root=workspace_root)
     enabled = is_sound_enabled(workspace_root)
     return {
-        "status": "SUCCESS" if success else "FAILED",
+        "status": "SUCCESS" if success else "GATED_OR_UNAVAILABLE",
         "sound_enabled": enabled,
-        "beeps_played": BEEP_COUNT,
+        "beeps_played": BEEP_COUNT if success else 0,
         "frequency_hz": BEEP_FREQUENCY_HZ,
         "duration_ms": BEEP_DURATION_MS,
     }

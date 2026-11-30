@@ -92,6 +92,7 @@ class MiloCoordinator:
     ):
         self.workspace_root = Path(workspace_root).resolve()
         self.config_path = Path(config_path or (self.workspace_root / "config" / "milo_policy.json"))
+        self._explicit_memory_dir = memory_dir
         self.memory_dir = Path(memory_dir or (self.workspace_root / "memory"))
         self.policy = self._load_policy()
         self.council_engine = council_engine
@@ -117,10 +118,10 @@ class MiloCoordinator:
                 raw_store = default_store
         self.task_store = task_store or TaskStore(storage_dir=raw_store)
 
-        # Initialize Context Continuity Engine
+        # Initialize Context Continuity Engine (keeps mutable runtime state in explicit non-executable roots)
         self.context_store = context_store or ContextStore(
             workspace_root=str(self.workspace_root),
-            memory_dir=str(self.memory_dir),
+            memory_dir=self._explicit_memory_dir,
             task_store=self.task_store,
         )
 

@@ -37,7 +37,7 @@ from ..context.decisions import DecisionCategory, DecisionLogger
 from ..context.models import SessionReconstruction
 from ..context.store import ContextStore
 from ..council.engine import CouncilEngine
-from ..paths import ACTIVE_WORKSPACE_ROOT
+from ..paths import ACTIVE_WORKSPACE_ROOT, resolve_runtime_context_paths
 from ..council.models import CouncilDossier, DeliberationOutcome, TaskComplexity, VerificationStatus
 from ..task_store import TaskState, TaskStore
 from .gate import FounderApprovalGate, GateApprovalError, RedLineViolationError
@@ -95,13 +95,14 @@ class AutonomousSelfDevRunner:
         introspector: Optional[CodebaseIntrospector] = None,
     ):
         self.workspace_root = Path(workspace_root).resolve()
+        ctx_paths = resolve_runtime_context_paths(self.workspace_root)
         self.task_store = task_store or TaskStore(storage_dir=str(self.workspace_root / "data" / "tasks"))
         self.context_store = context_store or ContextStore(
             workspace_root=str(self.workspace_root),
             task_store=self.task_store,
         )
         self.decision_logger = decision_logger or DecisionLogger(
-            decisions_dir=str(self.workspace_root / "memory" / "decisions")
+            decisions_dir=str(ctx_paths["decisions_dir"])
         )
         self.adapter = adapter or AntigravityAdapter()
         self.approval_gate = approval_gate or FounderApprovalGate(workspace_root=str(self.workspace_root))

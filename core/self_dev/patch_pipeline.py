@@ -289,6 +289,61 @@ def _apply_python_snippet(original: str, snippet: str, rel_path: str) -> str:
     )
 
 
+def _ast_node_matches_name(node: ast.AST, name: str) -> bool:
+    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+        return node.name == name
+    if isinstance(node, ast.Assign):
+        return any(isinstance(t, ast.Name) and t.id == name for t in node.targets)
+    if isinstance(node, ast.AnnAssign):
+        return isinstance(node.target, ast.Name) and node.target.id == name
+    return False
+
+
+def _resolve_ast_symbol_ownership(source: str, symbol_spec: str) -> bool:
+    """
+    Verify symbol ownership in parsed Python AST.
+
+    - Qualified names like `ClassName.method_name` require `ClassName` to exist in AST and
+      directly own child definition `method_name` (rejects substring hits or methods on unrelated classes).
+    - Unqualified names like `pong` require a matching AST definition (class, function, method, or binding)
+      in the resulting module.
+    """
+    clean = str(symbol_spec or "").strip()
+    if not clean:
+        return True
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        return False
+
+    parts = [p.strip() for p in clean.split(".") if p.strip()]
+    if not parts:
+        return False
+
+    if len(parts) == 1:
+        target = parts[0]
+        return any(_ast_node_matches_name(node, target) for node in ast.walk(tree))
+
+    def _find_chain(body: Sequence[ast.stmt], remaining: List[str]) -> bool:
+        head = remaining[0]
+        if len(remaining) == 1:
+            return any(_ast_node_matches_name(stmt, head) for stmt in body)
+        for stmt in body:
+            if isinstance(stmt, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)) and stmt.name == head:
+                if _find_chain(stmt.body, remaining[1:]):
+                    return True
+        return False
+
+    # Allow top-level or nested owner chain anywhere inside module scopes
+    if _find_chain(tree.body, parts):
+        return True
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == parts[0]:
+            if _find_chain(node.body, parts[1:]):
+                return True
+    return False
+
+
 def _apply_structured_edit_spec(
     original: str,
     spec: Dict[str, Any],
@@ -333,12 +388,25 @@ def _apply_structured_edit_spec(
         raise PatchValidationError(
             f"Source anchor for '{rel_path}' must match uniquely (found {count} matches)."
         )
+    result_text = original.replace(anchor, replacement, 1)
     target_symbol = spec.get("target_symbol")
-    if target_symbol and str(target_symbol) not in anchor and str(target_symbol) not in replacement:
-        raise PatchValidationError(
-            f"Target symbol '{target_symbol}' not found in anchor/replacement for '{rel_path}'."
-        )
-    return original.replace(anchor, replacement, 1)
+    if target_symbol:
+        sym = str(target_symbol).strip()
+        if rel_path.endswith(".py"):
+            leaf = sym.rsplit(".", 1)[-1]
+            if leaf not in anchor and leaf not in replacement:
+                raise PatchValidationError(
+                    f"Target symbol '{sym}' leaf '{leaf}' not found in anchor/replacement for '{rel_path}'."
+                )
+            if not _resolve_ast_symbol_ownership(result_text, sym):
+                raise PatchValidationError(
+                    f"AST ownership verification failed for target symbol '{sym}' in '{rel_path}'."
+                )
+        elif sym not in anchor and sym not in replacement:
+            raise PatchValidationError(
+                f"Target symbol '{sym}' not found in anchor/replacement for '{rel_path}'."
+            )
+    return result_text
 
 
 def _check_static_python(source: str, rel_path: str) -> Dict[str, Any]:

@@ -236,26 +236,35 @@ class LocalNotificationAdapter:
         channel = "desktop_toast" if delivered_desktop else "inbox_fallback"
         now_iso = datetime.now(timezone.utc).isoformat()
 
-        # Evaluate if audio alert should play BEFORE emitting sound
+        # Evaluate if intervention-only audio alert should play BEFORE emitting sound (never force)
         audio_triggered = False
+        audio_gate_reason = "audio_beeps_disabled_in_adapter"
         decision_key_to_record = None
         parent_mission_to_record = None
         if self.enable_audio_beeps:
             try:
                 from .audio_notifier import get_audio_tracker
+                from .master_audio_gate import MasterAudioGate
                 tracker = get_audio_tracker(self.workspace_root)
                 should_play, reason, decision_key = tracker.should_play_alert(
                     item, workspace_root=self.workspace_root
                 )
+                decision_key_to_record = decision_key
+                parent_mission_to_record = tracker.extract_parent_mission_id(item.milestone_id, item.subtask_id)
                 if should_play and decision_key:
-                    audio_triggered = True
-                    decision_key_to_record = decision_key
-                    parent_mission_to_record = tracker.extract_parent_mission_id(item.milestone_id, item.subtask_id)
+                    if MasterAudioGate.is_audio_allowed(self.workspace_root):
+                        audio_triggered = True
+                        audio_gate_reason = "eligible_actionable_sound"
+                    else:
+                        audio_gate_reason = "master_audio_gate_blocked_durable_fallback"
                 else:
+                    audio_gate_reason = reason
                     logger.debug(f"Audio notification suppressed for item '{item.item_id}': {reason}")
             except Exception as a_chk_ex:
+                audio_gate_reason = f"audio_check_error:{a_chk_ex}"
                 logger.debug(f"Audio notification check failed: {a_chk_ex}")
 
+        delivery_mode = "audio_and_inbox" if audio_triggered else "durable_inbox_fallback"
         record = {
             "notification_id": f"NOTIF-{hashlib.sha256(f'{item.item_id}:{now_iso}'.encode('utf-8')).hexdigest()[:12]}",
             "item_id": item.item_id,
@@ -268,8 +277,10 @@ class LocalNotificationAdapter:
             "required_action": sanitize_text(item.required_action),
             "evidence_path": item.evidence_path,
             "channel": channel,
+            "delivery_mode": delivery_mode,
             "delivered_desktop": delivered_desktop,
             "audio_alert_triggered": audio_triggered,
+            "audio_status_detail": audio_gate_reason,
             "desktop_delivery_status": sanitize_text(desktop_status),
             "created_at": now_iso,
         }
@@ -281,24 +292,25 @@ class LocalNotificationAdapter:
                 f.flush()
                 os.fsync(f.fileno())
 
-        # Durable write completed: emit audio sound now if decision is affirmative
+        # Durable write completed: attempt intervention audio without forcing, or record durable fallback dedup
         if audio_triggered and decision_key_to_record:
             try:
                 from .audio_notifier import get_audio_tracker, play_three_beeps_async
                 tracker = get_audio_tracker(self.workspace_root)
-                play_three_beeps_async(
+                scheduled = play_three_beeps_async(
                     category=item.category.value if hasattr(item.category, "value") else str(item.category),
                     workspace_root=self.workspace_root,
-                    force=True,
+                    force=False,
                 )
-                tracker.record_alert_played(
-                    decision_key=decision_key_to_record,
-                    item_id=item.item_id,
-                    category=item.category.value if hasattr(item.category, "value") else str(item.category),
-                    parent_mission_id=parent_mission_to_record,
-                )
+                if scheduled:
+                    tracker.record_alert_played(
+                        decision_key=decision_key_to_record,
+                        item_id=item.item_id,
+                        category=item.category.value if hasattr(item.category, "value") else str(item.category),
+                        parent_mission_id=parent_mission_to_record,
+                    )
             except Exception as a_play_ex:
-                logger.debug(f"Audio notification playback failed: {a_play_ex}")
+                logger.debug(f"Audio notification playback failed cleanly (durable inbox retained): {a_play_ex}")
 
         return record
 

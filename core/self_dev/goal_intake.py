@@ -451,12 +451,23 @@ def _build_bounded_prompt(
             '  }\n'
             "}"
         )
-    diffs_template = ",\n".join(
-        f'    "{t}": {{"operation": "replace_anchor|create_file", "existing_file": true, '
-        f'"baseline_sha256": "<sha256_or___ABSENT__>", "target_symbol": "<symbol>", '
-        f'"anchor_text": "<exact_unique_source_anchor>", "replacement_text": "<replacement>"}}'
-        for t in template.allowed_target_files
-    )
+    ws_path = Path(workspace_root).resolve() if workspace_root is not None else None
+    diff_entries: List[str] = []
+    for t in template.allowed_target_files:
+        norm_t = t.replace("\\", "/").strip()
+        is_existing = (ws_path / norm_t).is_file() if ws_path is not None else True
+        if is_existing:
+            diff_entries.append(
+                f'    "{norm_t}": {{"operation": "replace_anchor", "existing_file": true, '
+                f'"baseline_sha256": "<sha256>", "target_symbol": "<ClassName.method_or_symbol>", '
+                f'"anchor_text": "<exact_unique_source_anchor>", "replacement_text": "<replacement>"}}'
+            )
+        else:
+            diff_entries.append(
+                f'    "{norm_t}": {{"operation": "create_file", "existing_file": false, '
+                f'"baseline_sha256": "__ABSENT__", "content": "<complete_file_content>"}}'
+            )
+    diffs_template = ",\n".join(diff_entries)
     source_ctx = _build_target_source_context(workspace_root, template)
     source_block = f"\n\nApproved Target Source & Baseline Digests:\n{source_ctx}\n" if source_ctx else "\n"
     return (
@@ -465,8 +476,9 @@ def _build_bounded_prompt(
         f"Description: {template.description}\n"
         f"Allowlisted targets ONLY (do NOT include any other file): {targets_json}\n"
         f"Token budget: <= {template.token_budget}.\n"
-        "Edit Contract: For existing files use operation='replace_anchor' with exact unique anchor_text "
-        "and baseline_sha256; for new files use operation='create_file' with existing_file=false and content."
+        "Edit Contract: For existing files use operation='replace_anchor' with exact unique anchor_text, "
+        "baseline_sha256, and AST-verifiable target_symbol ('symbol' or 'ClassName.method'); "
+        "for new files use operation='create_file' with existing_file=false, baseline_sha256='__ABSENT__', and content."
         f"{source_block}\n"
         "Output Format:\n"
         "Return ONLY one valid JSON object (no markdown, no other text) with keys:\n"
