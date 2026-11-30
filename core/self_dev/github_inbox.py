@@ -729,23 +729,61 @@ def reserve_remote_pilot_budget(
     if goal_key not in ALLOWED_DEV_GOAL_TEMPLATES:
         raise PermissionError(f"Goal '{goal_key}' not in ALLOWED_DEV_GOAL_TEMPLATES")
 
+    ws_resolved = Path(ws).resolve()
+    auth_ws = auth_cfg.get("authorized_workspace_root")
+    if auth_ws:
+        if os.path.normcase(str(Path(str(auth_ws)).resolve())) != os.path.normcase(str(ws_resolved)):
+            raise PermissionError(f"Workspace mismatch: {ws_resolved} != {Path(str(auth_ws)).resolve()}")
+
     exp_commit = auth_cfg.get("authorized_commit_sha")
     exp_tree = auth_cfg.get("authorized_tree_sha")
-    wf = DevActivationWorkflow(workspace_root=ws)
+    bound_commit: Optional[str] = None
+    bound_tree: Optional[str] = None
+    wf = DevActivationWorkflow(workspace_root=ws_resolved)
     if exp_commit or exp_tree:
         if not isinstance(exp_commit, str) or len(exp_commit) != 40 or not isinstance(exp_tree, str) or len(exp_tree) != 40:
             raise PermissionError("Pilot authorization lacks valid 40-char authorized_commit_sha/authorized_tree_sha")
+        if auth_cfg.get("require_dependency_closure") is False:
+            raise PermissionError("Dependency closure cannot be disabled for Git-native DEV authorization")
+
+        raw_goals = auth_cfg.get("authorized_goal_keys")
+        single_goal = auth_cfg.get("authorized_goal_key")
+        approved_goals: set[str] = set()
+        if isinstance(raw_goals, list):
+            approved_goals.update(str(g).strip().lower() for g in raw_goals if str(g).strip())
+        if isinstance(single_goal, str) and single_goal.strip():
+            approved_goals.add(single_goal.strip().lower())
+        if not approved_goals:
+            raise PermissionError("Git-native authorization lacks explicit authorized_goal_keys/authorized_goal_key scope binding")
+        if goal_key.strip().lower() not in approved_goals:
+            raise PermissionError(f"Goal '{goal_key}' outside externally authorized scope {sorted(approved_goals)}")
+
         wf_res = wf.validate_git_native_baseline(
             expected_commit_sha=exp_commit,
             expected_tree_sha=exp_tree,
+            expected_rollback_commit_sha=auth_cfg.get("authorized_rollback_commit_sha"),
+            rollback_ref=auth_cfg.get("authorized_rollback_ref"),
             require_clean_worktree=True,
-            require_dependency_closure=bool(auth_cfg.get("require_dependency_closure", True)),
+            require_dependency_closure=True,
         ).to_dict()
-        if not wf_res.get("is_valid"):
+        if not wf_res.get("is_valid") or not wf_res.get("rollback_baseline_verified"):
             raise PermissionError(
                 f"Git-native DEV baseline failed integrity validation: {wf_res.get('mismatched_artifacts') or wf_res.get('missing_artifacts')}"
             )
+        bound_commit = exp_commit
+        bound_tree = exp_tree
     else:
+        raw_legacy_goals = auth_cfg.get("authorized_goal_keys")
+        single_legacy_goal = auth_cfg.get("authorized_goal_key")
+        if raw_legacy_goals is not None or single_legacy_goal is not None:
+            approved_legacy = set()
+            if isinstance(raw_legacy_goals, list):
+                approved_legacy.update(str(g).strip().lower() for g in raw_legacy_goals if str(g).strip())
+            if isinstance(single_legacy_goal, str) and single_legacy_goal.strip():
+                approved_legacy.add(single_legacy_goal.strip().lower())
+            if goal_key.strip().lower() not in approved_legacy:
+                raise PermissionError(f"Goal '{goal_key}' outside externally authorized scope {sorted(approved_legacy)}")
+
         wf_res = wf.validate_release_candidate(
             require_dependency_closure=(True if auth_cfg.get("require_dependency_closure") else None)
         ).to_dict()
@@ -763,6 +801,13 @@ def reserve_remote_pilot_budget(
         actual_sha = hashlib.sha256(m_path.read_bytes()).hexdigest()
         if actual_sha != exp_sha:
             raise PermissionError(f"Manifest SHA-256 mismatch: {actual_sha} != {exp_sha}")
+
+    per_call_cap = auth_cfg.get("max_tokens_per_call")
+    if per_call_cap is not None:
+        if type(per_call_cap) is not int or per_call_cap < 1:
+            raise PermissionError("Invalid max_tokens_per_call in config/remote_pilot_authorization.json")
+        if requested_tokens > per_call_cap:
+            raise PermissionError(f"Requested tokens {requested_tokens} exceed per-call cap {per_call_cap}")
 
     max_calls = auth_cfg.get("max_coding_calls")
     max_tokens = auth_cfg.get("max_aggregate_tokens")
@@ -827,6 +872,9 @@ def reserve_remote_pilot_budget(
 
         reservations[task_id] = {
             "goal_key": goal_key,
+            "workspace_root": str(ws_resolved),
+            "commit_sha": bound_commit,
+            "tree_sha": bound_tree,
             "calls": requested_calls,
             "tokens": requested_tokens,
             "status": "RESERVED",
@@ -1328,6 +1376,14 @@ def build_system_coding_task_receipt(
             f"(execution_state=`{exec_state[:80]}`, sandbox=`{sandbox_status}`, proposal=`{proposal_id}`, staging=`{staging_id}`)"
         )
 
+    rep_elapsed = getattr(report, "elapsed_seconds", None) if report is not None else None
+    rep_active = getattr(report, "active_seconds", None) if report is not None else None
+    timing_line = ""
+    if rep_elapsed is not None or rep_active is not None:
+        el_s = f"{rep_elapsed}s" if rep_elapsed is not None else "unavailable"
+        ac_s = f"{rep_active}s" if rep_active is not None else "unavailable"
+        timing_line = f"\n- **Execution Timing:** `elapsed={el_s}` (wall-clock), `active={ac_s}` (measured worker steps)"
+
     receipt = f"""### 🛠️ MILO Supervisor — Sandboxed AI Coding-Task Receipt
 **Generated:** `{now_utc}` | **Workspace:** `dev_workspaces/dev_M2_6` | **Goal:** `{goal_key}`
 
@@ -1337,7 +1393,7 @@ def build_system_coding_task_receipt(
 - **Isolation Mode:** `{isolation_mode}`
 - **Sandbox Test Result:** `{sandbox_status}`
 - **Proposal ID:** `{proposal_id}`
-- **Staging Artifact:** `{staging_id}`
+- **Staging Artifact:** `{staging_id}`{timing_line}
 {rev_line}
 {wt_section}
 #### {sec2_num}. Resource & Governance Safety

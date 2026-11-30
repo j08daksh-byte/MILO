@@ -35,7 +35,7 @@ from ..self_dev.goal_intake import (
 from ..self_dev.isolation import OSIsolationManager
 from ..self_dev.models import ProposalStatus
 from ..self_dev.patch_pipeline import IsolatedPatchPipeline, PatchPipelineError
-from ..self_dev.supervisor import AutonomousDevSupervisor, MilestoneSpec, MilestoneState
+from ..self_dev.supervisor import AutonomousDevSupervisor, MilestoneSpec, MilestoneState, compute_milestone_timing
 from .chat_service import MiloChatService
 from .preferences import NotificationPreferencesStore
 
@@ -534,6 +534,19 @@ class ControlRoomService:
                         except Exception:
                             pass
 
+            try:
+                ms_spec = MilestoneSpec.from_dict(ms)
+                timing = compute_milestone_timing(ms_spec, workspace_root=self.ws)
+            except Exception:
+                timing = {
+                    "elapsed_seconds": None,
+                    "active_seconds": None,
+                    "step_durations": {},
+                    "timing_metadata": {},
+                }
+            step_durations = timing["step_durations"]
+            step_sources = (timing.get("timing_metadata") or {}).get("step_sources", {})
+
             timeline: List[Dict[str, Any]] = [
                 {
                     "timestamp": ms.get("created_at"),
@@ -548,6 +561,7 @@ class ControlRoomService:
                     (j for j in ms_jobs if j.get("subtask_id") == s.get("subtask_id")),
                     None,
                 )
+                sid = str(s.get("subtask_id") or "")
                 timeline.append(
                     {
                         "timestamp": (job_for_step or {}).get("finished_at")
@@ -560,6 +574,8 @@ class ControlRoomService:
                         "execution_mode": s.get("execution_mode"),
                         "execution_policy": s.get("execution_policy"),
                         "model": s.get("model") or (job_for_step or {}).get("model_used"),
+                        "duration_seconds": step_durations.get(sid),
+                        "timing_source": step_sources.get(sid, "missing"),
                         "requires_approval": bool(s.get("requires_approval")),
                         "founder_approved": bool(s.get("founder_approved")),
                         "error": s.get("error"),
@@ -591,6 +607,10 @@ class ControlRoomService:
                     "percent": int((done_steps / total_steps) * 100) if total_steps else 0,
                     "current_step": current_step,
                 },
+                "timing": timing,
+                "elapsed_seconds": timing["elapsed_seconds"],
+                "active_seconds": timing["active_seconds"],
+                "step_durations": step_durations,
                 "ui_group": ui_grp,
                 "worker_jobs": ms_jobs,
                 "run_info": run_info,

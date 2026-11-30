@@ -20,7 +20,9 @@ import hashlib
 import json
 import logging
 import os
+import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -178,6 +180,63 @@ class ActivationReadinessReport:
         d["first_task_template"] = self.first_task_template.to_dict()
         d["consolidated_decisions"] = self.consolidated_decisions.to_dict()
         return d
+
+
+_HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
+_ALLOWED_EXTERNAL_DATA_PREFIXES = ("data/",)
+_ALLOWED_EXTERNAL_EXACT_PATHS = frozenset({"config/remote_pilot_authorization.json"})
+_EXECUTABLE_CONFIG_ROOTS = frozenset({"core", "scripts", "tests", "config"})
+_SENSITIVE_SHADOW_SUFFIXES = frozenset({
+    ".py", ".pyc", ".pyo", ".pyd", ".pyw", ".pth", ".so", ".dll", ".exe",
+    ".bat", ".cmd", ".ps1", ".sh", ".vbs", ".js", ".mjs", ".cjs",
+    ".json", ".toml", ".yaml", ".yml", ".ini", ".cfg", ".env",
+})
+
+
+def _is_reparse_or_symlink(path: Path) -> bool:
+    """Return True if path is a symlink or Windows NTFS reparse point/junction."""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    if stat.S_ISLNK(st.st_mode):
+        return True
+    reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
+    return bool(getattr(st, "st_file_attributes", 0) & reparse_flag)
+
+
+def _is_within_root(target: Path, root_real: str) -> bool:
+    try:
+        cand_real = os.path.normcase(os.path.realpath(target))
+        base_real = os.path.normcase(root_real)
+        return os.path.commonpath([cand_real, base_real]) == base_real
+    except ValueError:
+        return False
+
+
+def _is_allowed_external_mutable_path(rel_norm: str) -> bool:
+    if rel_norm in _ALLOWED_EXTERNAL_EXACT_PATHS:
+        return True
+    return rel_norm == "data" or any(rel_norm.startswith(p) for p in _ALLOWED_EXTERNAL_DATA_PREFIXES)
+
+
+def _parse_porcelain_z(raw_bytes: bytes) -> List[Tuple[str, str]]:
+    """Parse `git status --porcelain=v1 -z` NUL-delimited output into (XY, rel_path) pairs."""
+    tokens = [t.decode("utf-8", errors="surrogateescape") for t in raw_bytes.split(b"\x00") if t]
+    out: List[Tuple[str, str]] = []
+    idx = 0
+    while idx < len(tokens):
+        entry = tokens[idx]
+        idx += 1
+        if len(entry) < 4:
+            continue
+        xy = entry[:2]
+        rel = entry[3:].replace("\\", "/")
+        out.append((xy, rel))
+        if xy[0] in ("R", "C") or xy[1] in ("R", "C"):
+            if idx < len(tokens):
+                idx += 1
+    return out
 
 
 class DevActivationWorkflow:
@@ -442,65 +501,151 @@ class DevActivationWorkflow:
         self,
         expected_commit_sha: Optional[str] = None,
         expected_tree_sha: Optional[str] = None,
+        expected_rollback_commit_sha: Optional[str] = None,
+        rollback_ref: Optional[str] = None,
         require_clean_worktree: bool = True,
         require_dependency_closure: bool = True,
     ) -> ManifestValidationResult:
-        """Validate DEV workspace identity using explicit externally authorized Git commit/tree SHAs."""
-        git_dir = self.workspace_root / ".git"
-        if not git_dir.exists():
+        """
+        Validate an immutable Git-native DEV checkout against exact external commit/tree SHAs,
+        mandatory dependency closure, anti-shadowing rules (no untracked/ignored executable or
+        config inputs outside enumerated data/auth paths), no reparse-point/path escapes,
+        and a verified Git rollback checkpoint.
+        """
+        from ..paths import is_production_root
+
+        def _fail(cid: str, mpath: str, mismatched_list: List[str], missing_list: List[str]) -> ManifestValidationResult:
             return ManifestValidationResult(
-                candidate_id="NONE",
-                manifest_path=str(self.workspace_root),
+                candidate_id=cid,
+                manifest_path=mpath,
                 total_artifacts=0,
                 matched_artifacts=0,
-                mismatched_artifacts=["missing_git_repository"],
-                missing_artifacts=[],
+                mismatched_artifacts=mismatched_list,
+                missing_artifacts=missing_list,
                 rollback_baseline_verified=False,
                 is_valid=False,
             )
 
-        def _git(*args: str) -> str:
+        if is_production_root(self.workspace_root):
+            return _fail("PRODUCTION_ROOT_REJECTED", str(self.workspace_root), ["production_root_forbidden"], [])
+
+        if _is_reparse_or_symlink(self.workspace_root):
+            return _fail("REPARSE_POINT_REJECTED", str(self.workspace_root), ["workspace_root_reparse_point"], [])
+
+        git_dir = self.workspace_root / ".git"
+        if not git_dir.exists() or _is_reparse_or_symlink(git_dir):
+            return _fail("NONE", str(self.workspace_root), ["missing_or_unsafe_git_repository"], [])
+
+        def _git(*args: str, raw: bool = False) -> Any:
             proc = subprocess.run(
                 ["git", "-C", str(self.workspace_root), *args],
                 capture_output=True,
-                text=True,
-                timeout=10,
+                text=not raw,
+                timeout=15,
                 check=True,
             )
-            return proc.stdout.strip()
+            return proc.stdout if raw else proc.stdout.strip()
 
         mismatched: List[str] = []
         missing: List[str] = []
-        try:
-            commit_sha = _git("rev-parse", "HEAD")
-            tree_sha = _git("rev-parse", "HEAD^{tree}")
-            tracked_files = [p.replace("\\", "/") for p in _git("ls-files").splitlines() if p.strip()]
-            dirty_tracked = _git("diff", "--name-only", "HEAD").splitlines() + _git("diff", "--cached", "--name-only").splitlines()
-        except Exception as exc:
-            return ManifestValidationResult(
-                candidate_id="GIT_ERROR",
-                manifest_path=str(self.workspace_root),
-                total_artifacts=0,
-                matched_artifacts=0,
-                mismatched_artifacts=[f"git_inspection_failed:{exc}"],
-                missing_artifacts=[],
-                rollback_baseline_verified=False,
-                is_valid=False,
-            )
+        if not isinstance(expected_commit_sha, str) or not _HEX40_RE.fullmatch(expected_commit_sha.strip()):
+            mismatched.append("missing_or_invalid_expected_commit_sha")
+        if not isinstance(expected_tree_sha, str) or not _HEX40_RE.fullmatch(expected_tree_sha.strip()):
+            mismatched.append("missing_or_invalid_expected_tree_sha")
+        if not require_dependency_closure:
+            mismatched.append("dependency_closure_cannot_be_disabled")
 
-        if expected_commit_sha and commit_sha != expected_commit_sha:
-            mismatched.append(f"commit_sha_mismatch:{commit_sha}!={expected_commit_sha}")
-        if expected_tree_sha and tree_sha != expected_tree_sha:
-            mismatched.append(f"tree_sha_mismatch:{tree_sha}!={expected_tree_sha}")
-        if require_clean_worktree and dirty_tracked:
-            for dpath in sorted(set(dirty_tracked)):
-                mismatched.append(f"dirty_tracked_file:{dpath}")
+        try:
+            inside_wt = _git("rev-parse", "--is-inside-work-tree")
+            top_level = _git("rev-parse", "--show-toplevel")
+            commit_sha = _git("rev-parse", "--verify", "HEAD^{commit}")
+            tree_sha = _git("rev-parse", "--verify", "HEAD^{tree}")
+            commit_type = _git("cat-file", "-t", commit_sha)
+            tree_type = _git("cat-file", "-t", tree_sha)
+            if inside_wt != "true" or os.path.normcase(str(Path(top_level).resolve())) != os.path.normcase(str(self.workspace_root.resolve())):
+                mismatched.append(f"checkout_root_mismatch:{top_level}!={self.workspace_root}")
+            if commit_type != "commit" or tree_type != "tree":
+                mismatched.append(f"invalid_git_object_types:{commit_type}/{tree_type}")
+
+            staged_entries = _git("ls-files", "-s").splitlines()
+            tracked_files: List[str] = []
+            for entry in staged_entries:
+                if "\t" not in entry:
+                    continue
+                meta_part, path_part = entry.split("\t", 1)
+                norm_p = path_part.replace("\\", "/").strip()
+                tracked_files.append(norm_p)
+                if meta_part.split(" ", 1)[0] == "120000":
+                    mismatched.append(f"tracked_symlink_forbidden:{norm_p}")
+
+            status_raw = _git("status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignored", raw=True)
+            status_items = _parse_porcelain_z(status_raw)
+        except Exception as exc:
+            return _fail("GIT_ERROR", str(self.workspace_root), [f"git_inspection_failed:{exc}"], [])
+
+        exp_commit_norm = expected_commit_sha.strip() if isinstance(expected_commit_sha, str) else ""
+        exp_tree_norm = expected_tree_sha.strip() if isinstance(expected_tree_sha, str) else ""
+        if exp_commit_norm and commit_sha != exp_commit_norm:
+            mismatched.append(f"commit_sha_mismatch:{commit_sha}!={exp_commit_norm}")
+        if exp_tree_norm and tree_sha != exp_tree_norm:
+            mismatched.append(f"tree_sha_mismatch:{tree_sha}!={exp_tree_norm}")
+
+        # Verify tracked worktree cleanliness and reject untracked/ignored shadow inputs
+        for xy, raw_rel in status_items:
+            rel_norm = raw_rel.rstrip("/")
+            if ".." in Path(rel_norm).parts or rel_norm.startswith("/"):
+                mismatched.append(f"unsafe_path_escape:{rel_norm}")
+                continue
+            if xy not in ("??", "!!"):
+                if require_clean_worktree:
+                    mismatched.append(f"dirty_tracked_file:{rel_norm}")
+                continue
+            if _is_allowed_external_mutable_path(rel_norm):
+                continue
+            top_part = rel_norm.split("/", 1)[0]
+            low = rel_norm.lower()
+            is_shadow_type = (
+                top_part in _EXECUTABLE_CONFIG_ROOTS
+                or "__pycache__" in Path(rel_norm).parts
+                or ".pytest_cache" in Path(rel_norm).parts
+                or any(low.endswith(sfx) for sfx in _SENSITIVE_SHADOW_SUFFIXES)
+                or Path(rel_norm).name.startswith(".env")
+            )
+            tag = "untracked_shadow_input" if xy == "??" else "ignored_shadow_input"
+            if is_shadow_type:
+                mismatched.append(f"{tag}:{rel_norm}")
+            else:
+                mismatched.append(f"unexpected_untracked_or_ignored_path:{rel_norm}")
+
+        # Walk workspace tree (excluding .git internal objects) to catch NTFS junctions/symlinks/escapes
+        ws_real = os.path.realpath(self.workspace_root)
+        for cur_root, dirnames, filenames in os.walk(self.workspace_root, topdown=True, followlinks=False):
+            cur_p = Path(cur_root)
+            rel_dir = cur_p.relative_to(self.workspace_root).as_posix()
+            if rel_dir == ".git" or rel_dir.startswith(".git/"):
+                dirnames[:] = []
+                continue
+            kept_dirs: List[str] = []
+            for dname in dirnames:
+                dp = cur_p / dname
+                if _is_reparse_or_symlink(dp) or not _is_within_root(dp, ws_real):
+                    mismatched.append(f"reparse_or_escape_dir:{dp.relative_to(self.workspace_root).as_posix()}")
+                    continue
+                if dname != ".git":
+                    kept_dirs.append(dname)
+            dirnames[:] = kept_dirs
+            for fname in filenames:
+                fp = cur_p / fname
+                if _is_reparse_or_symlink(fp) or not _is_within_root(fp, ws_real):
+                    mismatched.append(f"reparse_or_escape_file:{fp.relative_to(self.workspace_root).as_posix()}")
+
         if not (self.workspace_root / ".gitattributes").is_file():
             missing.append("missing_required_inventory:.gitattributes")
         if "config/remote_pilot_authorization.json" in set(tracked_files):
             mismatched.append("circular_auth_binding:config/remote_pilot_authorization.json")
 
-        if require_dependency_closure and tracked_files:
+        # Mandatory dependency closure over tracked repository inventory
+        if tracked_files:
             tracked_set = set(tracked_files)
             missing.extend(self._find_missing_manifest_dependencies(tracked_set))
             for req_rel in (
@@ -516,7 +661,58 @@ class DevActivationWorkflow:
                 if req_rel not in tracked_set:
                     missing.append(f"missing_required_inventory:{req_rel}")
 
-        is_valid = (len(missing) == 0) and (len(mismatched) == 0) and (len(tracked_files) > 0)
+        # Real rollback checkpoint verification (explicit commit/ref, rollback tag, or verified ancestor commit)
+        rollback_ok = False
+        rollback_candidate: Optional[str] = None
+        if expected_rollback_commit_sha is not None:
+            if not isinstance(expected_rollback_commit_sha, str) or not _HEX40_RE.fullmatch(expected_rollback_commit_sha.strip()):
+                mismatched.append("invalid_expected_rollback_commit_sha")
+            else:
+                rollback_candidate = expected_rollback_commit_sha.strip()
+        elif rollback_ref:
+            try:
+                rollback_candidate = _git("rev-parse", "--verify", f"{rollback_ref}^{{commit}}")
+            except Exception:
+                mismatched.append(f"missing_rollback_ref:{rollback_ref}")
+        else:
+            try:
+                tag_refs = _git("for-each-ref", "--format=%(objectname)", "refs/tags/rollback*", "refs/rollback/*").splitlines()
+            except Exception:
+                tag_refs = []
+            for tref in tag_refs:
+                if _HEX40_RE.fullmatch(tref.strip()):
+                    try:
+                        rollback_candidate = _git("rev-parse", "--verify", f"{tref.strip()}^{{commit}}")
+                        break
+                    except Exception:
+                        continue
+            if rollback_candidate is None:
+                try:
+                    rollback_candidate = _git("rev-parse", "--verify", "HEAD~1^{commit}")
+                except Exception:
+                    rollback_candidate = None
+
+        if rollback_candidate:
+            try:
+                rb_type = _git("cat-file", "-t", rollback_candidate)
+                rb_tree = _git("rev-parse", "--verify", f"{rollback_candidate}^{{tree}}")
+                rb_tree_type = _git("cat-file", "-t", rb_tree)
+                subprocess.run(
+                    ["git", "-C", str(self.workspace_root), "merge-base", "--is-ancestor", rollback_candidate, commit_sha],
+                    capture_output=True,
+                    timeout=10,
+                    check=True,
+                )
+                if rb_type == "commit" and rb_tree_type == "tree":
+                    rollback_ok = True
+                else:
+                    mismatched.append(f"invalid_rollback_object_types:{rb_type}/{rb_tree_type}")
+            except Exception:
+                mismatched.append(f"unverified_rollback_checkpoint:{rollback_candidate}")
+        else:
+            missing.append("missing_rollback_checkpoint")
+
+        is_valid = (len(missing) == 0) and (len(mismatched) == 0) and (len(tracked_files) > 0) and rollback_ok
         return ManifestValidationResult(
             candidate_id=f"git:{commit_sha}",
             manifest_path=f"git-tree:{tree_sha}",
@@ -524,7 +720,7 @@ class DevActivationWorkflow:
             matched_artifacts=len(tracked_files) if is_valid else max(0, len(tracked_files) - len(mismatched)),
             mismatched_artifacts=mismatched,
             missing_artifacts=missing,
-            rollback_baseline_verified=bool(commit_sha),
+            rollback_baseline_verified=rollback_ok,
             is_valid=is_valid,
         )
 

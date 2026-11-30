@@ -87,6 +87,42 @@ class SubtaskSpec:
         return cls(**filtered)
 
 
+def _parse_iso_timestamp(value: Optional[str]) -> Optional[datetime]:
+    """Parse an ISO-8601 timestamp into UTC-aware datetime, returning None if absent/invalid."""
+    if not value or not isinstance(value, str):
+        return None
+    text = value.strip()
+    if not text:
+        return None
+    try:
+        dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc)
+    except Exception:
+        return None
+
+
+def _coerce_nonnegative_float(value: Any) -> Optional[float]:
+    if isinstance(value, bool) or value is None:
+        return None
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return None
+    if num < 0 or num != num:  # reject negative or NaN
+        return None
+    return round(num, 3)
+
+
+def _duration_from_timestamps(started_at: Optional[str], finished_at: Optional[str]) -> Optional[float]:
+    st = _parse_iso_timestamp(started_at)
+    fin = _parse_iso_timestamp(finished_at)
+    if st is None or fin is None or fin < st:
+        return None
+    return round((fin - st).total_seconds(), 3)
+
+
 @dataclass
 class MilestoneSpec:
     """Persistent milestone manifest."""
@@ -97,6 +133,8 @@ class MilestoneSpec:
     state: MilestoneState = MilestoneState.APPROVED_MILESTONE
     created_at: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
     updated_at: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
+    started_at: Optional[str] = None
+    completed_at: Optional[str] = None
     error: Optional[str] = None
     retry_of: Optional[str] = None
     test_only: bool = False
@@ -115,6 +153,10 @@ class MilestoneSpec:
             "retry_of": self.retry_of,
             "subtasks": [s.to_dict() for s in self.subtasks],
         }
+        if self.started_at is not None:
+            out["started_at"] = self.started_at
+        if self.completed_at is not None:
+            out["completed_at"] = self.completed_at
         if self.test_only:
             out["test_only"] = True
         if self.historical:
@@ -132,6 +174,8 @@ class MilestoneSpec:
             state=MilestoneState(data.get("state", "APPROVED_MILESTONE")),
             created_at=data.get("created_at", ""),
             updated_at=data.get("updated_at", ""),
+            started_at=data.get("started_at"),
+            completed_at=data.get("completed_at"),
             error=data.get("error"),
             retry_of=data.get("retry_of"),
             test_only=bool(data.get("test_only", False)),
@@ -143,13 +187,213 @@ class MilestoneSpec:
 
 @dataclass
 class MilestoneReport:
-    """Concise final report of milestone execution."""
+    """Concise final report of milestone execution with explicit runtime timing telemetry."""
     milestone_id: str
     state: MilestoneState
     completed_subtasks: int
     total_subtasks: int
+    elapsed_seconds: Optional[float] = None
+    active_seconds: Optional[float] = None
+    step_durations: Dict[str, Optional[float]] = field(default_factory=dict)
+    timing_metadata: Dict[str, Any] = field(default_factory=dict)
     evidence: Dict[str, Any] = field(default_factory=dict)
     error: Optional[str] = None
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "milestone_id": self.milestone_id,
+            "state": self.state.value if isinstance(self.state, MilestoneState) else str(self.state),
+            "completed_subtasks": self.completed_subtasks,
+            "total_subtasks": self.total_subtasks,
+            "elapsed_seconds": self.elapsed_seconds,
+            "active_seconds": self.active_seconds,
+            "step_durations": dict(self.step_durations),
+            "timing_metadata": dict(self.timing_metadata),
+            "evidence": dict(self.evidence),
+            "error": self.error,
+        }
+
+
+def compute_milestone_timing(
+    milestone: MilestoneSpec,
+    *,
+    coordinator: Optional[Any] = None,
+    workspace_root: Optional[Path] = None,
+    now: Optional[datetime] = None,
+) -> Dict[str, Any]:
+    """
+    Derive restart-safe elapsed wall-clock time, active worker sum, and per-step durations.
+
+    - elapsed_seconds: Wall-clock duration from earliest milestone/step start (or creation) to
+      completion (for terminal states) or report time (for non-terminal states). Includes waits.
+      None if timestamps are absent or malformed.
+    - active_seconds: Sum of measured non-None step_durations from verified worker receipts,
+      task records, or persisted subtask evidence (excludes queue/approval/restart waits).
+      None if no subtask has measured duration evidence.
+    """
+    ws = Path(workspace_root or getattr(coordinator, "workspace_root", None) or ".").resolve()
+
+    registry = getattr(coordinator, "worker_job_registry", None)
+    if registry is None and (ws / "data" / "worker_jobs").exists():
+        from .worker_registry import WorkerJobRegistry
+        registry = WorkerJobRegistry(workspace_root=str(ws))
+
+    task_store = getattr(coordinator, "task_store", None)
+    if task_store is None and (ws / "data" / "tasks").exists():
+        from ..task_store import TaskStore
+        task_store = TaskStore(storage_dir=str(ws / "data" / "tasks"))
+
+    jobs_by_subtask: Dict[str, Any] = {}
+    if registry is not None:
+        try:
+            for job in registry.list_jobs():
+                if job.milestone_id == milestone.milestone_id:
+                    jobs_by_subtask[job.subtask_id] = job
+        except Exception:
+            pass
+
+    step_durations: Dict[str, Optional[float]] = {}
+    step_sources: Dict[str, str] = {}
+    missing_steps: List[str] = []
+    start_candidates: List[datetime] = []
+    finish_candidates: List[datetime] = []
+
+    for dt_raw in (milestone.started_at, milestone.created_at):
+        dt = _parse_iso_timestamp(dt_raw)
+        if dt is not None:
+            start_candidates.append(dt)
+
+    for s in milestone.subtasks:
+        dur: Optional[float] = None
+        src = "missing"
+        inv_id = s.invocation_id
+
+        # 1. Sealed worker receipt + registry job evidence (highest trust across restarts)
+        job = None
+        if registry is not None:
+            try:
+                job = registry.get_job(inv_id) if inv_id else jobs_by_subtask.get(s.subtask_id)
+                if job is None:
+                    job = jobs_by_subtask.get(s.subtask_id)
+            except Exception:
+                job = jobs_by_subtask.get(s.subtask_id)
+        if job is not None and registry is not None:
+            for j_ts in (job.started_at, job.created_at):
+                dt = _parse_iso_timestamp(j_ts)
+                if dt is not None:
+                    start_candidates.append(dt)
+            try:
+                r_status, receipt, _ = registry.read_and_validate_receipt(job)
+            except Exception:
+                r_status, receipt = "MISSING", None
+            if r_status == "VALID" and isinstance(receipt, dict):
+                r_start = receipt.get("started_at") or job.started_at or job.created_at
+                r_fin = receipt.get("finished_at") or job.finished_at
+                for dt_raw in (r_start,):
+                    dt = _parse_iso_timestamp(dt_raw)
+                    if dt is not None:
+                        start_candidates.append(dt)
+                for dt_raw in (r_fin,):
+                    dt = _parse_iso_timestamp(dt_raw)
+                    if dt is not None:
+                        finish_candidates.append(dt)
+                dur = _coerce_nonnegative_float(receipt.get("duration_seconds"))
+                if dur is None:
+                    dur = _duration_from_timestamps(r_start, r_fin)
+                if dur is not None:
+                    src = "worker_receipt"
+
+        # 2. TaskStore persisted TaskRecord
+        if task_store is not None and inv_id:
+            try:
+                rec = task_store.get_task(inv_id)
+            except Exception:
+                rec = None
+            if rec is not None:
+                dt_s = _parse_iso_timestamp(rec.started_at or rec.created_at)
+                if dt_s is not None:
+                    start_candidates.append(dt_s)
+                dt_f = _parse_iso_timestamp(rec.completed_at)
+                if dt_f is not None:
+                    finish_candidates.append(dt_f)
+                if dur is None:
+                    exec_ok = isinstance(rec.result, dict) and rec.result.get("execution_completed") is True
+                    cand_dur = _coerce_nonnegative_float(rec.duration_seconds)
+                    if cand_dur is not None and (cand_dur > 0.0 or exec_ok):
+                        dur = cand_dur
+                        src = "task_store"
+                    elif exec_ok:
+                        cand_dur = _duration_from_timestamps(rec.started_at, rec.completed_at)
+                        if cand_dur is not None:
+                            dur = cand_dur
+                            src = "task_store"
+
+        # 3. Persisted SubtaskSpec.evidence timing
+        ev = s.evidence if isinstance(s.evidence, dict) else {}
+        if ev:
+            dt_s = _parse_iso_timestamp(ev.get("started_at"))
+            if dt_s is not None:
+                start_candidates.append(dt_s)
+            dt_f = _parse_iso_timestamp(ev.get("finished_at"))
+            if dt_f is not None:
+                finish_candidates.append(dt_f)
+            if dur is None:
+                cand_dur = _coerce_nonnegative_float(ev.get("duration_seconds"))
+                if cand_dur is None:
+                    cand_dur = _duration_from_timestamps(ev.get("started_at"), ev.get("finished_at"))
+                if cand_dur is not None:
+                    dur = cand_dur
+                    src = str(ev.get("timing_source") or "subtask_evidence")
+
+        step_durations[s.subtask_id] = dur
+        step_sources[s.subtask_id] = src
+        if dur is None:
+            missing_steps.append(s.subtask_id)
+
+    measured = [v for v in step_durations.values() if v is not None]
+    active_seconds: Optional[float] = round(sum(measured), 3) if measured else None
+
+    is_terminal = milestone.state in (
+        MilestoneState.COMPLETED,
+        MilestoneState.FAILED,
+        MilestoneState.BLOCKED,
+    )
+    start_dt = min(start_candidates) if start_candidates else None
+    if start_dt is None:
+        elapsed_seconds: Optional[float] = None
+    elif is_terminal:
+        for dt_raw in (milestone.completed_at, milestone.updated_at):
+            dt = _parse_iso_timestamp(dt_raw)
+            if dt is not None:
+                finish_candidates.append(dt)
+        end_dt = max(finish_candidates) if finish_candidates else None
+        elapsed_seconds = (
+            round((end_dt - start_dt).total_seconds(), 3)
+            if (end_dt is not None and end_dt >= start_dt)
+            else None
+        )
+    else:
+        now_dt = now or datetime.now(timezone.utc)
+        if now_dt.tzinfo is None:
+            now_dt = now_dt.replace(tzinfo=timezone.utc)
+        if finish_candidates:
+            now_dt = max(now_dt, max(finish_candidates))
+        elapsed_seconds = round((now_dt - start_dt).total_seconds(), 3) if now_dt >= start_dt else None
+
+    return {
+        "elapsed_seconds": elapsed_seconds,
+        "active_seconds": active_seconds,
+        "step_durations": step_durations,
+        "timing_metadata": {
+            "elapsed_definition": "Wall-clock seconds from milestone start/creation to completion or active report timestamp (includes waits and restarts).",
+            "active_definition": "Sum of measured subtask execution durations from verified worker receipts, task records, or persisted evidence (excludes waits).",
+            "step_sources": step_sources,
+            "missing_steps": missing_steps,
+            "measured_steps": len(measured),
+            "total_steps": len(milestone.subtasks),
+            "authoring_provenance": "IDE/CTO-authored follow-up (not recovered #000003 autonomous output)",
+        },
+    }
 
 
 class AutonomousDevSupervisor:
@@ -341,11 +585,20 @@ class AutonomousDevSupervisor:
 
     def _build_report(self, milestone: MilestoneSpec) -> MilestoneReport:
         completed = sum(1 for s in milestone.subtasks if s.state == MilestoneState.COMPLETED)
+        timing = compute_milestone_timing(
+            milestone,
+            coordinator=self.coordinator,
+            workspace_root=self.workspace_root,
+        )
         return MilestoneReport(
             milestone_id=milestone.milestone_id,
             state=milestone.state,
             completed_subtasks=completed,
             total_subtasks=len(milestone.subtasks),
+            elapsed_seconds=timing["elapsed_seconds"],
+            active_seconds=timing["active_seconds"],
+            step_durations=timing["step_durations"],
+            timing_metadata=timing["timing_metadata"],
             evidence={s.subtask_id: s.evidence for s in milestone.subtasks if s.evidence},
             error=milestone.error,
         )
@@ -378,8 +631,10 @@ class AutonomousDevSupervisor:
 
             subtask = self._next_ready_subtask(milestone)
             if subtask is None:
+                now_iso = datetime.now(timezone.utc).isoformat()
                 if all(s.state == MilestoneState.COMPLETED for s in milestone.subtasks):
                     milestone.state = MilestoneState.COMPLETED
+                    milestone.completed_at = milestone.completed_at or now_iso
                     self._save_milestone(milestone)
                     self._emit_attention(
                         category=AttentionCategory.MILESTONE_COMPLETED,
@@ -389,6 +644,7 @@ class AutonomousDevSupervisor:
                     )
                 elif any(s.state == MilestoneState.BLOCKED for s in milestone.subtasks):
                     milestone.state = MilestoneState.BLOCKED
+                    milestone.completed_at = milestone.completed_at or now_iso
                     milestone.error = milestone.error or "Milestone blocked on ambiguous/interrupted worker outcome."
                     self._save_milestone(milestone)
                 elif any(s.state == MilestoneState.AWAITING_APPROVAL for s in milestone.subtasks):
@@ -400,6 +656,7 @@ class AutonomousDevSupervisor:
                     self._save_milestone(milestone)
                 else:
                     milestone.state = MilestoneState.FAILED
+                    milestone.completed_at = milestone.completed_at or now_iso
                     milestone.error = "Blocked dependencies or incomplete subtasks."
                     self._save_milestone(milestone)
                     self._emit_attention(
@@ -519,6 +776,8 @@ class AutonomousDevSupervisor:
                     subtask.invocation_id = task_id
                     subtask.state = MilestoneState.RUNNING
                     milestone.state = MilestoneState.RUNNING
+                    if milestone.started_at is None:
+                        milestone.started_at = datetime.now(timezone.utc).isoformat()
                     self._save_milestone(milestone)
 
                     prompt_text = subtask.objective
@@ -606,6 +865,7 @@ class AutonomousDevSupervisor:
                 subtask.state = MilestoneState.BLOCKED
                 subtask.error = err_msg
                 milestone.state = MilestoneState.BLOCKED
+                milestone.completed_at = milestone.completed_at or datetime.now(timezone.utc).isoformat()
                 milestone.error = err_msg
                 self._save_milestone(milestone)
                 self._emit_attention(
@@ -653,7 +913,17 @@ class AutonomousDevSupervisor:
                 verified = self._verify_subtask(subtask, verifiers)
                 if verified:
                     subtask.state = MilestoneState.COMPLETED
-                    subtask.evidence = {"task_id": task_id, "result": rec.result}
+                    step_ev: Dict[str, Any] = {"task_id": task_id, "result": rec.result}
+                    rec_dur = _coerce_nonnegative_float(getattr(rec, "duration_seconds", None))
+                    exec_ok = isinstance(rec.result, dict) and rec.result.get("execution_completed") is True
+                    if rec_dur is not None and (rec_dur > 0.0 or exec_ok):
+                        step_ev["duration_seconds"] = rec_dur
+                        step_ev["timing_source"] = "task_store"
+                    if getattr(rec, "started_at", None):
+                        step_ev["started_at"] = rec.started_at
+                    if getattr(rec, "completed_at", None):
+                        step_ev["finished_at"] = rec.completed_at
+                    subtask.evidence = step_ev
                     subtask.error = None
                     self._save_milestone(milestone)
                     steps_executed += 1
@@ -688,6 +958,7 @@ class AutonomousDevSupervisor:
                 subtask.state = MilestoneState.BLOCKED
                 subtask.error = err_msg
                 milestone.state = MilestoneState.BLOCKED
+                milestone.completed_at = milestone.completed_at or datetime.now(timezone.utc).isoformat()
                 milestone.error = err_msg
                 self._save_milestone(milestone)
                 self._emit_attention(
@@ -711,6 +982,7 @@ class AutonomousDevSupervisor:
             subtask.state = MilestoneState.FAILED
             subtask.error = err_msg
             milestone.state = MilestoneState.FAILED
+            milestone.completed_at = milestone.completed_at or datetime.now(timezone.utc).isoformat()
             milestone.error = err_msg
             self._save_milestone(milestone)
             self._emit_attention(

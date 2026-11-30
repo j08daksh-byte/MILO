@@ -644,8 +644,10 @@ def test_step4_sandbox_test_zero_model_receipt_reconciles(tmp_path):
 
 
 def test_git_native_commit_tree_identity_and_dirty_rejection(tmp_path):
+    import os
     import subprocess
     from datetime import datetime, timedelta, timezone
+    from unittest.mock import patch
     from core.self_dev.dev_activation import DevActivationWorkflow
 
     subprocess.check_call(["git", "init", str(tmp_path)])
@@ -653,6 +655,7 @@ def test_git_native_commit_tree_identity_and_dirty_rejection(tmp_path):
     subprocess.check_call(["git", "-C", str(tmp_path), "config", "user.name", "MILO Test"])
     for rel in [
         ".gitattributes",
+        ".gitignore",
         "core/__init__.py",
         "core/self_dev/__init__.py",
         "scripts/run_milo_supervised_worker.py",
@@ -668,22 +671,67 @@ def test_git_native_commit_tree_identity_and_dirty_rejection(tmp_path):
             p.write_bytes(b"{}\n")
         elif rel.endswith(".py"):
             p.write_bytes(b"# ok\n")
+        elif rel == ".gitignore":
+            p.write_bytes(b"__pycache__/\n*.pyc\n")
         else:
             p.write_bytes(b"* text=auto eol=lf\n")
     subprocess.check_call(["git", "-C", str(tmp_path), "add", "--", "."])
-    subprocess.check_call(["git", "-C", str(tmp_path), "commit", "-m", "init"])
+    subprocess.check_call(["git", "-C", str(tmp_path), "commit", "-m", "rollback-checkpoint"])
+    rb_commit = subprocess.check_output(["git", "-C", str(tmp_path), "rev-parse", "HEAD"], text=True).strip()
+    rb_tree = subprocess.check_output(["git", "-C", str(tmp_path), "rev-parse", "HEAD^{tree}"], text=True).strip()
+
+    wf = DevActivationWorkflow(workspace_root=tmp_path)
+
+    # Single-commit repo without parent or rollback ref MUST fail rollback verification
+    no_rb = wf.validate_git_native_baseline(expected_commit_sha=rb_commit, expected_tree_sha=rb_tree)
+    assert no_rb.rollback_baseline_verified is False
+    assert no_rb.is_valid is False
+    assert "missing_rollback_checkpoint" in no_rb.missing_artifacts
+
+    # Create second baseline commit so HEAD~1 provides a real rollback checkpoint
+    (tmp_path / "core" / "mod.py").write_bytes(b"VAL = 1\n")
+    subprocess.check_call(["git", "-C", str(tmp_path), "add", "--", "core/mod.py"])
+    subprocess.check_call(["git", "-C", str(tmp_path), "commit", "-m", "baseline"])
     commit_sha = subprocess.check_output(["git", "-C", str(tmp_path), "rev-parse", "HEAD"], text=True).strip()
     tree_sha = subprocess.check_output(["git", "-C", str(tmp_path), "rev-parse", "HEAD^{tree}"], text=True).strip()
 
-    wf = DevActivationWorkflow(workspace_root=tmp_path)
-    ok_res = wf.validate_git_native_baseline(expected_commit_sha=commit_sha, expected_tree_sha=tree_sha)
+    ok_res = wf.validate_git_native_baseline(
+        expected_commit_sha=commit_sha,
+        expected_tree_sha=tree_sha,
+        expected_rollback_commit_sha=rb_commit,
+    )
+    assert ok_res.rollback_baseline_verified is True
     assert ok_res.is_valid is True
 
-    # External remote_pilot_authorization.json binds commit/tree SHA cleanly
+    # Missing expected SHAs or disabled dependency closure must fail closed
+    assert wf.validate_git_native_baseline(expected_commit_sha=None, expected_tree_sha=tree_sha).is_valid is False
+    assert wf.validate_git_native_baseline(expected_commit_sha=commit_sha, expected_tree_sha=None).is_valid is False
+    assert wf.validate_git_native_baseline(
+        expected_commit_sha=commit_sha,
+        expected_tree_sha=tree_sha,
+        require_dependency_closure=False,
+    ).is_valid is False
+
+    # Unverified/fake rollback checkpoint must fail closed
+    bad_rb = wf.validate_git_native_baseline(
+        expected_commit_sha=commit_sha,
+        expected_tree_sha=tree_sha,
+        expected_rollback_commit_sha="f" * 40,
+    )
+    assert bad_rb.rollback_baseline_verified is False
+    assert bad_rb.is_valid is False
+
+    # Enumerated external mutable data/auth paths remain allowed
+    (tmp_path / "data" / "worker_jobs").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "data" / "worker_jobs" / "state.json").write_text("{}", encoding="utf-8")
     (tmp_path / "config" / "remote_pilot_authorization.json").write_text(json.dumps({
         "authorization_id": "PILOT-GIT",
+        "authorized_workspace_root": str(tmp_path),
         "authorized_commit_sha": commit_sha,
         "authorized_tree_sha": tree_sha,
+        "authorized_rollback_commit_sha": rb_commit,
+        "authorized_goal_keys": ["mission_progress_telemetry"],
+        "max_tokens_per_call": 15000,
         "window_start": "2026-11-28T06:00:00+00:00",
         "expires_at": (datetime.now(timezone.utc) + timedelta(hours=4)).isoformat(),
         "max_coding_calls": 1,
@@ -692,6 +740,38 @@ def test_git_native_commit_tree_identity_and_dirty_rejection(tmp_path):
     }), encoding="utf-8")
     r_git = reserve_remote_pilot_budget(tmp_path, task_id="T-GIT-1", goal_key="mission_progress_telemetry", requested_calls=1, requested_tokens=15000)
     assert r_git["calls"] == 1
+    assert r_git["commit_sha"] == commit_sha
+    assert r_git["tree_sha"] == tree_sha
+    assert os.path.normcase(r_git["workspace_root"]) == os.path.normcase(str(tmp_path.resolve()))
+
+    # Out-of-scope goal_key or workspace mismatch must be rejected
+    with pytest.raises(PermissionError, match="outside externally authorized scope"):
+        reserve_remote_pilot_budget(tmp_path, task_id="T-GIT-SCOPE", goal_key="memory_index_stats", requested_calls=1, requested_tokens=15000)
+
+    # Untracked shadow module in core/ must fail closed
+    shadow_py = tmp_path / "core" / "shadow_evil.py"
+    shadow_py.write_bytes(b"EVIL = True\n")
+    sh_res = wf.validate_git_native_baseline(expected_commit_sha=commit_sha, expected_tree_sha=tree_sha)
+    assert sh_res.is_valid is False
+    assert any("untracked_shadow_input:core/shadow_evil.py" == x for x in sh_res.mismatched_artifacts)
+    shadow_py.unlink()
+
+    # Ignored bytecode shadow in core/__pycache__/ must fail closed
+    pyc_dir = tmp_path / "core" / "__pycache__"
+    pyc_dir.mkdir(parents=True, exist_ok=True)
+    pyc_file = pyc_dir / "mod.cpython-314.pyc"
+    pyc_file.write_bytes(b"\x00\x00\x00\x00")
+    ig_res = wf.validate_git_native_baseline(expected_commit_sha=commit_sha, expected_tree_sha=tree_sha)
+    assert ig_res.is_valid is False
+    assert any("ignored_shadow_input:core/__pycache__" in x for x in ig_res.mismatched_artifacts)
+    pyc_file.unlink()
+    pyc_dir.rmdir()
+
+    # Reparse point / symlink detection rejects shadowed/escaping files
+    with patch("core.self_dev.dev_activation._is_reparse_or_symlink", side_effect=lambda p: p.name == "mod.py"):
+        rp_res = wf.validate_git_native_baseline(expected_commit_sha=commit_sha, expected_tree_sha=tree_sha)
+        assert rp_res.is_valid is False
+        assert any("reparse_or_escape_file:core/mod.py" == x for x in rp_res.mismatched_artifacts)
 
     # Dirty tracked file must fail closed
     (tmp_path / "core" / "__init__.py").write_bytes(b"# dirty\n")

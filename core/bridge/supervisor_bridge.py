@@ -24,6 +24,7 @@ from ..self_dev.supervisor import (
     MilestoneSpec,
     MilestoneState,
     SubtaskSpec,
+    compute_milestone_timing,
 )
 from scripts.milo_control import (
     ALLOWLISTED_TEMPLATES,
@@ -150,6 +151,10 @@ def query_milestone_progress(
         logger.warning(f"Failed to read milestone '{milestone_id}': {ex}")
         return None
 
+    timing = compute_milestone_timing(ms, workspace_root=ws)
+    step_durations = timing["step_durations"]
+    step_sources = timing["timing_metadata"].get("step_sources", {})
+
     subtasks_info: List[Dict[str, Any]] = []
     completed_count = 0
     total_count = len(ms.subtasks)
@@ -167,12 +172,18 @@ def query_milestone_progress(
             "title": s.title,
             "state": s.state.value,
             "execution_mode": s.execution_mode,
+            "duration_seconds": step_durations.get(s.subtask_id),
+            "timing_source": step_sources.get(s.subtask_id, "missing"),
             "error": s.error,
         })
 
     progress_pct = int((completed_count / total_count * 100)) if total_count > 0 else 0
     if ms.state == MilestoneState.COMPLETED:
         progress_pct = 100
+
+    # Format concise composer result report
+    result_summary = ""
+    evidence_paths: List[str] = [str(ms_path)]
 
     # Check for associated site build (preview, screenshots, visual-quality checklist)
     site_info: Optional[Dict[str, Any]] = None
@@ -200,9 +211,10 @@ def query_milestone_progress(
                         pass
                 break
 
-    # Format concise composer result report
-    result_summary = ""
-    evidence_paths: List[str] = [str(ms_path)]
+    elapsed_val = timing["elapsed_seconds"]
+    active_val = timing["active_seconds"]
+    elapsed_str = f"{elapsed_val}s" if elapsed_val is not None else "unavailable"
+    active_str = f"{active_val}s" if active_val is not None else "unavailable"
 
     if ms.state == MilestoneState.COMPLETED:
         worker_mode = "Autonomous Resident Supervisor"
@@ -225,6 +237,7 @@ def query_milestone_progress(
             f"Worker: {worker_mode} ($0.00 spend)\n"
             f"{site_notes}"
             f"Execution: {completed_count}/{total_count} subtask(s) verified.\n"
+            f"Timing: elapsed={elapsed_str}, active={active_str}\n"
             f"Evidence: {', '.join(evidence_paths)}\n\n"
             f"Task completed successfully without manual IDE intervention. Ready for founder instruction."
         )
@@ -233,6 +246,7 @@ def query_milestone_progress(
             f"[MILO-MAIN-C TASK FAILED]\n"
             f"Milestone ID: {ms.milestone_id}\n"
             f"Status: FAILED\n"
+            f"Timing: elapsed={elapsed_str}, active={active_str}\n"
             f"Error: {ms.error or 'Execution failed in supervisor.'}\n"
         )
 
@@ -245,6 +259,10 @@ def query_milestone_progress(
         "completed_subtasks": completed_count,
         "total_subtasks": total_count,
         "active_subtask": active_title,
+        "elapsed_seconds": elapsed_val,
+        "active_seconds": active_val,
+        "step_durations": step_durations,
+        "timing_metadata": timing["timing_metadata"],
         "subtasks": subtasks_info,
         "error": ms.error,
         "result_summary": result_summary,
