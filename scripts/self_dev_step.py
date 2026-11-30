@@ -164,7 +164,9 @@ def _extract_and_submit_proposal_from_receipt(
 
     import hashlib
     from core.self_dev.goal_intake import _active_candidate_digest, _build_bounded_prompt
-    expected_prompt = _build_bounded_prompt(template, pid, json.dumps(list(template.allowed_target_files)))
+    expected_prompt = _build_bounded_prompt(
+        template, pid, json.dumps(list(template.allowed_target_files)), workspace_root=ws
+    )
     prompt_hash = hashlib.sha256(expected_prompt.encode("utf-8")).hexdigest()
     candidate_digest = _active_candidate_digest(ws)
 

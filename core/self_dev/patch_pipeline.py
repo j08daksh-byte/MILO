@@ -500,6 +500,27 @@ class IsolatedPatchPipeline:
             if static_res is not None:
                 static_checks.append(static_res)
 
+            # Red-line check on decoded post-edit content (catches secrets/violations inside JSON specs)
+            decoded_prop = SelfDevProposal(
+                proposal_id=proposal.proposal_id,
+                title=proposal.title,
+                description=proposal.description,
+                category=proposal.category,
+                target_files=[rel],
+                diffs={rel: after_text},
+                status=proposal.status,
+            )
+            try:
+                self.gate.verify_red_lines(decoded_prop)
+            except Exception as red_exc:
+                raise PatchValidationError(
+                    f"Decoded content red-line violation for '{rel}': {red_exc}"
+                ) from red_exc
+            if any(tok in after_text for tok in ("ghp_", "github_pat_", "-----BEGIN RSA PRIVATE KEY-----")):
+                raise PatchValidationError(
+                    f"Decoded content secret/red-line violation for '{rel}'"
+                )
+
             predicted_hashes[rel] = hashlib.sha256(after_text.encode("utf-8")).hexdigest()
             udiff = "".join(
                 difflib.unified_diff(

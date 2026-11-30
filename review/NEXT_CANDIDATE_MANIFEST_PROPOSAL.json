@@ -1,8 +1,8 @@
 {
   "artifacts": {
     "config/github_inbox.json": {
-      "byte_size": 1324,
-      "sha256": "51f8a65828d2698ab1a887316df8d462e783ec700128220747b2b7dddedc15b5"
+      "byte_size": 1377,
+      "sha256": "403418e1c330eb7908b550192b211bb9a14e48255e1ed8dac0bd6d32f22e8259"
     },
     "config/groq_free_tier_policy.json": {
       "byte_size": 2382,
@@ -357,8 +357,8 @@
       "sha256": "997ed7f8f7646ea319623605bfa68e94378d073fe1bf9157026182863506f526"
     },
     "core/self_dev/dev_activation.py": {
-      "byte_size": 42377,
-      "sha256": "cc800c56323c5f5ef12035d89d3344a7ab30abf214693c272080eb7b5a0e1716"
+      "byte_size": 42674,
+      "sha256": "fd611730607f8fe07198a5a4bb92a59d3d6555ed20d0109fbaad4be5db385766"
     },
     "core/self_dev/engine.py": {
       "byte_size": 6895,
@@ -373,12 +373,12 @@
       "sha256": "f1f119209e11ab25f92c60ed4abeb55af02dd10ee2c9bba09d360e9417a409ed"
     },
     "core/self_dev/final_only_notifier.py": {
-      "byte_size": 15002,
-      "sha256": "45ea246d3589e1764783df7dfc27a02ac534800dc415ac1408203c80e0eb60d6"
+      "byte_size": 15089,
+      "sha256": "84a267146170ca954e9f9ed5d36c004734d7952951a0a19d062a4e8939af0ed0"
     },
     "core/self_dev/founder_auth.py": {
-      "byte_size": 23679,
-      "sha256": "f12f2a0e13487f8811eb04d4ee0a3d5d2495caf579692d53bd8b1699ddd4fa68"
+      "byte_size": 23751,
+      "sha256": "a34858311f346870d2a161023eb8aa14dc3607f1a78ff379af08659f90b67c65"
     },
     "core/self_dev/gate.py": {
       "byte_size": 12050,
@@ -389,12 +389,12 @@
       "sha256": "79fddbfe27fe5e1465de2c88763f251a173cec7fd5b1078c64b89c1f8ae29e8c"
     },
     "core/self_dev/github_inbox.py": {
-      "byte_size": 113995,
-      "sha256": "8d97f3fa223c62d2348fb24aab24a8f4be4ccc83e6886f0f5b8f6b8e23f56d67"
+      "byte_size": 115106,
+      "sha256": "8cd7c0704730be68db3ed97be9688078b39d2ad4ac30890303b5846cf932b8fc"
     },
     "core/self_dev/goal_intake.py": {
-      "byte_size": 41616,
-      "sha256": "5c7dd9503967fb4a628dd4f92b0252e3d9c2d95b474687bc057113a4fb33ff2b"
+      "byte_size": 45780,
+      "sha256": "b273317a4211a0d7449146c5831d7aaa046aa9e21a5fc55dcf6645ced7dba1b4"
     },
     "core/self_dev/introspection.py": {
       "byte_size": 3357,
@@ -417,8 +417,8 @@
       "sha256": "6065bce473d6ad5163071d61d7caa224d2246cf6d2a441f3307db4c419b12d20"
     },
     "core/self_dev/patch_pipeline.py": {
-      "byte_size": 56389,
-      "sha256": "fd50860f2eee9678464069cda7ccc113a476379957339f38034f5760e0506044"
+      "byte_size": 60452,
+      "sha256": "61185f98bd839889c6dfcd64b4451898ca0faa77570dbf8d44fcb3b2beba3141"
     },
     "core/self_dev/promotion.py": {
       "byte_size": 29540,
@@ -609,8 +609,8 @@
       "sha256": "975b019e078e9351489ef47e92a65f8fb77f6674ee91359ad9609e092aac1fb2"
     },
     "scripts/self_dev_step.py": {
-      "byte_size": 26507,
-      "sha256": "4ef85a330f25d49880da5bfa2c4ec7fcf5dc7e311a483f6b17f2cc54425c8e74"
+      "byte_size": 26999,
+      "sha256": "51e37659ca894e1d113a6ef0517334b4aeeec822aac0c480d2877ea9249d68d8"
     },
     "scripts/verify_m7_result.py": {
       "byte_size": 9837,
@@ -629,8 +629,8 @@
       "sha256": "afcce1adf26a49e4383a226ac378e36c4dbf4cacaa3bfa9193504d50807a8a82"
     },
     "tests/test_cto_inbox_recovery_hardening.py": {
-      "byte_size": 14635,
-      "sha256": "d971c41e5bf888d837f86b6676f29e821279e0a1854279059a2414274659903f"
+      "byte_size": 25390,
+      "sha256": "5e5690991af8019ef383b29c14e7219c7edc9802a4c9c64baf9bec155738c3a7"
     },
     "tests/test_daily_habit_tracker.py": {
       "byte_size": 7384,
@@ -730,11 +730,11 @@
     }
   },
   "campaign_id": "MILO-CTO-RECOVERY-HARDENING-20261130",
-  "candidate_id": "RC_MILO_P3_RECOVERY_HARDENING_V8_1_20261130",
-  "created_at": "2026-11-30T13:18:59.559443+00:00",
+  "candidate_id": "RC_MILO_P3_RECOVERY_HARDENING_V8_2_20261130",
+  "created_at": "2026-11-30T17:51:18.749545+00:00",
   "parent_manifest_reference": {
-    "parent_candidate_id": "RC_MILO_P3_RECOVERY_HARDENING_V8_20261130",
-    "parent_manifest_sha256": "5230252cb1f4b37fa4d16ef9a1fff0b4ba2e8a636593d3644aab7fad46c04e37"
+    "parent_candidate_id": "RC_MILO_P3_RECOVERY_HARDENING_V8_1_20261130",
+    "parent_manifest_sha256": "9f882873b47c1ddab841abe01b6238683dca5424431e1a988c26248a728494a9"
   },
   "require_dependency_closure": true,
   "rollback_procedure": {

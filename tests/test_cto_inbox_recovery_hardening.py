@@ -464,3 +464,130 @@ def test_structured_edit_contract_anchor_and_baseline_validation(tmp_path):
             allowed_targets=["core/sample.py"],
             allow_new_files=True,
         )
+
+
+def test_step2_prompt_includes_bounded_source_and_ingestion_to_staging_works(tmp_path):
+    import hashlib
+    from core.self_dev.gate import FounderApprovalGate
+    from core.self_dev.goal_intake import ALLOWED_DEV_GOAL_TEMPLATES, _build_bounded_prompt
+    from core.self_dev.patch_pipeline import IsolatedPatchPipeline, PatchValidationError
+    from core.self_dev.worker_registry import WorkerJobRecord, WorkerJobRegistry, compute_receipt_sha256
+    from scripts.self_dev_step import _extract_and_submit_proposal_from_receipt
+
+    (tmp_path / "core" / "self_dev").mkdir(parents=True)
+    (tmp_path / "tests").mkdir(parents=True)
+    sup_file = tmp_path / "core" / "self_dev" / "supervisor.py"
+    sup_bytes = b"class MilestoneReport:\n    milestone_id: str\n"
+    sup_file.write_bytes(sup_bytes)
+    sup_sha = hashlib.sha256(sup_bytes).hexdigest()
+
+    t_file = tmp_path / "tests" / "test_supervisor_progress_telemetry.py"
+    t_bytes = b"def test_existing():\n    assert True\n"
+    t_file.write_bytes(t_bytes)
+    t_sha = hashlib.sha256(t_bytes).hexdigest()
+
+    tpl = ALLOWED_DEV_GOAL_TEMPLATES["mission_progress_telemetry"]
+    prompt = _build_bounded_prompt(
+        tpl, "PROP-MS-INGEST-1", json.dumps(list(tpl.allowed_target_files)), workspace_root=tmp_path
+    )
+    assert sup_sha in prompt
+    assert "class MilestoneReport:" in prompt
+    assert len(prompt) < 16000
+
+    # Simulate STEP-2-PROPOSE sealed receipt returning dict structured edit objects
+    reg = WorkerJobRegistry(workspace_root=tmp_path)
+    job, _ = reg.create_or_load_job(WorkerJobRecord(
+        milestone_id="MS-INGEST-1",
+        subtask_id="STEP-2-PROPOSE",
+        invocation_id="MS-INGEST-1:STEP-2-PROPOSE:att1",
+        run_nonce="NONCE-ING-1",
+        worker_type="antigravity_cli",
+        execution_policy="SANDBOXED",
+    ))
+    rpath = reg.receipt_path_for(job.invocation_id)
+    rpath.parent.mkdir(parents=True, exist_ok=True)
+    raw_json = json.dumps({
+        "proposal_id": "PROP-MS-INGEST-1",
+        "title": tpl.title,
+        "description": "Add timing field",
+        "category": "DEV_OBJECTIVE",
+        "target_files": list(tpl.allowed_target_files),
+        "diffs": {
+            "core/self_dev/supervisor.py": {
+                "operation": "replace_anchor",
+                "existing_file": True,
+                "baseline_sha256": sup_sha,
+                "target_symbol": "MilestoneReport",
+                "anchor_text": "class MilestoneReport:\n    milestone_id: str\n",
+                "replacement_text": "class MilestoneReport:\n    milestone_id: str\n    elapsed_seconds: float = 0.0\n",
+            },
+            "tests/test_supervisor_progress_telemetry.py": {
+                "operation": "replace_anchor",
+                "existing_file": True,
+                "baseline_sha256": t_sha,
+                "anchor_text": "    assert True\n",
+                "replacement_text": "    assert True\n\ndef test_added():\n    assert 1 == 1\n",
+            },
+        },
+    })
+    rec = {
+        "invocation_id": job.invocation_id,
+        "run_nonce": job.run_nonce,
+        "model": "gemini-4-hydrogen-low",
+        "raw_stdout": raw_json,
+        "usage": {"total_tokens": 100},
+    }
+    rec["receipt_sha256"] = compute_receipt_sha256(rec)
+    rpath.write_text(json.dumps(rec), encoding="utf-8")
+
+    gate = FounderApprovalGate(workspace_root=str(tmp_path))
+    saved = _extract_and_submit_proposal_from_receipt(tmp_path, "MS-INGEST-1", "PROP-MS-INGEST-1", tpl, gate)
+    pipe = IsolatedPatchPipeline(workspace_root=str(tmp_path), gate=gate)
+    prev = pipe.preview_proposal(
+        saved,
+        preview_dir=str(tmp_path / "preview_ing"),
+        allowed_targets=list(tpl.allowed_target_files),
+        allow_new_files=True,
+    )
+    assert prev["trusted_source_untouched"] is True
+
+    # Decoded content red-line check rejects secret inside JSON content
+    saved_bad = _extract_and_submit_proposal_from_receipt(tmp_path, "MS-INGEST-1", "PROP-MS-INGEST-BAD", tpl, gate)
+    saved_bad.diffs["core/self_dev/supervisor.py"] = json.dumps({
+        "operation": "replace_anchor",
+        "existing_file": True,
+        "baseline_sha256": sup_sha,
+        "anchor_text": "    milestone_id: str\n",
+        "replacement_text": "    milestone_id: str\n    tok = 'ghp_1234567890abcdef1234567890abcdef'\n",
+    })
+    with pytest.raises(PatchValidationError, match="red-line"):
+        pipe.preview_proposal(
+            saved_bad,
+            preview_dir=str(tmp_path / "preview_red"),
+            allowed_targets=list(tpl.allowed_target_files),
+            allow_new_files=True,
+        )
+
+
+def test_final_only_notifier_passes_resolved_workspace(tmp_path, monkeypatch):
+    from core.self_dev import audio_notifier, final_only_notifier
+    from core.self_dev.final_only_notifier import FinalOnlyNotifier
+    from core.self_dev.master_audio_gate import MasterAudioGate
+
+    monkeypatch.setattr(MasterAudioGate, "is_audio_allowed", staticmethod(lambda ws=None: True))
+    monkeypatch.setattr(audio_notifier, "is_sound_enabled", lambda ws=None: True)
+    seen = []
+    monkeypatch.setattr(
+        final_only_notifier,
+        "play_windowless_three_beeps",
+        lambda workspace_root=None, **kw: (seen.append(workspace_root) or True),
+    )
+    notifier = FinalOnlyNotifier(workspace_root=str(tmp_path))
+    ok, reason, _ = notifier.notify_mission_completed(
+        mission_id="MS-AUDIO-BIND-1",
+        final_report={"ok": True},
+        is_terminal_mission=True,
+    )
+    assert ok is True, f"unexpected reason: {reason}"
+    assert reason == "three_beeps_played"
+    assert seen == [tmp_path.resolve()]

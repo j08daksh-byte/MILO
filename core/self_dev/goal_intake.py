@@ -278,7 +278,89 @@ def _active_candidate_digest(ws: Path) -> str:
     return ""
 
 
-def _build_bounded_prompt(template: AllowedDevGoalTemplate, proposal_ref: str, targets_json: str) -> str:
+def _extract_bounded_python_blocks(source: str, keywords: Sequence[str], max_chars: int) -> str:
+    """Extract exact imports and relevant class/function blocks from a Python file without arbitrary truncation."""
+    if len(source) <= max_chars:
+        return source
+    lines = source.splitlines(keepends=True)
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        head = "".join(lines[:40])
+        return head[:max_chars]
+
+    selected_ranges: List[Tuple[int, int]] = []
+    kw_lower = [k.lower() for k in keywords if len(k) >= 3]
+    for node in tree.body:
+        start = int(getattr(node, "lineno", 1))
+        end = int(getattr(node, "end_lineno", start))
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            selected_ranges.append((start, end))
+        elif isinstance(node, ast.ClassDef):
+            block_text = "".join(lines[start - 1 : end]).lower()
+            if any(k in node.name.lower() or k in block_text for k in kw_lower):
+                # Include class header + fields + matching methods, bounded cleanly
+                selected_ranges.append((start, min(end, start + 65)))
+            else:
+                selected_ranges.append((start, min(end, start + 15)))
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            if any(k in node.name.lower() for k in kw_lower):
+                selected_ranges.append((start, min(end, start + 40)))
+
+    if not selected_ranges:
+        selected_ranges.append((1, min(len(lines), 60)))
+
+    chunks: List[str] = []
+    total = 0
+    seen_lines: set[int] = set()
+    for start, end in selected_ranges:
+        block_lines = [lines[i - 1] for i in range(start, end + 1) if i not in seen_lines]
+        if not block_lines:
+            continue
+        block = f"# lines {start}-{end}\n" + "".join(block_lines)
+        if total + len(block) > max_chars:
+            break
+        chunks.append(block)
+        total += len(block)
+        seen_lines.update(range(start, end + 1))
+    return "\n".join(chunks)
+
+
+def _build_target_source_context(
+    workspace_root: Optional[Path],
+    template: AllowedDevGoalTemplate,
+    max_total_chars: int = 8000,
+) -> str:
+    """Build bounded, whitespace-preserving source context and baseline SHA256s for allowlisted targets ONLY."""
+    if workspace_root is None:
+        return ""
+    ws = Path(workspace_root).resolve()
+    per_file_cap = max(1200, max_total_chars // max(1, len(template.allowed_target_files)))
+    keywords = re.findall(r"[A-Za-z0-9_]+", f"{template.goal_key} {template.title} {template.description}")
+    sections: List[str] = []
+    for rel in template.allowed_target_files:
+        norm_rel = rel.replace("\\", "/").strip()
+        target_path = assert_dev_path_contained(ws / norm_rel, ws)
+        if not target_path.is_file():
+            sections.append(f"Target `{norm_rel}`: existing_file=false, baseline_sha256=__ABSENT__")
+            continue
+        raw_bytes = target_path.read_bytes()
+        sha = hashlib.sha256(raw_bytes).hexdigest()
+        text = raw_bytes.decode("utf-8", errors="replace")
+        snippet = _extract_bounded_python_blocks(text, keywords, per_file_cap) if norm_rel.endswith(".py") else text[:per_file_cap]
+        sections.append(
+            f"Target `{norm_rel}`: existing_file=true, baseline_sha256={sha}\n"
+            f"```python\n{snippet.rstrip()}\n```"
+        )
+    return "\n\n".join(sections)
+
+
+def _build_bounded_prompt(
+    template: AllowedDevGoalTemplate,
+    proposal_ref: str,
+    targets_json: str,
+    workspace_root: Optional[Path] = None,
+) -> str:
     """Build deterministic bounded prompt for STEP-2-PROPOSE."""
     if template.goal_key == "memory_mission_clarity":
         return (
@@ -332,6 +414,8 @@ def _build_bounded_prompt(template: AllowedDevGoalTemplate, proposal_ref: str, t
         f'"anchor_text": "<exact_unique_source_anchor>", "replacement_text": "<replacement>"}}'
         for t in template.allowed_target_files
     )
+    source_ctx = _build_target_source_context(workspace_root, template)
+    source_block = f"\n\nApproved Target Source & Baseline Digests:\n{source_ctx}\n" if source_ctx else "\n"
     return (
         "STRICT READ-ONLY CODE PROPOSAL (NO FILE WRITES, NO TOOL CALLS).\n"
         f"Goal ({template.goal_key}): {template.title}\n"
@@ -339,7 +423,8 @@ def _build_bounded_prompt(template: AllowedDevGoalTemplate, proposal_ref: str, t
         f"Allowlisted targets ONLY (do NOT include any other file): {targets_json}\n"
         f"Token budget: <= {template.token_budget}.\n"
         "Edit Contract: For existing files use operation='replace_anchor' with exact unique anchor_text "
-        "and baseline_sha256; for new files use operation='create_file' with existing_file=false and content.\n\n"
+        "and baseline_sha256; for new files use operation='create_file' with existing_file=false and content."
+        f"{source_block}\n"
         "Output Format:\n"
         "Return ONLY one valid JSON object (no markdown, no other text) with keys:\n"
         "{\n"
@@ -452,7 +537,7 @@ def build_dev_goal_milestone(
     step_script = str(_self_dev_step_script(ws))
     targets_json = json.dumps(list(template.allowed_target_files))
     proposal_ref = f"PROP-{ms_id}"
-    bounded_prompt = _build_bounded_prompt(template, proposal_ref, targets_json)
+    bounded_prompt = _build_bounded_prompt(template, proposal_ref, targets_json, workspace_root=ws)
     prompt_hash = hashlib.sha256(bounded_prompt.encode("utf-8")).hexdigest()
     candidate_digest = _active_candidate_digest(ws)
 

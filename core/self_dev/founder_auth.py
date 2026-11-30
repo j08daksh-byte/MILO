@@ -39,7 +39,8 @@ from ..paths import resolve_workspace_root, assert_dev_path_contained
 logger = logging.getLogger("milo.self_dev.founder_auth")
 
 FOUNDER_USERNAME = "j08daksh-byte"
-# Canonical current candidate: P3 Recovery Hardening V8.1 (fallback to V8, V7.7..V1)
+# Canonical current candidate: P3 Recovery Hardening V8.2 (fallback to V8.1, V8, V7.7..V1)
+CANDIDATE_V8_2_ID = "RC_MILO_P3_RECOVERY_HARDENING_V8_2_20261130"
 CANDIDATE_V8_1_ID = "RC_MILO_P3_RECOVERY_HARDENING_V8_1_20261130"
 CANDIDATE_V8_ID = "RC_MILO_P3_RECOVERY_HARDENING_V8_20261130"
 CANDIDATE_V7_7_ID = "RC_MILO_P3_INTEGRATED_PIPELINE_V7_20261129"
@@ -56,7 +57,7 @@ CANDIDATE_V4_ID = "RC_MILO_P2_INDEPENDENT_AI_V4_20261127"
 CANDIDATE_V3_ID = "RC_MILO_P1_COUNCIL_V3_20261127"
 _LEGACY_V2_CANDIDATE_ID = "RC_MILO_P0_AUTONOMOUS_V2_20261127"
 _LEGACY_V1_CANDIDATE_ID = "RC_MILO_P0_AUTONOMOUS_V1_20261126"
-DEFAULT_CANDIDATE_ID = CANDIDATE_V8_1_ID
+DEFAULT_CANDIDATE_ID = CANDIDATE_V8_2_ID
 
 # Campaign-level authorization extends DEV_ACTIVATION for multi-objective scoped campaigns
 PERMITTED_ACTIONS = frozenset({"DEV_ACTIVATION", "CAMPAIGN_ACTIVATION"})
