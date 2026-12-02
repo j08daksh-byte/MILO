@@ -445,3 +445,54 @@ class MemoryIndex:
                     "total_chars": int(overall_row["total_chars"]),
                     "namespaces": namespaces,
                 }
+
+    def summarize_namespace(self, namespace: str, max_sources: int = 50) -> Dict[str, Any]:
+        """Return a bounded structured summary of records stored for a specific mission namespace."""
+        clean_ns = str(namespace or "").strip()
+        cap = max(0, int(max_sources))
+        if not clean_ns:
+            return {
+                "namespace": "",
+                "record_count": 0,
+                "total_chars": 0,
+                "sources": [],
+                "returned_sources": 0,
+                "truncated": False,
+                "max_sources": cap,
+            }
+        with self._connect() as conn:
+            agg = conn.execute(
+                """
+                SELECT
+                    COUNT(*) AS record_count,
+                    COALESCE(SUM(LENGTH(content)), 0) AS total_chars
+                FROM memory_records
+                WHERE namespace = ?
+                """,
+                (clean_ns,),
+            ).fetchone()
+            record_count = int(agg["record_count"])
+            total_chars = int(agg["total_chars"])
+            if record_count == 0 or cap == 0:
+                sources = []
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT source_path
+                    FROM memory_records
+                    WHERE namespace = ?
+                    ORDER BY updated_at DESC, record_id ASC
+                    LIMIT ?
+                    """,
+                    (clean_ns, cap),
+                ).fetchall()
+                sources = [r["source_path"] for r in rows]
+            return {
+                "namespace": clean_ns,
+                "record_count": record_count,
+                "total_chars": total_chars,
+                "sources": sources,
+                "returned_sources": len(sources),
+                "truncated": len(sources) < record_count,
+                "max_sources": cap,
+            }
