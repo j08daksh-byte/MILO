@@ -376,51 +376,72 @@ def _resolve_receipt_git_identity(ws: Path) -> Tuple[str, str, str]:
     return ws_label, git_head, git_branch
 
 
-def _build_staged_review_evidence_section(ws: Path, proposal_id: str, staging_id: str) -> str:
-    """Build sanitized, bounded stage-only review evidence (hashes + diff excerpt) for CTO inspection."""
+def _build_staged_review_evidence_section(
+    ws: Path,
+    proposal_id: str,
+    staging_id: str,
+    milestone_id: str = "",
+) -> str:
+    """Build sanitized, contained stage-only review evidence with verified snapshot hashes."""
     import hashlib
+    from core.self_dev.patch_pipeline import assert_dev_path_contained
+
     lines: List[str] = []
+    if milestone_id and proposal_id and proposal_id != "NONE" and milestone_id not in proposal_id:
+        return "\n#### Automated Stage-Only Review Evidence\n- **Status:** `UNVERIFIED_PROPOSAL_BINDING_MISMATCH`\n"
+    if milestone_id and staging_id and staging_id != "NONE" and milestone_id not in staging_id:
+        return "\n#### Automated Stage-Only Review Evidence\n- **Status:** `UNVERIFIED_STAGING_BINDING_MISMATCH`\n"
+
     if proposal_id and proposal_id != "NONE":
-        pfile = ws / "data" / "proposals" / f"{proposal_id}.json"
-        if pfile.is_file():
-            try:
+        try:
+            pfile = assert_dev_path_contained(ws / "data" / "proposals" / f"{proposal_id}.json", ws)
+            if pfile.is_file() and not pfile.is_symlink():
                 p_sha = hashlib.sha256(pfile.read_bytes()).hexdigest()
-                lines.append(f"- **Proposal Bundle SHA-256:** `{p_sha}`")
-            except Exception:
-                pass
+                lines.append(f"- **Proposal JSON SHA-256:** `{p_sha}`")
+            else:
+                lines.append("- **Proposal JSON SHA-256:** `MISSING`")
+        except Exception:
+            lines.append("- **Proposal JSON SHA-256:** `UNVERIFIED_PATH`")
+
     if staging_id and staging_id != "NONE":
-        sdir = ws / "data" / "patch_staging" / staging_id
-        mfile = sdir / "manifest_sha256.json"
-        if mfile.is_file():
-            try:
+        try:
+            sdir = assert_dev_path_contained(ws / "data" / "patch_staging" / staging_id, ws)
+            mfile = assert_dev_path_contained(sdir / "manifest_sha256.json", sdir)
+            snap_dir = assert_dev_path_contained(sdir / "snapshot", sdir)
+            if mfile.is_file() and not mfile.is_symlink():
                 mdata = json.loads(mfile.read_text(encoding="utf-8"))
                 base_h = mdata.get("baseline_hashes") or {}
                 post_h = mdata.get("post_hashes") or {}
                 for tf in (mdata.get("target_files") or []):
-                    lines.append(f"- **Artifact `{tf}`:** `{base_h.get(tf, 'UNKNOWN')}` -> `{post_h.get(tf, 'UNKNOWN')}`")
-            except Exception:
-                pass
-        bfile = sdir / "patch_bundle.json"
-        if bfile.is_file():
-            try:
+                    exp_post = str(post_h.get(tf, "UNKNOWN"))
+                    snap_file = assert_dev_path_contained(snap_dir / tf, snap_dir)
+                    if snap_file.is_file() and not snap_file.is_symlink():
+                        actual_post = hashlib.sha256(snap_file.read_bytes()).hexdigest()
+                        match_tag = "VERIFIED" if actual_post == exp_post else f"MISMATCH({actual_post[:12]})"
+                    else:
+                        match_tag = "SNAPSHOT_MISSING"
+                    lines.append(f"- **Artifact `{tf}`:** `{base_h.get(tf, 'UNKNOWN')}` -> `{exp_post}` (`{match_tag}`)")
+            else:
+                lines.append("- **Staging Manifest:** `MISSING`")
+
+            bfile = assert_dev_path_contained(sdir / "patch_bundle.json", sdir)
+            if bfile.is_file() and not bfile.is_symlink():
                 te = (json.loads(bfile.read_text(encoding="utf-8")).get("test_execution") or {})
                 if te:
                     lines.append(
                         f"- **AppContainer Test:** `passed={te.get('passed')}`, `mode={te.get('isolation_mode')}`, "
                         f"`targets={te.get('test_targets')}`, `rc={te.get('returncode')}`"
                     )
-            except Exception:
-                pass
-        dfile = sdir / "diff_bundle.patch"
-        if dfile.is_file():
-            try:
-                raw_diff = dfile.read_text(encoding="utf-8", errors="replace")
-                excerpt = sanitize_text(raw_diff[:1800])
-                if len(raw_diff) > 1800:
-                    excerpt += "\n... (truncated)"
-                lines.append(f"\n<details><summary>Bounded Sanitized Staged Diff</summary>\n\n```diff\n{excerpt}\n```\n</details>")
-            except Exception:
-                pass
+
+            dfile = assert_dev_path_contained(sdir / "diff_bundle.patch", sdir)
+            if dfile.is_file() and not dfile.is_symlink():
+                d_sha = hashlib.sha256(dfile.read_bytes()).hexdigest()
+                lines.append(f"- **Diff Bundle SHA-256:** `{d_sha}` (`data/patch_staging/{staging_id}/diff_bundle.patch`)")
+            else:
+                lines.append("- **Diff Bundle SHA-256:** `MISSING`")
+        except Exception as exc:
+            lines.append(f"- **Staging Evidence Error:** `{type(exc).__name__}`")
+
     if not lines:
         return ""
     return "\n#### Automated Stage-Only Review Evidence\n" + "\n".join(lines) + "\n"
@@ -585,7 +606,7 @@ def build_system_verify_receipt(
 - **Model Cost:** `$0.00` (Zero LLM tokens consumed)
 - **Execution Mode:** Deterministic local pytest subprocess
 - **Console Popups:** 0 (Windowless CREATE_NO_WINDOW execution)
-- **Sound Notifications:** `DISABLED (OFF)` (Strict zero-beep compliance)
+- **Sound Notifications:** `INTERVENTION_ONLY` (Audio alert on founder decision; routine status silent)
 - **Production Isolation:** Production `E:\\MILO` is untouched (READ-ONLY)
 
 #### 3. Execution Audit
@@ -753,6 +774,56 @@ def build_canonical_milestone_id(task_id: str, goal_key: str) -> str:
     return f"MS-GH-{head}-{digest}-{tail}"[:79]
 
 
+class BatchAuthorizationRejection(PermissionError):
+    """Raised when a task_id or goal_key is unauthorized/stale; must not poison valid batch tasks."""
+
+
+def _resolve_scoped_task_definition(
+    ws: Path,
+    task_id: str,
+    envelope: Dict[str, Any],
+    goal_key: str,
+) -> Optional[Dict[str, Any]]:
+    """Validate locally founder-authorized scoped_tasks contract and reject remote overrides."""
+    from core.self_dev.patch_pipeline import _validate_relative_target_path
+
+    auth_path = ws / "config" / "remote_pilot_authorization.json"
+    if not auth_path.exists():
+        return None
+    auth_cfg = json.loads(auth_path.read_text(encoding="utf-8"))
+    scoped_map = auth_cfg.get("scoped_tasks")
+    if not isinstance(scoped_map, dict):
+        return None
+    if task_id not in scoped_map:
+        raise BatchAuthorizationRejection(f"Task '{task_id}' not in locally authorized scoped_tasks")
+    spec = scoped_map[task_id]
+    if not isinstance(spec, dict):
+        raise PermissionError(f"Invalid scoped_tasks entry for '{task_id}'")
+
+    for forbidden_override in ("allowed_target_files", "target_files", "test_target", "test_targets", "model"):
+        if forbidden_override in envelope and envelope[forbidden_override] is not None:
+            raise PermissionError(f"Remote envelope cannot override '{forbidden_override}' for scoped task '{task_id}'")
+
+    bound_goal = str(spec.get("goal_key") or "").strip().lower()
+    if not bound_goal or bound_goal != goal_key.strip().lower():
+        raise BatchAuthorizationRejection(f"Scoped task '{task_id}' bound to goal '{bound_goal}', not '{goal_key}'")
+
+    targets = spec.get("allowed_target_files")
+    if not isinstance(targets, list) or not targets:
+        raise PermissionError(f"Scoped task '{task_id}' lacks allowed_target_files")
+    for tf in targets:
+        _validate_relative_target_path(str(tf))
+
+    test_target = str(spec.get("test_target") or "").strip()
+    if not test_target.startswith("tests/") or not (ws / test_target).is_file():
+        raise PermissionError(f"Scoped task '{task_id}' test_target '{test_target}' missing or untrusted")
+
+    if "token_budget" in envelope and int(envelope["token_budget"]) > int(spec.get("token_budget", 15000)):
+        raise PermissionError(f"Remote envelope token_budget exceeds scoped task '{task_id}' limit")
+
+    return spec
+
+
 def reserve_remote_pilot_budget(
     ws: Path,
     *,
@@ -782,7 +853,9 @@ def reserve_remote_pilot_budget(
     if now_utc >= exp_dt.astimezone(timezone.utc):
         raise PermissionError(f"Pilot authorization expired at {auth_cfg['expires_at']}")
 
-    if goal_key not in ALLOWED_DEV_GOAL_TEMPLATES:
+    scoped_map = auth_cfg.get("scoped_tasks")
+    is_scoped = isinstance(scoped_map, dict) and task_id in scoped_map
+    if not is_scoped and goal_key not in ALLOWED_DEV_GOAL_TEMPLATES:
         raise PermissionError(f"Goal '{goal_key}' not in ALLOWED_DEV_GOAL_TEMPLATES")
 
     ws_resolved = Path(ws).resolve()
@@ -1441,7 +1514,7 @@ def build_system_coding_task_receipt(
         timing_line = f"\n- **Execution Timing:** `elapsed={el_s}` (wall-clock), `active={ac_s}` (measured worker steps)"
 
     ws_label, git_head, git_branch = _resolve_receipt_git_identity(ws)
-    evidence_section = _build_staged_review_evidence_section(ws, proposal_id, staging_id)
+    evidence_section = _build_staged_review_evidence_section(ws, proposal_id, staging_id, milestone_id=milestone_id)
     receipt = f"""### 🛠️ MILO Supervisor — Sandboxed AI Coding-Task Receipt
 **Generated:** `{now_utc}` | **Workspace:** `{ws_label}` | **Git Ref:** `{git_head}` (`{git_branch}`) | **Goal:** `{goal_key}`
 
@@ -1464,7 +1537,7 @@ def build_system_coding_task_receipt(
 - **Production Safety:** Production `E:\\MILO` is untouched (READ-ONLY)
 - **Auto-Promotion:** `BLOCKED` (Source files untouched; requires explicit founder review)
 - **Decision Object:** `{attention_item_id}` committed to durable queue (Write-Before-Beep)
-- **Sound Notifications:** `DISABLED (OFF)` (Strict zero-beep compliance)
+- **Sound Notifications:** `INTERVENTION_ONLY` (Audio alert on founder decision; routine status silent)
 
 #### {sec3_num}. Execution Audit
 - **Supervisor Dispatch:** Ingested and orchestrated by independent resident supervisor
@@ -2300,16 +2373,18 @@ class GitHubInboxManager:
             }
 
         if task.task_type in ("dev_goal", "coding_task"):
-            from core.self_dev.goal_intake import ALLOWED_DEV_GOAL_TEMPLATES, build_dev_goal_milestone
+            from core.self_dev.goal_intake import ALLOWED_DEV_GOAL_TEMPLATES, AllowedDevGoalTemplate, build_dev_goal_milestone
             from core.self_dev.supervisor import AutonomousDevSupervisor
 
+            env = task.payload.get("envelope", {})
             goal_key = (
-                task.payload.get("envelope", {}).get("goal_key")
+                env.get("goal_key")
                 or task.payload.get("goal_key")
                 or "memory_mission_clarity"
             ).lower()
 
-            if goal_key not in ALLOWED_DEV_GOAL_TEMPLATES:
+            scoped_spec = _resolve_scoped_task_definition(self.ws, task.task_id, env, goal_key)
+            if scoped_spec is None and goal_key not in ALLOWED_DEV_GOAL_TEMPLATES:
                 body = (
                     f"{receipt_tag}\n"
                     f"### ⚠️ MILO Goal Rejected\n"
@@ -2325,7 +2400,19 @@ class GitHubInboxManager:
                     "comment_id": res.get("id"),
                 }
 
-            template = ALLOWED_DEV_GOAL_TEMPLATES[goal_key]
+            if scoped_spec is not None:
+                template = AllowedDevGoalTemplate(
+                    goal_key=goal_key,
+                    title=str(scoped_spec.get("title") or goal_key),
+                    description=str(scoped_spec.get("description") or scoped_spec.get("title") or goal_key),
+                    allowed_target_files=tuple(scoped_spec["allowed_target_files"]),
+                    required_keywords=(),
+                    model=str(scoped_spec.get("model") or "gemini-4-hydrogen-low"),
+                    token_budget=int(scoped_spec.get("token_budget", 15000)),
+                    preferred_proposal_id=None,
+                )
+            else:
+                template = ALLOWED_DEV_GOAL_TEMPLATES[goal_key]
             ms_id = build_canonical_milestone_id(task.task_id, goal_key)
 
             # Validate baseline, checkout containment, goal scope, and reserve budget
@@ -2348,6 +2435,8 @@ class GitHubInboxManager:
                     goal_key=goal_key,
                     milestone_id=ms_id,
                     approved=True,
+                    scoped_template=(template if scoped_spec is not None else None),
+                    test_target=(str(scoped_spec["test_target"]) if scoped_spec is not None else None),
                 )
                 coord = MiloCoordinator(workspace_root=str(self.ws))
                 sup = AutonomousDevSupervisor(

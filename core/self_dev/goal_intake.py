@@ -564,8 +564,12 @@ def _self_dev_step_script(workspace_root: Path) -> Path:
     return (Path(workspace_root).resolve() / "scripts" / "self_dev_step.py").resolve()
 
 
-def _resolve_template_test_target(template: AllowedDevGoalTemplate) -> str:
+def _resolve_template_test_target(template: AllowedDevGoalTemplate, test_target_override: Optional[str] = None) -> str:
     """Resolve explicit trusted test target for a goal without unrelated fallbacks."""
+    if test_target_override:
+        return str(test_target_override)
+    if getattr(template, "test_target", None):
+        return str(template.test_target)
     if template.goal_key == "site_generation_fashion":
         return "tests/test_site_generation_fashion.py"
     return next(
@@ -582,6 +586,8 @@ def build_dev_goal_milestone(
     milestone_id: Optional[str] = None,
     approved: bool = False,
     force_fresh: bool = False,
+    scoped_template: Optional[AllowedDevGoalTemplate] = None,
+    test_target: Optional[str] = None,
 ) -> MilestoneSpec:
     """
     Construct a bounded, restart-safe 4-step self-development `MilestoneSpec`.
@@ -592,7 +598,10 @@ def build_dev_goal_milestone(
     if not approved:
         raise PermissionError("Explicit founder approval (--approve) is required before queuing a dev goal.")
 
-    template = resolve_allowed_goal(goal_text, goal_key=goal_key)
+    if scoped_template is not None:
+        template = scoped_template
+    else:
+        template = resolve_allowed_goal(goal_text, goal_key=goal_key)
     gate = FounderApprovalGate(workspace_root=str(ws))
     stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
     ms_id = (milestone_id or f"MS-DEVGOAL-{template.goal_key.upper()}-{stamp}").strip()
@@ -676,7 +685,7 @@ def build_dev_goal_milestone(
             "--step",
             "validate-preview",
         ]
-        test_file_target = _resolve_template_test_target(template)
+        test_file_target = _resolve_template_test_target(template, test_target)
         step4_test_cmd = [
             sys.executable,
             step_script,
@@ -773,7 +782,7 @@ def build_dev_goal_milestone(
             "--step",
             "validate-preview",
         ]
-        test_file_target = _resolve_template_test_target(template)
+        test_file_target = _resolve_template_test_target(template, test_target)
         step4_test_cmd = [
             sys.executable,
             step_script,
