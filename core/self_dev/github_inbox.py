@@ -354,6 +354,78 @@ def _atomic_write_json(target: Path, payload: Dict[str, Any]) -> None:
         raise
 
 
+def _resolve_receipt_git_identity(ws: Path) -> Tuple[str, str, str]:
+    """Return actual (workspace_label, git_head, git_branch) for receipt headers."""
+    ws_label = f"dev_workspaces/{ws.name}" if ws.parent.name == "dev_workspaces" else str(ws.name)
+    git_head = "unknown"
+    git_branch = "main"
+    cflags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if sys.platform == "win32" else 0
+    for cmd, attr in (
+        (["git", "rev-parse", "--short", "HEAD"], "head"),
+        (["git", "rev-parse", "--abbrev-ref", "HEAD"], "branch"),
+    ):
+        try:
+            proc = subprocess.run(cmd, cwd=str(ws), capture_output=True, text=True, timeout=3, creationflags=cflags)
+            if proc.returncode == 0 and proc.stdout.strip():
+                if attr == "head":
+                    git_head = proc.stdout.strip()
+                else:
+                    git_branch = proc.stdout.strip()
+        except Exception:
+            pass
+    return ws_label, git_head, git_branch
+
+
+def _build_staged_review_evidence_section(ws: Path, proposal_id: str, staging_id: str) -> str:
+    """Build sanitized, bounded stage-only review evidence (hashes + diff excerpt) for CTO inspection."""
+    import hashlib
+    lines: List[str] = []
+    if proposal_id and proposal_id != "NONE":
+        pfile = ws / "data" / "proposals" / f"{proposal_id}.json"
+        if pfile.is_file():
+            try:
+                p_sha = hashlib.sha256(pfile.read_bytes()).hexdigest()
+                lines.append(f"- **Proposal Bundle SHA-256:** `{p_sha}`")
+            except Exception:
+                pass
+    if staging_id and staging_id != "NONE":
+        sdir = ws / "data" / "patch_staging" / staging_id
+        mfile = sdir / "manifest_sha256.json"
+        if mfile.is_file():
+            try:
+                mdata = json.loads(mfile.read_text(encoding="utf-8"))
+                base_h = mdata.get("baseline_hashes") or {}
+                post_h = mdata.get("post_hashes") or {}
+                for tf in (mdata.get("target_files") or []):
+                    lines.append(f"- **Artifact `{tf}`:** `{base_h.get(tf, 'UNKNOWN')}` -> `{post_h.get(tf, 'UNKNOWN')}`")
+            except Exception:
+                pass
+        bfile = sdir / "patch_bundle.json"
+        if bfile.is_file():
+            try:
+                te = (json.loads(bfile.read_text(encoding="utf-8")).get("test_execution") or {})
+                if te:
+                    lines.append(
+                        f"- **AppContainer Test:** `passed={te.get('passed')}`, `mode={te.get('isolation_mode')}`, "
+                        f"`targets={te.get('test_targets')}`, `rc={te.get('returncode')}`"
+                    )
+            except Exception:
+                pass
+        dfile = sdir / "diff_bundle.patch"
+        if dfile.is_file():
+            try:
+                raw_diff = dfile.read_text(encoding="utf-8", errors="replace")
+                excerpt = sanitize_text(raw_diff[:1800])
+                if len(raw_diff) > 1800:
+                    excerpt += "\n... (truncated)"
+                lines.append(f"\n<details><summary>Bounded Sanitized Staged Diff</summary>\n\n```diff\n{excerpt}\n```\n</details>")
+            except Exception:
+                pass
+    if not lines:
+        return ""
+    return "\n#### Automated Stage-Only Review Evidence\n" + "\n".join(lines) + "\n"
+
+
 def build_system_status_receipt(workspace_root: Path) -> str:
     """Generate a clean, sanitized system status receipt in Markdown format."""
     ws = resolve_workspace_root(workspace_root)
@@ -402,28 +474,12 @@ def build_system_status_receipt(workspace_root: Path) -> str:
             except Exception:
                 pass
 
-    # Git info
-    git_head = "unknown"
-    git_branch = "main"
-    try:
-        cflags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if sys.platform == "win32" else 0
-        proc = subprocess.run(
-            ["git", "rev-parse", "--short", "HEAD"],
-            cwd=str(ws),
-            capture_output=True,
-            text=True,
-            timeout=3,
-            creationflags=cflags,
-        )
-        if proc.returncode == 0:
-            git_head = proc.stdout.strip()
-    except Exception:
-        pass
+    ws_label, git_head, git_branch = _resolve_receipt_git_identity(ws)
 
     proposals_section = "\n".join(f"- {p}" for p in pending_proposals[:5]) if pending_proposals else "- None"
 
     report = f"""### 🛰️ MILO Supervisor — System Status Receipt
-**Generated:** `{now_utc}` | **Workspace:** `dev_workspaces/dev_M2_6` | **Git Ref:** `{git_head}` (`{git_branch}`)
+**Generated:** `{now_utc}` | **Workspace:** `{ws_label}` | **Git Ref:** `{git_head}` (`{git_branch}`)
 
 #### 1. Resident Background Services
 - **Autonomous Resident Supervisor:** `{"RUNNING (PID " + str(sup_pid) + ", State: " + str(sup_mode) + ")" if sup_running else "STOPPED"}`
@@ -1384,8 +1440,10 @@ def build_system_coding_task_receipt(
         ac_s = f"{rep_active}s" if rep_active is not None else "unavailable"
         timing_line = f"\n- **Execution Timing:** `elapsed={el_s}` (wall-clock), `active={ac_s}` (measured worker steps)"
 
+    ws_label, git_head, git_branch = _resolve_receipt_git_identity(ws)
+    evidence_section = _build_staged_review_evidence_section(ws, proposal_id, staging_id)
     receipt = f"""### 🛠️ MILO Supervisor — Sandboxed AI Coding-Task Receipt
-**Generated:** `{now_utc}` | **Workspace:** `dev_workspaces/dev_M2_6` | **Goal:** `{goal_key}`
+**Generated:** `{now_utc}` | **Workspace:** `{ws_label}` | **Git Ref:** `{git_head}` (`{git_branch}`) | **Goal:** `{goal_key}`
 
 #### 1. Sandbox & Verification Outcome
 - **Milestone ID:** `{milestone_id}`
@@ -1411,7 +1469,7 @@ def build_system_coding_task_receipt(
 #### {sec3_num}. Execution Audit
 - **Supervisor Dispatch:** Ingested and orchestrated by independent resident supervisor
 {proof_line}
-"""
+{evidence_section}"""
     return sanitize_text(receipt)
 
 
