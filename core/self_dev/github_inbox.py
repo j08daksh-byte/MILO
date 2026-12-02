@@ -778,50 +778,151 @@ class BatchAuthorizationRejection(PermissionError):
     """Raised when a task_id or goal_key is unauthorized/stale; must not poison valid batch tasks."""
 
 
+def resolve_authorized_scoped_task(
+    ws: Path,
+    *,
+    milestone_id: Optional[str] = None,
+    task_id: Optional[str] = None,
+    goal_key: Optional[str] = None,
+    envelope: Optional[Dict[str, Any]] = None,
+) -> Optional[Dict[str, Any]]:
+    """
+    Shared fail-closed resolver for locally founder-authorized scoped_tasks.
+    Returns None ONLY when `scoped_tasks` is absent from config/remote_pilot_authorization.json.
+    Fail-closed on malformed maps, expiry, baseline mismatch, test overlap/escape, or remote overrides.
+    """
+    import hashlib
+    from core.self_dev.dev_activation import DevActivationWorkflow
+    from core.self_dev.patch_pipeline import _validate_relative_target_path, assert_dev_path_contained
+
+    auth_path = ws / "config" / "remote_pilot_authorization.json"
+    if not auth_path.exists():
+        return None
+    try:
+        auth_cfg = json.loads(auth_path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        raise PermissionError("Unreadable config/remote_pilot_authorization.json") from exc
+    if not isinstance(auth_cfg, dict) or "scoped_tasks" not in auth_cfg:
+        return None
+
+    exp_raw = auth_cfg.get("expires_at")
+    if not exp_raw:
+        raise PermissionError("Scoped authorization missing expires_at")
+    if datetime.now(timezone.utc) >= datetime.fromisoformat(str(exp_raw)).astimezone(timezone.utc):
+        raise PermissionError(f"Scoped authorization expired at {exp_raw}")
+
+    exp_commit = auth_cfg.get("authorized_commit_sha")
+    exp_tree = auth_cfg.get("authorized_tree_sha")
+    if exp_commit or exp_tree:
+        wf_res = DevActivationWorkflow(workspace_root=Path(ws).resolve()).validate_git_native_baseline(
+            expected_commit_sha=exp_commit,
+            expected_tree_sha=exp_tree,
+            expected_rollback_commit_sha=auth_cfg.get("authorized_rollback_commit_sha"),
+            rollback_ref=auth_cfg.get("authorized_rollback_ref"),
+            require_clean_worktree=True,
+            require_dependency_closure=True,
+        ).to_dict()
+        if not wf_res.get("is_valid") or not wf_res.get("rollback_baseline_verified"):
+            raise PermissionError("Scoped baseline integrity validation failed")
+
+    scoped_map = auth_cfg.get("scoped_tasks")
+    if not isinstance(scoped_map, dict) or not scoped_map:
+        raise PermissionError("Malformed or empty scoped_tasks authorization map")
+
+    matched_tid: Optional[str] = None
+    matched_spec: Optional[Dict[str, Any]] = None
+    for tid, spec in scoped_map.items():
+        if not isinstance(tid, str) or not tid.strip() or not isinstance(spec, dict):
+            raise PermissionError("Malformed entry in scoped_tasks authorization map")
+        sg = str(spec.get("goal_key") or "").strip().lower()
+        canonical_ms = build_canonical_milestone_id(tid.strip(), sg) if sg else ""
+        if task_id is not None and tid.strip() == task_id.strip():
+            matched_tid = tid.strip()
+            matched_spec = spec
+            break
+        if task_id is None and milestone_id is not None and canonical_ms == milestone_id.strip():
+            matched_tid = tid.strip()
+            matched_spec = spec
+            break
+
+    if matched_tid is None or matched_spec is None:
+        raise BatchAuthorizationRejection("Task/milestone not present in authorized scoped_tasks")
+
+    bound_goal = str(matched_spec.get("goal_key") or "").strip().lower()
+    if not bound_goal:
+        raise PermissionError(f"Scoped task '{matched_tid}' missing goal_key")
+    if goal_key is not None and bound_goal != goal_key.strip().lower():
+        raise BatchAuthorizationRejection(
+            f"Scoped task '{matched_tid}' bound to goal '{bound_goal}', not '{goal_key}'"
+        )
+
+    canonical_ms = build_canonical_milestone_id(matched_tid, bound_goal)
+    if milestone_id is not None and milestone_id.strip() != canonical_ms:
+        raise PermissionError(f"Non-canonical milestone_id '{milestone_id}' != '{canonical_ms}'")
+
+    env = envelope or {}
+    for forbidden_override in ("allowed_target_files", "target_files", "test_target", "test_targets", "model"):
+        if forbidden_override in env and env[forbidden_override] is not None:
+            raise PermissionError(f"Remote envelope cannot override '{forbidden_override}' for scoped task '{matched_tid}'")
+
+    raw_targets = matched_spec.get("allowed_target_files")
+    if not isinstance(raw_targets, list) or not raw_targets:
+        raise PermissionError(f"Scoped task '{matched_tid}' lacks allowed_target_files")
+    norm_targets = [_validate_relative_target_path(str(tf)) for tf in raw_targets]
+
+    raw_test = str(matched_spec.get("test_target") or "").strip()
+    norm_test = _validate_relative_target_path(raw_test)
+    if not norm_test.startswith("tests/") or norm_test in norm_targets:
+        raise PermissionError(f"Scoped task '{matched_tid}' test_target '{raw_test}' invalid or overlaps writable targets")
+    test_path = assert_dev_path_contained(Path(ws) / norm_test, Path(ws) / "tests")
+    if not test_path.is_file() or test_path.is_symlink():
+        raise PermissionError(f"Scoped task '{matched_tid}' test_target '{norm_test}' missing or symlink")
+
+    model_name = str(matched_spec.get("model") or "gemini-4-hydrogen-low").strip()
+    if model_name != "gemini-4-hydrogen-low":
+        raise PermissionError(f"Scoped task '{matched_tid}' unauthorized model '{model_name}'")
+
+    token_budget = int(matched_spec.get("token_budget", 15000))
+    if token_budget < 1 or token_budget > 15000:
+        raise PermissionError(f"Scoped task '{matched_tid}' invalid token_budget {token_budget}")
+    if "token_budget" in env and int(env["token_budget"]) > token_budget:
+        raise PermissionError(f"Remote envelope token_budget exceeds scoped task '{matched_tid}' limit")
+
+    digest_payload = {
+        "authorization_id": str(auth_cfg.get("authorization_id") or ""),
+        "task_id": matched_tid,
+        "milestone_id": canonical_ms,
+        "goal_key": bound_goal,
+        "allowed_target_files": norm_targets,
+        "test_target": norm_test,
+        "model": model_name,
+        "token_budget": token_budget,
+        "authorized_commit_sha": exp_commit or "",
+        "authorized_tree_sha": exp_tree or "",
+        "authorized_rollback_commit_sha": str(auth_cfg.get("authorized_rollback_commit_sha") or ""),
+    }
+    scope_digest = hashlib.sha256(json.dumps(digest_payload, sort_keys=True).encode("utf-8")).hexdigest()
+    return {
+        **digest_payload,
+        "title": str(matched_spec.get("title") or bound_goal),
+        "description": str(matched_spec.get("description") or matched_spec.get("title") or bound_goal),
+        "canonical_proposal_id": f"PROP-{canonical_ms}",
+        "canonical_staging_id": f"STAGE-{canonical_ms}",
+        "scope_digest": scope_digest,
+    }
+
+
 def _resolve_scoped_task_definition(
     ws: Path,
     task_id: str,
     envelope: Dict[str, Any],
     goal_key: str,
 ) -> Optional[Dict[str, Any]]:
-    """Validate locally founder-authorized scoped_tasks contract and reject remote overrides."""
-    from core.self_dev.patch_pipeline import _validate_relative_target_path
-
-    auth_path = ws / "config" / "remote_pilot_authorization.json"
-    if not auth_path.exists():
+    """Backwards-compatible wrapper around shared fail-closed scoped task resolver."""
+    res = resolve_authorized_scoped_task(ws, task_id=task_id, goal_key=goal_key, envelope=envelope)
+    if res is None:
         return None
-    auth_cfg = json.loads(auth_path.read_text(encoding="utf-8"))
-    scoped_map = auth_cfg.get("scoped_tasks")
-    if not isinstance(scoped_map, dict):
-        return None
-    if task_id not in scoped_map:
-        raise BatchAuthorizationRejection(f"Task '{task_id}' not in locally authorized scoped_tasks")
-    spec = scoped_map[task_id]
-    if not isinstance(spec, dict):
-        raise PermissionError(f"Invalid scoped_tasks entry for '{task_id}'")
-
-    for forbidden_override in ("allowed_target_files", "target_files", "test_target", "test_targets", "model"):
-        if forbidden_override in envelope and envelope[forbidden_override] is not None:
-            raise PermissionError(f"Remote envelope cannot override '{forbidden_override}' for scoped task '{task_id}'")
-
-    bound_goal = str(spec.get("goal_key") or "").strip().lower()
-    if not bound_goal or bound_goal != goal_key.strip().lower():
-        raise BatchAuthorizationRejection(f"Scoped task '{task_id}' bound to goal '{bound_goal}', not '{goal_key}'")
-
-    targets = spec.get("allowed_target_files")
-    if not isinstance(targets, list) or not targets:
-        raise PermissionError(f"Scoped task '{task_id}' lacks allowed_target_files")
-    for tf in targets:
-        _validate_relative_target_path(str(tf))
-
-    test_target = str(spec.get("test_target") or "").strip()
-    if not test_target.startswith("tests/") or not (ws / test_target).is_file() or test_target in [str(t) for t in targets]:
-        raise PermissionError(f"Scoped task '{task_id}' test_target '{test_target}' missing, untrusted, or overlaps writable targets")
-
-    if "token_budget" in envelope and int(envelope["token_budget"]) > int(spec.get("token_budget", 15000)):
-        raise PermissionError(f"Remote envelope token_budget exceeds scoped task '{task_id}' limit")
-
-    return spec
+    return {**res, "goal_key": res["goal_key"], "allowed_target_files": res["allowed_target_files"]}
 
 
 def reserve_remote_pilot_budget(

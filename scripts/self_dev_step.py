@@ -195,46 +195,63 @@ def _extract_and_submit_proposal_from_receipt(
     return saved
 
 
-def _resolve_worker_template(ws: Path, milestone_id: str, goal_key: str) -> AllowedDevGoalTemplate:
-    """Resolve template from ALLOWED_DEV_GOAL_TEMPLATES or locally authorized scoped_tasks."""
-    if goal_key in ALLOWED_DEV_GOAL_TEMPLATES:
-        return ALLOWED_DEV_GOAL_TEMPLATES[goal_key]
-    auth_path = ws / "config" / "remote_pilot_authorization.json"
-    if not auth_path.exists():
-        raise ValueError(f"Unsupported goal_key '{goal_key}'.")
-    auth_cfg = json.loads(auth_path.read_text(encoding="utf-8"))
-    exp_raw = auth_cfg.get("expires_at")
-    if not exp_raw or datetime.now(timezone.utc) >= datetime.fromisoformat(str(exp_raw)).astimezone(timezone.utc):
-        raise PermissionError("Scoped authorization expired or missing expires_at.")
-    scoped_map = auth_cfg.get("scoped_tasks")
-    if not isinstance(scoped_map, dict):
-        raise ValueError(f"Unsupported goal_key '{goal_key}'.")
-    from core.self_dev.github_inbox import build_canonical_milestone_id
+def _resolve_worker_template(
+    ws: Path, milestone_id: str, goal_key: str
+) -> Tuple[AllowedDevGoalTemplate, Optional[Dict[str, Any]]]:
+    """Consult shared scoped_tasks authorization BEFORE legacy templates; fail-closed on invalid scope."""
+    from core.self_dev.github_inbox import resolve_authorized_scoped_task
     from core.self_dev.goal_intake import AllowedDevGoalTemplate
+
+    scope_meta = resolve_authorized_scoped_task(ws, milestone_id=milestone_id, goal_key=goal_key)
+    if scope_meta is not None:
+        tpl = AllowedDevGoalTemplate(
+            goal_key=scope_meta["goal_key"],
+            title=scope_meta["title"],
+            description=scope_meta["description"],
+            allowed_target_files=tuple(scope_meta["allowed_target_files"]),
+            required_keywords=(),
+            model=scope_meta["model"],
+            token_budget=scope_meta["token_budget"],
+            preferred_proposal_id=None,
+        )
+        return tpl, scope_meta
+
+    if goal_key not in ALLOWED_DEV_GOAL_TEMPLATES:
+        raise ValueError(f"Unsupported goal_key '{goal_key}'.")
+    return ALLOWED_DEV_GOAL_TEMPLATES[goal_key], None
+
+
+def _verify_scoped_proposal_file(ws: Path, pid: str, scope_meta: Dict[str, Any]) -> None:
     from core.self_dev.patch_pipeline import _validate_relative_target_path
-    for tid, spec in scoped_map.items():
-        if not isinstance(spec, dict):
-            continue
-        sg = str(spec.get("goal_key") or "").strip().lower()
-        if sg == goal_key.strip().lower() and build_canonical_milestone_id(str(tid), sg) == milestone_id:
-            targets = spec.get("allowed_target_files")
-            test_target = str(spec.get("test_target") or "").strip()
-            if not isinstance(targets, list) or not targets:
-                raise PermissionError(f"Scoped task '{tid}' lacks allowed_target_files.")
-            norm_targets = [_validate_relative_target_path(str(t)) for t in targets]
-            if not test_target.startswith("tests/") or not (ws / test_target).is_file() or test_target in norm_targets:
-                raise PermissionError(f"Scoped task '{tid}' test_target '{test_target}' invalid or overlaps writable targets.")
-            return AllowedDevGoalTemplate(
-                goal_key=sg,
-                title=str(spec.get("title") or sg),
-                description=str(spec.get("description") or sg),
-                allowed_target_files=tuple(norm_targets),
-                required_keywords=(),
-                model=str(spec.get("model") or "gemini-4-hydrogen-low"),
-                token_budget=int(spec.get("token_budget", 15000)),
-                preferred_proposal_id=None,
-            )
-    raise PermissionError(f"Goal '{goal_key}' / milestone '{milestone_id}' not authorized in scoped_tasks.")
+    pfile = assert_dev_path_contained(ws / "data" / "proposals" / f"{pid}.json", ws)
+    if not pfile.is_file():
+        return
+    pdata = json.loads(pfile.read_text(encoding="utf-8"))
+    if pdata.get("proposal_id") != scope_meta["canonical_proposal_id"]:
+        raise PermissionError(f"Proposal ID mismatch '{pdata.get('proposal_id')}' != '{scope_meta['canonical_proposal_id']}'")
+    allowed_set = set(scope_meta["allowed_target_files"])
+    tfiles = [_validate_relative_target_path(str(t)) for t in (pdata.get("target_files") or [])]
+    diffs = {_validate_relative_target_path(str(k)) for k in (pdata.get("diffs") or {}).keys()}
+    if not tfiles or not set(tfiles).issubset(allowed_set) or diffs != set(tfiles):
+        raise PermissionError(f"Proposal '{pid}' target set {tfiles} / diffs {sorted(diffs)} violates scoped allowlist {sorted(allowed_set)}")
+
+
+def _assert_scoped_cache_valid(
+    cached: Dict[str, Any],
+    scope_meta: Optional[Dict[str, Any]],
+    *,
+    milestone_id: str,
+    sid: str = "",
+    label: str = "cache",
+) -> None:
+    if scope_meta is None:
+        return
+    if cached.get("milestone_id") != milestone_id or cached.get("scope_digest") != scope_meta["scope_digest"]:
+        raise PermissionError(f"Scoped {label} invalidated by scope_digest or milestone_id mismatch")
+    if sid and cached.get("staging_id") and cached.get("staging_id") != sid:
+        raise PermissionError(f"Scoped {label} staging_id mismatch '{cached.get('staging_id')}' != '{sid}'")
+    if cached.get("proposal_id") and cached.get("proposal_id") != scope_meta["canonical_proposal_id"]:
+        raise PermissionError(f"Scoped {label} proposal_id mismatch '{cached.get('proposal_id')}' != '{scope_meta['canonical_proposal_id']}'")
 
 
 def run_step(
@@ -251,16 +268,29 @@ def run_step(
 ) -> Dict[str, Any]:
     if is_production_root(ws):
         raise PermissionError(f"Refusing self_dev_step execution against READ-ONLY production root '{ws}'.")
-    template = _resolve_worker_template(ws, milestone_id, goal_key)
+    template, scope_meta = _resolve_worker_template(ws, milestone_id, goal_key)
     run_dir = assert_dev_path_contained(ws / "data" / "self_dev_runs" / milestone_id, ws)
     run_dir.mkdir(parents=True, exist_ok=True)
     sid = staging_id or f"STAGE-{milestone_id}"
     test_list = [t.strip() for t in str(test_targets or "").split(",") if t.strip()] or None
 
+    if scope_meta is not None:
+        if step in ("bounded-repair", "promote-staged") or repair_json:
+            raise PermissionError(f"Route '{step}' / repair_json blocked for scoped stage-only task '{milestone_id}'.")
+        if proposal_id and proposal_id != scope_meta["canonical_proposal_id"]:
+            raise PermissionError(f"Non-canonical proposal_id '{proposal_id}' != '{scope_meta['canonical_proposal_id']}'.")
+        if staging_id and staging_id != scope_meta["canonical_staging_id"]:
+            raise PermissionError(f"Non-canonical staging_id '{staging_id}' != '{scope_meta['canonical_staging_id']}'.")
+        sid = scope_meta["canonical_staging_id"]
+        if test_list is not None and test_list != [scope_meta["test_target"]]:
+            raise PermissionError(f"Unapproved test_targets override {test_list} != [{scope_meta['test_target']}].")
+        test_list = [scope_meta["test_target"]]
+
     if step == "context":
         out_path = assert_dev_path_contained(run_dir / "context_and_proposal.json", ws)
         if out_path.exists():
             cached = json.loads(out_path.read_text(encoding="utf-8"))
+            _assert_scoped_cache_valid(cached, scope_meta, milestone_id=milestone_id, label="context")
             cached["reused_cached_step"] = True
             return cached
 
@@ -308,6 +338,7 @@ def run_step(
             "retrieved_context_count": packaged.get("included_count", 0),
             "reused_proposal_id": reusable.proposal_id if reusable else None,
             "reused_proposal_status": reusable.status.value if reusable else None,
+            "scope_digest": scope_meta["scope_digest"] if scope_meta else None,
             "total_tokens": 0,
             "usage_source": "zero_model",
             "completed_at": datetime.now(timezone.utc).isoformat(),
@@ -319,10 +350,13 @@ def run_step(
         out_path = assert_dev_path_contained(run_dir / "proposal_recovery.json", ws)
         if out_path.exists():
             cached = json.loads(out_path.read_text(encoding="utf-8"))
+            _assert_scoped_cache_valid(cached, scope_meta, milestone_id=milestone_id, label="recover-proposal")
             cached["reused_cached_step"] = True
             return cached
 
         gate = FounderApprovalGate(workspace_root=str(ws))
+        if scope_meta is not None:
+            _verify_scoped_proposal_file(ws, scope_meta["canonical_proposal_id"], scope_meta)
         reusable = find_reusable_proposal(
             gate=gate,
             allowed_targets=template.allowed_target_files,
@@ -352,12 +386,13 @@ def run_step(
         bundle_path = assert_dev_path_contained(preview_dir / "preview_bundle.json", ws)
         if bundle_path.exists():
             cached = json.loads(bundle_path.read_text(encoding="utf-8"))
+            _assert_scoped_cache_valid(cached, scope_meta, milestone_id=milestone_id, label="validate-preview")
             cached["status"] = "SUCCESS"
             cached["reused_cached_step"] = True
             return cached
 
         gate = FounderApprovalGate(workspace_root=str(ws))
-        pid = proposal_id
+        pid = proposal_id or (scope_meta["canonical_proposal_id"] if scope_meta else "")
         if pid:
             pfile = gate.proposals_dir / f"{pid}.json"
             if not pfile.exists():
@@ -386,6 +421,8 @@ def run_step(
             else:
                 pid = found.proposal_id
 
+        if scope_meta is not None:
+            _verify_scoped_proposal_file(ws, pid, scope_meta)
         pipeline = IsolatedPatchPipeline(workspace_root=str(ws))
         preview = pipeline.preview_proposal(
             pid,
@@ -396,20 +433,39 @@ def run_step(
         preview["status"] = "SUCCESS"
         preview["step"] = "validate-preview"
         preview["milestone_id"] = milestone_id
+        if scope_meta is not None:
+            preview["scope_digest"] = scope_meta["scope_digest"]
+            _atomic_write_json(bundle_path, preview)
         return preview
 
     if step == "isolated-stage-test":
         report_path = assert_dev_path_contained(run_dir / "stage_test_report.json", ws)
         if report_path.exists():
             cached = json.loads(report_path.read_text(encoding="utf-8"))
+            _assert_scoped_cache_valid(cached, scope_meta, milestone_id=milestone_id, sid=sid, label="isolated-stage-test")
             if cached.get("status") == "SUCCESS":
+                if scope_meta is not None:
+                    cached_te = cached.get("test_execution") or {}
+                    if cached_te.get("test_targets") != [scope_meta["test_target"]]:
+                        raise PermissionError("Scoped cached stage report test_targets mismatch")
+                    _verify_scoped_proposal_file(ws, cached.get("proposal_id", ""), scope_meta)
                 cached["reused_cached_step"] = True
                 return cached
 
-        pid = _load_proposal_id(ws, goal_key, proposal_id)
+        pid = scope_meta["canonical_proposal_id"] if scope_meta is not None else _load_proposal_id(ws, goal_key, proposal_id)
+        if scope_meta is not None:
+            _verify_scoped_proposal_file(ws, pid, scope_meta)
         pipeline = IsolatedPatchPipeline(workspace_root=str(ws))
         bundle_file = pipeline.staging_base / sid / "patch_bundle.json"
         if bundle_file.exists():
+            if scope_meta is not None:
+                bdata = json.loads(bundle_file.read_text(encoding="utf-8"))
+                mfile = pipeline.staging_base / sid / "manifest_sha256.json"
+                if bdata.get("proposal_id") != pid or not mfile.is_file():
+                    raise PermissionError("Existing staged bundle fails scoped proposal/manifest verification")
+                mdata = json.loads(mfile.read_text(encoding="utf-8"))
+                if not set(mdata.get("target_files") or []).issubset(set(scope_meta["allowed_target_files"])):
+                    raise PermissionError("Existing staged manifest target_files exceed scoped allowlist")
             staged = pipeline.execute_isolated_tests(sid, test_targets=test_list)
         else:
             staged = pipeline.stage_proposal(
@@ -419,6 +475,7 @@ def run_step(
                 run_isolated_tests=True,
                 test_targets=test_list,
                 allow_new_files=True,
+                allowed_targets=(list(template.allowed_target_files) if scope_meta is not None else None),
             )
 
         passed = bool(staged.test_execution.get("passed")) and bool(staged.trusted_source_untouched)
@@ -480,6 +537,7 @@ def run_step(
             "milestone_id": milestone_id,
             "staging_id": sid,
             "proposal_id": pid,
+            "scope_digest": scope_meta["scope_digest"] if scope_meta else None,
             "dry_run_fixture": staged.dry_run_fixture,
             "bundle_path": staged.bundle_path,
             "snapshot_root": staged.snapshot_root,
@@ -566,6 +624,7 @@ def run_step(
         ev_path = assert_dev_path_contained(run_dir / "evidence_verified.json", ws)
         if ev_path.exists():
             cached = json.loads(ev_path.read_text(encoding="utf-8"))
+            _assert_scoped_cache_valid(cached, scope_meta, milestone_id=milestone_id, sid=sid, label="verify-sandbox-evidence")
             cached["reused_cached_step"] = True
             return cached
 
@@ -592,6 +651,7 @@ def run_step(
             "milestone_id": milestone_id,
             "staging_id": sid,
             "proposal_id": bundle.get("proposal_id"),
+            "scope_digest": scope_meta["scope_digest"] if scope_meta else None,
             "isolation_mode": te.get("isolation_mode"),
             "acl_revoked": te.get("acl_revoked"),
             "trusted_source_untouched": bundle.get("trusted_source_untouched"),

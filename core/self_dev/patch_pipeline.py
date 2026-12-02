@@ -657,6 +657,7 @@ class IsolatedPatchPipeline:
         proposal: SelfDevProposal,
         *,
         dry_run_fixture: bool = False,
+        allowed_targets: Optional[List[str]] = None,
     ) -> List[str]:
         if not SAFE_ID_RE.match(str(proposal.proposal_id or "")):
             raise PatchValidationError(f"Unsafe proposal_id '{proposal.proposal_id}'.")
@@ -666,8 +667,11 @@ class IsolatedPatchPipeline:
             raise PatchValidationError(f"Proposal '{proposal.proposal_id}' declares zero target_files.")
 
         validated_targets: List[str] = []
+        allowed_set = {_validate_relative_target_path(t) for t in allowed_targets} if allowed_targets is not None else None
         for rel in proposal.target_files:
             norm_rel = _validate_relative_target_path(rel)
+            if allowed_set is not None and norm_rel not in allowed_set:
+                raise PatchValidationError(f"Target path '{norm_rel}' outside scoped allowed_targets {sorted(allowed_set)}.")
             if norm_rel not in validated_targets:
                 validated_targets.append(norm_rel)
 
@@ -831,6 +835,7 @@ class IsolatedPatchPipeline:
         memory_limit_mb: int = 512,
         cpu_cap_percent: int = 50,
         allow_new_files: bool = False,
+        allowed_targets: Optional[List[str]] = None,
     ) -> PatchStagingResult:
         """
         Run the isolated patch preparation, static verification, and optional
@@ -844,7 +849,11 @@ class IsolatedPatchPipeline:
         else:
             proposal = proposal_or_id
 
-        validated_targets = self._validate_proposal_for_staging(proposal, dry_run_fixture=dry_run_fixture)
+        validated_targets = self._validate_proposal_for_staging(
+            proposal,
+            dry_run_fixture=dry_run_fixture,
+            allowed_targets=allowed_targets,
+        )
         sid = staging_id or f"STAGE-{proposal.proposal_id}"
         if not SAFE_ID_RE.match(sid):
             raise PatchValidationError(f"Unsafe staging_id '{sid}'.")
