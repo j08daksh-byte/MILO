@@ -815,8 +815,8 @@ def _resolve_scoped_task_definition(
         _validate_relative_target_path(str(tf))
 
     test_target = str(spec.get("test_target") or "").strip()
-    if not test_target.startswith("tests/") or not (ws / test_target).is_file():
-        raise PermissionError(f"Scoped task '{task_id}' test_target '{test_target}' missing or untrusted")
+    if not test_target.startswith("tests/") or not (ws / test_target).is_file() or test_target in [str(t) for t in targets]:
+        raise PermissionError(f"Scoped task '{task_id}' test_target '{test_target}' missing, untrusted, or overlaps writable targets")
 
     if "token_budget" in envelope and int(envelope["token_budget"]) > int(spec.get("token_budget", 15000)):
         raise PermissionError(f"Remote envelope token_budget exceeds scoped task '{task_id}' limit")
@@ -1532,7 +1532,7 @@ def build_system_coding_task_receipt(
 - **Generation Type:** `{gen_type}`
 - **Model Spending:** `$0.00` (Free subscription baseline preserved)
 - **Model Calls:** `{model_calls}` (Within preauthorized budget <= 1 call)
-- **Tokens Consumed:** `{tokens_consumed} tokens` (Within budget <= 15,000 tokens)
+- **Tokens Consumed:** `{tokens_consumed} tokens` ({"Within soft target <= 15,000 tokens" if isinstance(tokens_consumed, int) and tokens_consumed <= 15000 else "Over 15,000 soft target" if isinstance(tokens_consumed, int) else "Usage recorded in sealed receipt"})
 - **Trusted Dev Source Untouched:** `YES` (`founder_approved: false`)
 - **Production Safety:** Production `E:\\MILO` is untouched (READ-ONLY)
 - **Auto-Promotion:** `BLOCKED` (Source files untouched; requires explicit founder review)

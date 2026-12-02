@@ -195,6 +195,48 @@ def _extract_and_submit_proposal_from_receipt(
     return saved
 
 
+def _resolve_worker_template(ws: Path, milestone_id: str, goal_key: str) -> AllowedDevGoalTemplate:
+    """Resolve template from ALLOWED_DEV_GOAL_TEMPLATES or locally authorized scoped_tasks."""
+    if goal_key in ALLOWED_DEV_GOAL_TEMPLATES:
+        return ALLOWED_DEV_GOAL_TEMPLATES[goal_key]
+    auth_path = ws / "config" / "remote_pilot_authorization.json"
+    if not auth_path.exists():
+        raise ValueError(f"Unsupported goal_key '{goal_key}'.")
+    auth_cfg = json.loads(auth_path.read_text(encoding="utf-8"))
+    exp_raw = auth_cfg.get("expires_at")
+    if not exp_raw or datetime.now(timezone.utc) >= datetime.fromisoformat(str(exp_raw)).astimezone(timezone.utc):
+        raise PermissionError("Scoped authorization expired or missing expires_at.")
+    scoped_map = auth_cfg.get("scoped_tasks")
+    if not isinstance(scoped_map, dict):
+        raise ValueError(f"Unsupported goal_key '{goal_key}'.")
+    from core.self_dev.github_inbox import build_canonical_milestone_id
+    from core.self_dev.goal_intake import AllowedDevGoalTemplate
+    from core.self_dev.patch_pipeline import _validate_relative_target_path
+    for tid, spec in scoped_map.items():
+        if not isinstance(spec, dict):
+            continue
+        sg = str(spec.get("goal_key") or "").strip().lower()
+        if sg == goal_key.strip().lower() and build_canonical_milestone_id(str(tid), sg) == milestone_id:
+            targets = spec.get("allowed_target_files")
+            test_target = str(spec.get("test_target") or "").strip()
+            if not isinstance(targets, list) or not targets:
+                raise PermissionError(f"Scoped task '{tid}' lacks allowed_target_files.")
+            norm_targets = [_validate_relative_target_path(str(t)) for t in targets]
+            if not test_target.startswith("tests/") or not (ws / test_target).is_file() or test_target in norm_targets:
+                raise PermissionError(f"Scoped task '{tid}' test_target '{test_target}' invalid or overlaps writable targets.")
+            return AllowedDevGoalTemplate(
+                goal_key=sg,
+                title=str(spec.get("title") or sg),
+                description=str(spec.get("description") or sg),
+                allowed_target_files=tuple(norm_targets),
+                required_keywords=(),
+                model=str(spec.get("model") or "gemini-4-hydrogen-low"),
+                token_budget=int(spec.get("token_budget", 15000)),
+                preferred_proposal_id=None,
+            )
+    raise PermissionError(f"Goal '{goal_key}' / milestone '{milestone_id}' not authorized in scoped_tasks.")
+
+
 def run_step(
     ws: Path,
     milestone_id: str,
@@ -209,10 +251,7 @@ def run_step(
 ) -> Dict[str, Any]:
     if is_production_root(ws):
         raise PermissionError(f"Refusing self_dev_step execution against READ-ONLY production root '{ws}'.")
-    if goal_key not in ALLOWED_DEV_GOAL_TEMPLATES:
-        raise ValueError(f"Unsupported goal_key '{goal_key}'.")
-
-    template = ALLOWED_DEV_GOAL_TEMPLATES[goal_key]
+    template = _resolve_worker_template(ws, milestone_id, goal_key)
     run_dir = assert_dev_path_contained(ws / "data" / "self_dev_runs" / milestone_id, ws)
     run_dir.mkdir(parents=True, exist_ok=True)
     sid = staging_id or f"STAGE-{milestone_id}"
