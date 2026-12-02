@@ -1,0 +1,170 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="description" content="AURELIA — Haute Couture, Architectural Tailoring, and Timeless Luxury.">
+  <title>AURELIA | Maison de Couture</title>
+  <link rel="stylesheet" href="styles.css">
+  <script src="app.js" defer></script>
+</head>
+<body>
+  <a href="#main-content" class="skip-link">Skip to main content</a>
+
+  <header class="site-header">
+    <div class="container header-inner">
+      <a href="#hero" class="brand-logo" aria-label="AURELIA Home">AURELIA</a>
+      <button
+        type="button"
+        class="nav-toggle"
+        aria-expanded="false"
+        aria-controls="primary-navigation"
+        aria-label="Toggle navigation menu">
+        <span class="nav-toggle-bar"></span>
+        <span class="nav-toggle-bar"></span>
+        <span class="nav-toggle-bar"></span>
+      </button>
+      <nav id="primary-navigation" class="primary-nav" aria-label="Primary">
+        <ul class="nav-list">
+          <li><a href="#collections" class="nav-link">Collections</a></li>
+          <li><a href="#atelier" class="nav-link">The Atelier</a></li>
+          <li><a href="#craftsmanship" class="nav-link">Craftsmanship</a></li>
+          <li><a href="#private-client" class="nav-link">Private Client</a></li>
+        </ul>
+      </nav>
+    </div>
+  </header>
+
+  <main id="main-content">
+    <section id="hero" class="hero" aria-labelledby="hero-heading">
+      <div class="container hero-grid">
+        <div class="hero-copy">
+          <p class="eyebrow">Autumn / Winter</p>
+          <h1 id="hero-heading" class="hero-title">Sculpted Silence in Silk &amp; Wool</h1>
+          <p class="hero-subtitle">Architectural silhouettes hand-finished in our Milan and Paris ateliers. Designed for permanence, worn with quiet authority.</p>
+          <div class="hero-actions">
+            <a href="#collections" class="btn btn-primary">Explore Collection</a>
+            <a href="#private-client" class="btn btn-secondary">Book Private Viewing</a>
+          </div>
+        </div>
+        <div class="hero-visual" role="img" aria-label="Abstract architectural fashion silhouette in warm gold and obsidian">
+          <svg viewBox="0 0 400 500" class="editorial-svg" aria-hidden="true">
+            <rect x="0" y="0" width="400" height="500" fill="#171614"/>
+            <path d="M200 50 L290 450 L110 450 Z" fill="none" stroke="#C5A059" stroke-width="1.5"/>
+            <circle cx="200" cy="170" r="72" fill="none" stroke="#FAF8F5" stroke-width="1"/>
+            <line x1="80" y1="320" x2="320" y2="320" stroke="#C5A059" stroke-width="1"/>
+          </svg>
+        </div>
+      </div>
+    </section>
+
+    <section id="collections" class="section collections" aria-labelledby="collections-heading">
+      <div class="container">
+        <div class="section-header">
+          <p class="eyebrow">The Capsule</p>
+          <h2 id="collections-heading" class="section-title">Signature Pieces</h2>
+        </div>
+        <div class="collection-grid">
+          <article class="collection-card">
+            <div class="card-swatch swatch-obsidian" aria-hidden="true"></div>
+            <div class="card-body">
+              <h3 class="card-title">Noir Architectural Coat</h3>
+              <p class="card-meta">Double-faced Virgin Wool</p>
+              <p class="card-desc">Structured shoulder line with concealed horn buttons and hand-felled seams.</p>
+            </div>
+          </article>
+          <article class="collection-card">
+            <div class="card-swatch swatch-alabaster" aria-hidden="true"></div>
+            <div class="card-body">
+              <h3 class="card-title">Alabaster Draped Gown</h3>
+              <p class="card-meta">100% Mulberry Silk</p>
+              <p class="card-desc">Bias-cut column silhouette with fluid movement and an elongated train.</p>
+            </div>
+          </article>
+          <article class="collection-card">
+            <div class="card-swatch swatch-bronze" aria-hidden="true"></div>
+            <div class="card-body">
+              <h3 class="card-title"> Aurelia Evening Blazer</h3>
+              <p class="card-meta">Cashmere &amp; Silk Barathea</p>
+              <p class="card-desc">Sharp peak lapels paired with a tailored waist for effortless evening poise.</p>
+            </div>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <section id="atelier" class="section atelier" aria-labelledby="atelier-heading">
+      <div class="container atelier-layout">
+        <div class="atelier-content">
+          <p class="eyebrow">Heritage</p>
+          <h2 id="atelier-heading" class="section-title">The Atelier</h2>
+          <p class="body-text">Every AURELIA garment begins as a hand-draped toile. Our master tailors dedicate up to 140 hours per couture piece, ensuring an exactness of proportion that honors the wearer.</p>
+        </div>
+        <dl class="atelier-stats">
+          <div class="stat-item">
+            <dt class="stat-label">Hand-Finished</dt>
+            <dd class="stat-value">100%</dd>
+          </div>
+          <div class="stat-item">
+            <dt class="stat-label">Hours Per Coat</dt>
+            <dd class="stat-value">140+</dd>
+          </div>
+          <div class="stat-item">
+            <dt class="stat-label">Natural Fibers</dt>
+            <dd class="stat-value">Pure</dd>
+          </div>
+        </dl>
+      </div>
+    </section>
+
+    <section id="craftsmanship" class="section craftsmanship" aria-labelledby="craftsmanship-heading">
+      <div class="container">
+        <div class="section-header">
+          <p class="eyebrow">Materiality</p>
+          <h2 id="craftsmanship-heading" class="section-title">Provenance &amp; Craft</h2>
+        </div>
+        <div class="craft-grid">
+          <div class="craft-item">
+            <h3 class="craft-title">Biella Wool</h3>
+            <p class="body-text">Woven in northern Italy using mountain spring water for unmatched luster and drape.</p>
+          </div>
+          <div class="craft-item">
+            <h3 class="craft-title">Como Silk</h3>
+            <p class="body-text">Luminous, high-density silk charmeuse dyed in small, strictly controlled batches.</p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="private-client" class="section private-client" aria-labelledby="private-client-heading">
+      <div class="container private-box">
+        <p class="eyebrow">By Appointment</p>
+        <h2 id="private-client-heading" class="section-title">Private Client Services</h2>
+        <p class="body-text">Request a private salon appointment or receive seasonal lookbook dispatches.</p>
+        <form id="inquiry-form" class="inquiry-form" novalidate>
+          <div class="form-group">
+            <label for="client-email" class="form-label">Email Address</label>
+            <input
+              type="email"
+              id="client-email"
+              name="email"
+              class="form-input"
+              placeholder="name@example.com"
+              autocomplete="email"
+              required>
+          </div>
+          <button type="submit" class="btn btn-primary">Request Invitation</button>
+        </form>
+        <p id="form-feedback" class="form-feedback" role="status" aria-live="polite"></p>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <p class="footer-brand">AURELIA</p>
+      <p class="footer-copy">&copy; <span id="current-year">2026</span> AURELIA Maison de Couture. All rights reserved.</p>
+    </div>
+  </footer>
+</body>
+</html>
