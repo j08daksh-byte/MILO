@@ -998,5 +998,21 @@ def test_intervention_audio_workspace_preference_binding_and_durable_fallback(tm
     monkeypatch.delenv("UNITTEST_ACTIVE", raising=False)
     monkeypatch.delenv("MILO_SOUND_ENABLED", raising=False)
     assert MasterAudioGate.is_audio_allowed(tmp_path) is True
+
+    # PCM WAV synthesis + winmm device check + PlaySound(SND_MEMORY) path (no test sound emitted)
+    import sys
+    from unittest.mock import patch
+    from core.self_dev import final_only_notifier
+    wav_data = final_only_notifier._build_three_beep_wav_bytes()
+    assert wav_data[:4] == b"RIFF" and b"WAVE" in wav_data[:16]
+    with patch.object(final_only_notifier, "_has_windows_audio_output_device", return_value=False):
+        assert final_only_notifier.play_windowless_three_beeps(workspace_root=tmp_path) is False
+    if "winsound" in sys.modules or sys.platform == "win32":
+        import winsound
+        with patch.object(final_only_notifier, "_has_windows_audio_output_device", return_value=True), \
+             patch.object(winsound, "PlaySound", return_value=None) as mock_ps:
+            assert final_only_notifier.play_windowless_three_beeps(workspace_root=tmp_path) is True
+            mock_ps.assert_called_once()
+
     store.update_preferences({"do_not_disturb": True})
     assert MasterAudioGate.is_audio_allowed(tmp_path) is False

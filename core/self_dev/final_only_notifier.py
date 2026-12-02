@@ -21,12 +21,16 @@ Invariants:
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import logging
+import math
 import os
+import struct
 import sys
 import tempfile
 import time
+import wave
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, Optional, Tuple
@@ -57,6 +61,53 @@ def _atomic_write_json(target: Path, payload: Dict[str, Any]) -> None:
         raise
 
 
+def _build_three_beep_wav_bytes(
+    frequency: int = BEEP_FREQUENCY_HZ,
+    duration_ms: int = BEEP_DURATION_MS,
+    interval_ms: int = BEEP_INTERVAL_MS,
+    count: int = BEEP_COUNT,
+    sample_rate: int = 22050,
+    amplitude: int = 14000,
+) -> bytes:
+    """Build an in-memory 16-bit mono PCM WAV buffer containing `count` clean tones."""
+    tone_samples = max(1, int(sample_rate * (duration_ms / 1000.0)))
+    gap_samples = max(0, int(sample_rate * (interval_ms / 1000.0)))
+    fade_samples = min(max(1, int(sample_rate * 0.005)), tone_samples // 4)
+    silence = b"\x00\x00" * gap_samples
+
+    pcm = bytearray()
+    for idx in range(max(1, count)):
+        for i in range(tone_samples):
+            env = 1.0
+            if i < fade_samples:
+                env = i / fade_samples
+            elif i >= (tone_samples - fade_samples):
+                env = (tone_samples - 1 - i) / fade_samples
+            sample = int(amplitude * env * math.sin(2.0 * math.pi * frequency * (i / sample_rate)))
+            pcm.extend(struct.pack("<h", max(-32767, min(32767, sample))))
+        if idx < count - 1 and gap_samples > 0:
+            pcm.extend(silence)
+
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sample_rate)
+        wf.writeframes(bytes(pcm))
+    return buf.getvalue()
+
+
+def _has_windows_audio_output_device() -> Optional[bool]:
+    """Query winmm waveOutGetNumDevs() to detect whether an audio output endpoint exists."""
+    if sys.platform != "win32":
+        return None
+    try:
+        import ctypes
+        return int(ctypes.windll.winmm.waveOutGetNumDevs()) > 0
+    except Exception:
+        return None
+
+
 def play_windowless_three_beeps(
     frequency: int = BEEP_FREQUENCY_HZ,
     duration_ms: int = BEEP_DURATION_MS,
@@ -65,9 +116,10 @@ def play_windowless_three_beeps(
     workspace_root: Optional[Path] = None,
 ) -> bool:
     """
-    Play exactly `count` short audible beeps synchronously using purely in-process Win32 APIs.
-    Guaranteed zero console popups, zero CMD windows, zero PowerShell invocations.
-    STRICT SOAK REQUIREMENT: Hard-muted if soak active or MILO_SOUND_ENABLED != 1.
+    Play exactly `count` short audible beeps synchronously using in-process Win32 PCM audio.
+    Routes through the active Windows audio endpoint (Audiosrv / PlaySound SND_MEMORY)
+    with zero console popups, zero CMD windows, and zero PowerShell invocations.
+    STRICT SOAK REQUIREMENT: Hard-muted if soak active or preferences/gate disallow audio.
     """
     from .master_audio_gate import MasterAudioGate
     if not MasterAudioGate.is_audio_allowed(workspace_root):
@@ -75,7 +127,25 @@ def play_windowless_three_beeps(
         return False
 
     if sys.platform == "win32":
-        # Method 1: Python standard library winsound
+        if _has_windows_audio_output_device() is False:
+            logger.info("No Windows audio output endpoint detected (waveOutGetNumDevs == 0); using durable fallback.")
+            return False
+
+        # Method 1: In-memory PCM WAV via Windows multimedia endpoint (Audiosrv -> active speaker/BT)
+        try:
+            import winsound
+            wav_bytes = _build_three_beep_wav_bytes(
+                frequency=frequency,
+                duration_ms=duration_ms,
+                interval_ms=interval_ms,
+                count=count,
+            )
+            winsound.PlaySound(wav_bytes, winsound.SND_MEMORY | winsound.SND_NODEFAULT)
+            return True
+        except Exception as ps_err:
+            logger.debug(f"winsound.PlaySound(SND_MEMORY) failed, trying Beep fallback: {ps_err}")
+
+        # Method 2: Legacy winsound.Beep
         try:
             import winsound
             for i in range(count):
@@ -86,7 +156,7 @@ def play_windowless_three_beeps(
         except Exception as ws_err:
             logger.debug(f"winsound.Beep failed, trying kernel32 fallback: {ws_err}")
 
-        # Method 2: Direct Win32 kernel32.Beep via ctypes
+        # Method 3: Direct Win32 kernel32.Beep via ctypes
         try:
             import ctypes
             kernel32 = ctypes.windll.kernel32
@@ -98,6 +168,7 @@ def play_windowless_three_beeps(
             return True
         except Exception as ct_err:
             logger.debug(f"ctypes kernel32.Beep failed: {ct_err}")
+            return False
 
     # Fallback on POSIX/other
     try:

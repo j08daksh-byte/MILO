@@ -461,54 +461,15 @@ def play_three_beeps_sync(
     count: int = BEEP_COUNT,
     workspace_root: Optional[Path] = None,
 ) -> bool:
-    """
-    Play exactly `count` short audible beeps synchronously.
-    Uses winsound.Beep if available on Windows, with PowerShell console beep fallback.
-    STRICT SOAK REQUIREMENT: Hard-muted if soak active or MILO_SOUND_ENABLED != 1.
-    """
-    try:
-        from .master_audio_gate import MasterAudioGate
-        if not MasterAudioGate.is_audio_allowed(workspace_root):
-            logger.debug("play_three_beeps_sync suppressed by MasterAudioGate (sound OFF / soak active).")
-            return False
-    except Exception:
-        return False
-
-    # Primary Windows method: winsound.Beep
-    if sys.platform == "win32":
-        try:
-            import winsound
-            for i in range(count):
-                winsound.Beep(frequency, duration_ms)
-                if i < count - 1:
-                    time.sleep(interval_ms / 1000.0)
-            return True
-        except Exception as ws_err:
-            logger.debug(f"winsound.Beep failed, trying Win32 kernel32 fallback: {ws_err}")
-
-        # Secondary Windows method: pure in-process ctypes Win32 kernel32.Beep
-        # Guaranteed zero-popup, zero-console, zero-PowerShell execution
-        try:
-            import ctypes
-            kernel32 = ctypes.windll.kernel32
-            for i in range(count):
-                kernel32.Beep(ctypes.c_uint32(frequency), ctypes.c_uint32(duration_ms))
-                if i < count - 1:
-                    time.sleep(interval_ms / 1000.0)
-            return True
-        except Exception as ct_err:
-            logger.debug(f"kernel32.Beep failed: {ct_err}")
-
-    # Fallback 2: Terminal bell
-    try:
-        for i in range(count):
-            sys.stdout.write("\a")
-            sys.stdout.flush()
-            if i < count - 1:
-                time.sleep(interval_ms / 1000.0)
-        return True
-    except Exception:
-        return False
+    """Delegate synchronously to the shared windowless PCM 3-beep implementation."""
+    from .final_only_notifier import play_windowless_three_beeps
+    return play_windowless_three_beeps(
+        frequency=frequency,
+        duration_ms=duration_ms,
+        interval_ms=interval_ms,
+        count=count,
+        workspace_root=workspace_root,
+    )
 
 
 def play_three_beeps_async(
@@ -517,8 +478,8 @@ def play_three_beeps_async(
     force: bool = False,
 ) -> bool:
     """
-    Play 3 beeps in a detached daemon thread respecting MasterAudioGate and workspace binding.
-    Returns True when playback thread was scheduled, False when gated/disabled.
+    Play 3 beeps in a non-daemon worker thread respecting MasterAudioGate and workspace binding.
+    Non-daemon ensures the ~520ms tone completes even if the calling CLI script exits.
     """
     if not force and not should_play_sound_for_category(category, workspace_root):
         return False
@@ -535,7 +496,7 @@ def play_three_beeps_async(
         except Exception as e:
             logger.warning(f"Audio notification thread error: {e}")
 
-    t = threading.Thread(target=_worker, name="milo-audio-beep", daemon=True)
+    t = threading.Thread(target=_worker, name="milo-audio-beep", daemon=False)
     t.start()
     return True
 

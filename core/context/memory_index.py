@@ -207,6 +207,21 @@ class MemoryIndex:
             conn.execute("DELETE FROM memory_fts WHERE record_id = ?", (record_id,))
             conn.commit()
 
+    def list_namespaces(self, limit: int = 100) -> List[str]:
+        """Return a bounded, sorted list of distinct namespaces in the index."""
+        safe_limit = max(1, min(int(limit), 1000))
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT DISTINCT namespace
+                FROM memory_records
+                ORDER BY namespace ASC
+                LIMIT ?
+                """,
+                (safe_limit,),
+            ).fetchall()
+        return [str(row["namespace"]) for row in rows]
+
     def index_directory(self, root_dir: Path | str, namespace: str = "default") -> Dict[str, int]:
         """
         Incrementally index eligible text files under root_dir for the given namespace.
