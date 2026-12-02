@@ -354,6 +354,28 @@ def _atomic_write_json(target: Path, payload: Dict[str, Any]) -> None:
         raise
 
 
+def _resolve_receipt_git_identity(ws: Path) -> Tuple[str, str, str]:
+    """Return actual (workspace_label, git_head, git_branch) for receipt headers."""
+    ws_label = f"dev_workspaces/{ws.name}" if ws.parent.name == "dev_workspaces" else str(ws.name)
+    git_head = "unknown"
+    git_branch = "main"
+    cflags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if sys.platform == "win32" else 0
+    for cmd, attr in (
+        (["git", "rev-parse", "--short", "HEAD"], "head"),
+        (["git", "rev-parse", "--abbrev-ref", "HEAD"], "branch"),
+    ):
+        try:
+            proc = subprocess.run(cmd, cwd=str(ws), capture_output=True, text=True, timeout=3, creationflags=cflags)
+            if proc.returncode == 0 and proc.stdout.strip():
+                if attr == "head":
+                    git_head = proc.stdout.strip()
+                else:
+                    git_branch = proc.stdout.strip()
+        except Exception:
+            pass
+    return ws_label, git_head, git_branch
+
+
 def build_system_status_receipt(workspace_root: Path) -> str:
     """Generate a clean, sanitized system status receipt in Markdown format."""
     ws = resolve_workspace_root(workspace_root)
@@ -402,28 +424,12 @@ def build_system_status_receipt(workspace_root: Path) -> str:
             except Exception:
                 pass
 
-    # Git info
-    git_head = "unknown"
-    git_branch = "main"
-    try:
-        cflags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if sys.platform == "win32" else 0
-        proc = subprocess.run(
-            ["git", "rev-parse", "--short", "HEAD"],
-            cwd=str(ws),
-            capture_output=True,
-            text=True,
-            timeout=3,
-            creationflags=cflags,
-        )
-        if proc.returncode == 0:
-            git_head = proc.stdout.strip()
-    except Exception:
-        pass
+    ws_label, git_head, git_branch = _resolve_receipt_git_identity(ws)
 
     proposals_section = "\n".join(f"- {p}" for p in pending_proposals[:5]) if pending_proposals else "- None"
 
     report = f"""### 🛰️ MILO Supervisor — System Status Receipt
-**Generated:** `{now_utc}` | **Workspace:** `dev_workspaces/dev_M2_6` | **Git Ref:** `{git_head}` (`{git_branch}`)
+**Generated:** `{now_utc}` | **Workspace:** `{ws_label}` | **Git Ref:** `{git_head}` (`{git_branch}`)
 
 #### 1. Resident Background Services
 - **Autonomous Resident Supervisor:** `{"RUNNING (PID " + str(sup_pid) + ", State: " + str(sup_mode) + ")" if sup_running else "STOPPED"}`
@@ -697,6 +703,114 @@ def build_canonical_milestone_id(task_id: str, goal_key: str) -> str:
     return f"MS-GH-{head}-{digest}-{tail}"[:79]
 
 
+class BatchAuthorizationRejection(PermissionError):
+    """Raised when a task_id or goal_key is unauthorized/stale; must not poison valid batch tasks."""
+
+
+def _verify_batch_sequence_and_state(
+    ws: Path,
+    auth_cfg: Dict[str, Any],
+    *,
+    task_id: str,
+    goal_key: str,
+    reservations: Dict[str, Dict[str, Any]],
+    used_tokens: int,
+    win_dt: datetime,
+) -> None:
+    """Enforce ordered task_id->goal binding, persisted stop state, and sealed predecessor receipts."""
+    auth_id = str(auth_cfg.get("authorization_id") or "").strip()
+    seq = auth_cfg.get("authorized_task_sequence")
+    raw_task_ids = auth_cfg.get("authorized_task_ids")
+
+    if seq is not None:
+        if not isinstance(seq, list) or not seq or not auth_id:
+            raise BatchAuthorizationRejection("Invalid authorized_task_sequence or missing authorization_id")
+        match_idx: Optional[int] = None
+        for idx, item in enumerate(seq):
+            if not isinstance(item, dict) or not str(item.get("task_id") or "").strip() or not str(item.get("goal_key") or "").strip():
+                raise BatchAuthorizationRejection("Malformed entry in authorized_task_sequence")
+            if str(item["task_id"]).strip() == task_id:
+                if str(item["goal_key"]).strip().lower() != goal_key.strip().lower():
+                    raise BatchAuthorizationRejection(
+                        f"Task '{task_id}' bound to goal '{item['goal_key']}', not '{goal_key}'"
+                    )
+                match_idx = idx
+                break
+        if match_idx is None:
+            raise BatchAuthorizationRejection(f"Task '{task_id}' not in authorized_task_sequence")
+    elif raw_task_ids is not None:
+        if not isinstance(raw_task_ids, list) or task_id not in [str(x).strip() for x in raw_task_ids]:
+            raise BatchAuthorizationRejection(f"Task '{task_id}' not in authorized_task_ids")
+        match_idx = None
+    else:
+        match_idx = None
+
+    # Persisted batch halt / unresolved hold / over-soft-target checks
+    if any(isinstance(v, dict) and v.get("status") in ("RESERVED", "UNCERTAIN_SPEND_HELD") for v in reservations.values()):
+        raise PermissionError("Batch halted: unresolved reservation or UNCERTAIN_SPEND_HELD exists")
+
+    state_file = ws / "data" / "github_inbox" / "processed_state.json"
+    ps: Dict[str, Any] = {}
+    if state_file.exists():
+        try:
+            ps = json.loads(state_file.read_text(encoding="utf-8"))
+        except Exception as exc:
+            raise PermissionError("Batch halted: unreadable processed_state.json") from exc
+        bc = ps.get("batch_control")
+        if isinstance(bc, dict) and bc.get("halted"):
+            bc_auth = str(bc.get("authorization_id") or "").strip()
+            if not bc_auth or not auth_id or bc_auth == auth_id:
+                raise PermissionError(f"Batch halted ({bc.get('reason', 'persisted_stop')})")
+
+    soft_target = auth_cfg.get("soft_target_tokens")
+    if auth_cfg.get("halt_on_over_soft_target", True) and type(soft_target) is int and soft_target > 0:
+        receipts_dir = ws / "data" / "worker_jobs" / "receipts"
+        if receipts_dir.exists():
+            for rf in receipts_dir.glob("*.receipt.json"):
+                rd = json.loads(rf.read_text(encoding="utf-8"))
+                toks = (rd.get("usage") or {}).get("total_tokens")
+                model_name = str(rd.get("model") or "")
+                ts_raw = rd.get("completed_at") or rd.get("started_at") or ""
+                if type(toks) is int and toks > soft_target and model_name != "deterministic-subprocess" and ts_raw:
+                    ts_dt = datetime.fromisoformat(str(ts_raw))
+                    if ts_dt.tzinfo is None:
+                        ts_dt = ts_dt.replace(tzinfo=timezone.utc)
+                    if ts_dt >= win_dt.astimezone(timezone.utc):
+                        raise PermissionError(f"Batch halted: prior call exceeded soft_target_tokens ({toks} > {soft_target})")
+
+    # Require preceding task's sealed successful stage/receipt and known usage before next
+    if match_idx is not None and match_idx > 0:
+        prev = seq[match_idx - 1]
+        prev_tid = str(prev["task_id"]).strip()
+        prev_goal = str(prev["goal_key"]).strip().lower()
+        prev_entry = (ps.get("processed_tasks") or {}).get(prev_tid)
+        if not isinstance(prev_entry, dict):
+            raise PermissionError(f"Preceding batch task '{prev_tid}' has not completed")
+        if str(prev_entry.get("status") or "").upper() not in ("COMPLETED", "AWAITING_APPROVAL", "STAGED_SANDBOX_TESTS_PASSED"):
+            raise PermissionError(f"Preceding batch task '{prev_tid}' status is '{prev_entry.get('status')}'")
+        if prev_entry.get("receipt_post_pending") or not prev_entry.get("comment_id"):
+            raise PermissionError(f"Preceding batch task '{prev_tid}' receipt is pending or ambiguous")
+
+        from core.self_dev.worker_registry import WorkerJobRegistry
+        prev_ms_id = build_canonical_milestone_id(prev_tid, prev_goal)
+        reg = WorkerJobRegistry(workspace_root=ws)
+        prev_jobs = [j for j in reg.list_jobs() if j.milestone_id == prev_ms_id]
+        if not prev_jobs:
+            raise PermissionError(f"Preceding batch task '{prev_tid}' lacks sealed worker jobs")
+        saw_known_model_usage = False
+        for job in prev_jobs:
+            r_status, r_data, _ = reg.read_and_validate_receipt(job)
+            if r_status != "VALID" or not isinstance(r_data, dict) or str(r_data.get("status") or "").upper() != "SUCCESS":
+                raise PermissionError(f"Preceding batch task '{prev_tid}' receipt invalid/failed ({job.invocation_id})")
+            toks = (r_data.get("usage") or {}).get("total_tokens")
+            if str(r_data.get("model") or "") != "deterministic-subprocess":
+                if type(toks) is not int or toks < 0:
+                    raise PermissionError(f"Preceding batch task '{prev_tid}' lacks known token usage")
+                saw_known_model_usage = True
+        if not saw_known_model_usage:
+            raise PermissionError(f"Preceding batch task '{prev_tid}' lacks sealed model usage receipt")
+
+
 def reserve_remote_pilot_budget(
     ws: Path,
     *,
@@ -860,6 +974,15 @@ def reserve_remote_pilot_budget(
             raise PermissionError("Invalid pilot reservation ledger")
         if task_id in reservations:
             raise PermissionError("Task already has an unresolved pilot reservation")
+        _verify_batch_sequence_and_state(
+            ws,
+            auth_cfg,
+            task_id=task_id,
+            goal_key=goal_key,
+            reservations=reservations,
+            used_tokens=used_tokens,
+            win_dt=win_dt,
+        )
         active_calls = sum(int(v.get("calls", 0)) for v in reservations.values())
         active_tokens = sum(int(v.get("tokens", 0)) for v in reservations.values())
 
@@ -1384,8 +1507,9 @@ def build_system_coding_task_receipt(
         ac_s = f"{rep_active}s" if rep_active is not None else "unavailable"
         timing_line = f"\n- **Execution Timing:** `elapsed={el_s}` (wall-clock), `active={ac_s}` (measured worker steps)"
 
+    ws_label, _, _ = _resolve_receipt_git_identity(ws)
     receipt = f"""### 🛠️ MILO Supervisor — Sandboxed AI Coding-Task Receipt
-**Generated:** `{now_utc}` | **Workspace:** `dev_workspaces/dev_M2_6` | **Goal:** `{goal_key}`
+**Generated:** `{now_utc}` | **Workspace:** `{ws_label}` | **Goal:** `{goal_key}`
 
 #### 1. Sandbox & Verification Outcome
 - **Milestone ID:** `{milestone_id}`
@@ -2468,7 +2592,31 @@ class GitHubInboxManager:
 
         executed_tasks: List[Dict[str, Any]] = []
         errors: List[str] = []
-        halt_remaining_coding = False
+        current_auth_id = ""
+        try:
+            _ap = self.ws / "config" / "remote_pilot_authorization.json"
+            if _ap.exists():
+                current_auth_id = str(json.loads(_ap.read_text(encoding="utf-8")).get("authorization_id") or "").strip()
+        except Exception:
+            pass
+        bc = state.get("batch_control")
+        halt_remaining_coding = bool(
+            isinstance(bc, dict)
+            and bc.get("halted")
+            and (not bc.get("authorization_id") or not current_auth_id or str(bc.get("authorization_id")) == current_auth_id)
+        )
+
+        def _persist_batch_halt(reason: str, tid: str) -> None:
+            st = self.load_state()
+            st["last_polled_at"] = now_iso
+            st["batch_control"] = {
+                "halted": True,
+                "authorization_id": current_auth_id,
+                "reason": str(reason)[:240],
+                "task_id": tid,
+                "halted_at": now_iso,
+            }
+            self.save_state(st)
 
         try:
             issues = self.client.list_issues(self.repo, state="open")
@@ -2551,13 +2699,44 @@ class GitHubInboxManager:
                         safe_tid = re.sub(r"[^A-Za-z0-9._-]+", "_", str(task.task_id))
                         (self._pending_receipts_dir() / f"{safe_tid}.json").unlink(missing_ok=True)
                     executed_tasks.append(result)
-                    if task.task_type in ("coding_task", "dev_goal") and str(result.get("status", "")).upper() in ("FAILED", "RECOVERY_REQUIRED"):
-                        halt_remaining_coding = True
+                    if task.task_type in ("coding_task", "dev_goal"):
+                        st_up = str(result.get("status", "")).upper()
+                        held_uncertain = False
+                        res_p = self.ws / "data" / "github_inbox" / "pilot_budget_reservations.json"
+                        if res_p.exists():
+                            try:
+                                rdata = json.loads(res_p.read_text(encoding="utf-8"))
+                                held_uncertain = any(
+                                    isinstance(v, dict) and v.get("status") == "UNCERTAIN_SPEND_HELD"
+                                    for v in rdata.values()
+                                )
+                            except Exception:
+                                held_uncertain = True
+                        if st_up in ("FAILED", "RECOVERY_REQUIRED") or bool(result.get("receipt_post_pending", False)) or held_uncertain:
+                            halt_remaining_coding = True
+                            _persist_batch_halt(f"status={st_up},pending={bool(result.get('receipt_post_pending', False))},held={held_uncertain}", task.task_id)
                 except InboxStateError:
                     raise
+                except BatchAuthorizationRejection as rej_err:
+                    err_msg = f"Task {task.task_id} rejected: {rej_err}"
+                    logger.warning(err_msg)
+                    errors.append(err_msg)
+                    state = self.load_state()
+                    state["last_polled_at"] = now_iso
+                    state["processed_tasks"][task.task_id] = {
+                        "issue_number": task.issue_number,
+                        "task_type": task.task_type,
+                        "status": "REJECTED_UNAUTHORIZED_TASK",
+                        "error": str(rej_err)[:240],
+                        "acknowledged_at": now_iso,
+                        "processed_at": now_iso,
+                        "content_hash": task.content_hash,
+                    }
+                    self.save_state(state)
                 except Exception as ex_err:
                     if task.task_type in ("coding_task", "dev_goal"):
                         halt_remaining_coding = True
+                        _persist_batch_halt(f"{type(ex_err).__name__}: {ex_err}", task.task_id)
                     err_msg = f"Task {task.task_id} execution failed: {ex_err}"
                     logger.error(err_msg)
                     errors.append(err_msg)
