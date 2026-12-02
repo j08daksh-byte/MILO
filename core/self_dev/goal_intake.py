@@ -564,6 +564,16 @@ def _self_dev_step_script(workspace_root: Path) -> Path:
     return (Path(workspace_root).resolve() / "scripts" / "self_dev_step.py").resolve()
 
 
+def _resolve_template_test_target(template: AllowedDevGoalTemplate) -> str:
+    """Resolve explicit trusted test target for a goal without unrelated fallbacks."""
+    if template.goal_key == "site_generation_fashion":
+        return "tests/test_site_generation_fashion.py"
+    return next(
+        (t for t in template.allowed_target_files if t.startswith("tests/")),
+        "tests/test_persistent_memory_and_recovery.py",
+    )
+
+
 def build_dev_goal_milestone(
     workspace_root: Path,
     goal_text: str,
@@ -666,10 +676,7 @@ def build_dev_goal_milestone(
             "--step",
             "validate-preview",
         ]
-        test_file_target = next(
-            (t for t in template.allowed_target_files if t.startswith("tests/")),
-            "tests/test_persistent_memory_and_recovery.py",
-        )
+        test_file_target = _resolve_template_test_target(template)
         step4_test_cmd = [
             sys.executable,
             step_script,
@@ -766,10 +773,7 @@ def build_dev_goal_milestone(
             "--step",
             "validate-preview",
         ]
-        test_file_target = next(
-            (t for t in template.allowed_target_files if t.startswith("tests/")),
-            "tests/test_persistent_memory_and_recovery.py",
-        )
+        test_file_target = _resolve_template_test_target(template)
         step4_test_cmd = [
             sys.executable,
             step_script,

@@ -87,8 +87,13 @@ def _validate_relative_target_path(rel_path: str) -> str:
     if not parts or any(p in (".", "..") for p in parts):
         raise PatchValidationError(f"Path traversal segments forbidden in target path: '{rel_path}'")
     joined = "/".join(parts)
+    allowed_exact_site_targets = frozenset({
+        "data/site_builds/dist/index.html",
+        "data/site_builds/dist/styles.css",
+        "data/site_builds/dist/app.js",
+    })
     allowed_roots = ("core/", "tests/", "scripts/", "config/")
-    if not joined.startswith(allowed_roots):
+    if not joined.startswith(allowed_roots) and joined not in allowed_exact_site_targets:
         raise PatchValidationError(
             f"Target path '{joined}' must reside under one of {allowed_roots}."
         )
