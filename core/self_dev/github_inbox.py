@@ -861,7 +861,7 @@ def resolve_authorized_scoped_task(
         raise PermissionError(f"Non-canonical milestone_id '{milestone_id}' != '{canonical_ms}'")
 
     env = envelope or {}
-    for forbidden_override in ("allowed_target_files", "target_files", "test_target", "test_targets", "model"):
+    for forbidden_override in ("allowed_target_files", "target_files", "test_target", "test_targets", "model", "provider"):
         if forbidden_override in env and env[forbidden_override] is not None:
             raise PermissionError(f"Remote envelope cannot override '{forbidden_override}' for scoped task '{matched_tid}'")
 
@@ -878,9 +878,19 @@ def resolve_authorized_scoped_task(
     if not test_path.is_file() or test_path.is_symlink():
         raise PermissionError(f"Scoped task '{matched_tid}' test_target '{norm_test}' missing or symlink")
 
+    provider_name = str(matched_spec.get("provider") or "antigravity").strip().lower()
     model_name = str(matched_spec.get("model") or "gemini-4-hydrogen-low").strip()
-    if model_name != "gemini-4-hydrogen-low":
-        raise PermissionError(f"Scoped task '{matched_tid}' unauthorized model '{model_name}'")
+    if provider_name == "antigravity":
+        if model_name != "gemini-4-hydrogen-low":
+            raise PermissionError(f"Scoped task '{matched_tid}' unauthorized model '{model_name}'")
+    elif provider_name == "groq_free":
+        from core.council.free_provider_adapters import GroqFreeAdapter
+        if model_name not in GroqFreeAdapter.ALLOWED_MODELS:
+            raise PermissionError(f"Scoped task '{matched_tid}' unauthorized free Groq model '{model_name}'")
+        if matched_spec.get("synthetic_only") is not True:
+            raise PermissionError(f"Scoped task '{matched_tid}' Groq authorization must be synthetic_only")
+    else:
+        raise PermissionError(f"Scoped task '{matched_tid}' unauthorized provider '{provider_name}'")
 
     token_budget = int(matched_spec.get("token_budget", 15000))
     if token_budget < 1 or token_budget > 15000:
@@ -893,6 +903,8 @@ def resolve_authorized_scoped_task(
         "task_id": matched_tid,
         "milestone_id": canonical_ms,
         "goal_key": bound_goal,
+        "provider": provider_name,
+        "synthetic_only": matched_spec.get("synthetic_only") is True,
         "allowed_target_files": norm_targets,
         "test_target": norm_test,
         "model": model_name,
@@ -1065,7 +1077,8 @@ def reserve_remote_pilot_budget(
                     toks = int((rd.get("usage") or {}).get("total_tokens") or 0)
                     model_name = str(rd.get("model") or "")
                     ts_raw = rd.get("completed_at") or rd.get("started_at") or ""
-                    if toks > 0 and model_name != "deterministic-subprocess" and ts_raw:
+                    attempted = bool((rd.get("usage") or {}).get("call_attempted"))
+                    if (toks > 0 or attempted) and model_name != "deterministic-subprocess" and ts_raw:
                         ts_dt = datetime.fromisoformat(str(ts_raw))
                         if ts_dt.tzinfo is None:
                             ts_dt = ts_dt.replace(tzinfo=timezone.utc)
@@ -1194,6 +1207,9 @@ def _reconcile_milestone_budget(
         usage = r_data.get("usage")
         if not isinstance(usage, dict):
             mark_remote_pilot_budget_uncertain(ws, task_id, f"incomplete_usage:{job.invocation_id}")
+            return False
+        if usage.get("usage_unknown") is True:
+            mark_remote_pilot_budget_uncertain(ws, task_id, f"unknown_provider_usage:{job.invocation_id}")
             return False
         if type(usage.get("total_tokens")) is not int:
             is_trusted_deterministic = (
@@ -1343,7 +1359,8 @@ def build_remote_preflight_receipt(
                 toks = int((rd.get("usage") or {}).get("total_tokens") or 0)
                 model_name = str(rd.get("model") or "")
                 ts_raw = rd.get("completed_at") or rd.get("started_at") or ""
-                if toks > 0 and model_name != "deterministic-subprocess" and ts_raw:
+                attempted = bool((rd.get("usage") or {}).get("call_attempted"))
+                if (toks > 0 or attempted) and model_name != "deterministic-subprocess" and ts_raw:
                     ts_dt = datetime.fromisoformat(str(ts_raw))
                     if ts_dt.tzinfo is None:
                         ts_dt = ts_dt.replace(tzinfo=timezone.utc)
@@ -2509,6 +2526,8 @@ class GitHubInboxManager:
                     allowed_target_files=tuple(scoped_spec["allowed_target_files"]),
                     required_keywords=(),
                     model=str(scoped_spec.get("model") or "gemini-4-hydrogen-low"),
+                    provider=str(scoped_spec.get("provider") or "antigravity"),
+                    synthetic_only=bool(scoped_spec.get("synthetic_only")),
                     token_budget=int(scoped_spec.get("token_budget", 15000)),
                     preferred_proposal_id=None,
                 )

@@ -18,7 +18,7 @@ from collections import deque
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
-from typing import Any, Callable, Deque, Dict, List, Optional, Tuple, Union
+from typing import Any, Callable, Deque, Dict, List, Optional, Sequence, Tuple, Union
 
 
 class QuotaScope(str, Enum):
@@ -491,6 +491,28 @@ class QuotaRecoveryController:
         with self._lock:
             until = self._provider_cooldowns.get((provider, model), 0.0)
             return max(0.0, until - self._clock())
+
+    def select_available_provider(
+        self, candidates: Sequence[Tuple[str, str]]
+    ) -> Optional[Tuple[str, str]]:
+        """Select the first explicitly supplied provider/model outside its persisted cooldown."""
+        normalized: List[Tuple[str, str]] = []
+        for candidate in candidates:
+            if (
+                not isinstance(candidate, tuple)
+                or len(candidate) != 2
+                or not all(isinstance(part, str) and part.strip() for part in candidate)
+            ):
+                raise ValueError("provider candidates must be (non-empty provider, non-empty model) pairs")
+            pair = (candidate[0].strip(), candidate[1].strip())
+            if pair not in normalized:
+                normalized.append(pair)
+        with self._lock:
+            now = self._clock()
+            for provider, model in normalized:
+                if self._provider_cooldowns.get((provider, model), 0.0) <= now:
+                    return provider, model
+        return None
 
     def clear_provider_cooldown(self, provider: str, model: str = "default") -> None:
         """Manually clear the shared cooldown for a provider/model pair."""

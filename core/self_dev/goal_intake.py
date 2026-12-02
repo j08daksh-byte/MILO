@@ -49,6 +49,8 @@ class AllowedDevGoalTemplate:
     required_keywords: tuple[tuple[str, ...], ...]
     execution_policy: str = "READ_ONLY"
     model: str = "gemini-4-hydrogen-low"
+    provider: str = "antigravity"
+    synthetic_only: bool = False
     worker_timeout_seconds: float = 120.0
     max_retries: int = 0
     token_budget: int = 15000
@@ -752,6 +754,75 @@ def build_dev_goal_milestone(
                 requires_approval=True,
                 founder_approved=False,
                 consequential=True,
+            ),
+        ]
+    elif template.provider == "groq_free":
+        step2_subtask = SubtaskSpec(
+            subtask_id="STEP-2-PROPOSE",
+            title=f"Bounded scoped free-provider proposal ({template.model})",
+            objective=bounded_prompt,
+            depends_on=["STEP-1-CONTEXT"],
+            execution_mode="durable_worker",
+            execution_policy="READ_ONLY",
+            model=template.model,
+            timeout=template.worker_timeout_seconds,
+            max_retries=0,
+            include_memory=False,
+            worker_cmd=[
+                sys.executable,
+                step_script,
+                "--workspace", str(ws),
+                "--milestone-id", ms_id,
+                "--goal-key", template.goal_key,
+                "--goal-text", bounded_prompt,
+                "--step", "provider-propose",
+            ],
+        )
+        step3_cmd = [
+            sys.executable, step_script, "--workspace", str(ws),
+            "--milestone-id", ms_id, "--goal-key", template.goal_key,
+            "--proposal-id", proposal_ref, "--step", "validate-preview",
+        ]
+        test_file_target = _resolve_template_test_target(template, test_target)
+        step4_test_cmd = [
+            sys.executable, step_script, "--workspace", str(ws),
+            "--milestone-id", ms_id, "--goal-key", template.goal_key,
+            "--proposal-id", proposal_ref, "--step", "isolated-stage-test",
+            "--test-targets", test_file_target,
+        ]
+        subtasks = [
+            SubtaskSpec(
+                subtask_id="STEP-1-CONTEXT",
+                title="Retrieve bounded workspace context",
+                objective=f"Inspect scoped targets {targets_json}; no provider call.",
+                execution_mode="durable_worker", execution_policy="READ_ONLY",
+                timeout=30.0, max_retries=0, include_memory=False, worker_cmd=step1_cmd,
+            ),
+            step2_subtask,
+            SubtaskSpec(
+                subtask_id="STEP-3-VALIDATE-PREVIEW",
+                title="Validate scoped provider proposal",
+                objective="Validate exact scoped targets and prepare a deterministic preview.",
+                depends_on=["STEP-2-PROPOSE"], execution_mode="durable_worker",
+                execution_policy="READ_ONLY", timeout=45.0, max_retries=0,
+                include_memory=False, worker_cmd=step3_cmd,
+            ),
+            SubtaskSpec(
+                subtask_id="STEP-4-SANDBOX-TEST",
+                title="Run scoped trusted acceptance in AppContainer",
+                objective=f"Run only {test_file_target} in isolated AppContainer.",
+                depends_on=["STEP-3-VALIDATE-PREVIEW"], execution_mode="durable_worker",
+                execution_policy="READ_ONLY", timeout=120.0, max_retries=0,
+                include_memory=False, worker_cmd=step4_test_cmd,
+            ),
+            SubtaskSpec(
+                subtask_id="STEP-5-FOUNDER-GATE",
+                title=f"Founder approval gate for {proposal_ref}",
+                objective="Stage only; await founder review and approval.",
+                depends_on=["STEP-4-SANDBOX-TEST"], execution_mode="deterministic",
+                execution_policy="READ_ONLY", include_memory=False,
+                target_files=list(template.allowed_target_files), requires_approval=True,
+                founder_approved=False, consequential=True,
             ),
         ]
     else:

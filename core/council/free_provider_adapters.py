@@ -7,10 +7,12 @@ from dataclasses import dataclass, field
 from enum import Enum
 import json
 import os
+import re
 import tempfile
 import threading
 import time
 from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
 import urllib.error
@@ -47,11 +49,15 @@ class ProviderRequestError(ProviderAdapterError):
         provider_name: str = "",
         status_code: Optional[int] = None,
         retryable: bool = False,
+        retry_after_seconds: Optional[float] = None,
+        reset_at: Optional[float] = None,
     ) -> None:
         super().__init__(message)
         self.provider_name = provider_name
         self.status_code = status_code
         self.retryable = retryable
+        self.retry_after_seconds = retry_after_seconds
+        self.reset_at = reset_at
 
 
 class ProviderType(str, Enum):
@@ -195,10 +201,20 @@ def urllib_transport(
             raw_text = resp.read().decode("utf-8")
     except urllib.error.HTTPError as exc:
         retryable = exc.code in {429, 500, 502, 503, 504}
+        headers = {str(k).lower(): str(v).strip() for k, v in (exc.headers.items() if exc.headers else [])}
+        retry_after = _parse_retry_after(headers.get("retry-after"))
+        reset_delays = [
+            _parse_reset_delay(headers.get(name))
+            for name in ("x-ratelimit-reset-requests", "x-ratelimit-reset-tokens")
+        ]
+        reset_delays = [delay for delay in reset_delays if delay is not None]
+        reset_at = time.time() + max(reset_delays) if reset_delays else None
         raise ProviderRequestError(
             f"HTTP error {exc.code} from {url}: {exc.reason}",
             status_code=exc.code,
             retryable=retryable,
+            retry_after_seconds=retry_after,
+            reset_at=reset_at,
         ) from exc
     except urllib.error.URLError as exc:
         raise ProviderRequestError(
@@ -228,6 +244,38 @@ def urllib_transport(
             retryable=False,
         )
     return status, parsed
+
+
+def _parse_reset_delay(raw: Optional[str]) -> Optional[float]:
+    """Parse Groq-style reset durations (for example ``2m59.5s``) without guessing."""
+    if not raw:
+        return None
+    value = raw.strip().lower()
+    if value.endswith("s") and value[:-1].replace(".", "", 1).isdigit():
+        return max(0.0, float(value[:-1]))
+    total = 0.0
+    remainder = value
+    for unit, scale in (("h", 3600.0), ("m", 60.0), ("s", 1.0)):
+        match = re.match(r"^(\d+(?:\.\d+)?)" + unit, remainder)
+        if match:
+            total += float(match.group(1)) * scale
+            remainder = remainder[match.end():]
+    return total if total > 0 and not remainder else None
+
+
+def _parse_retry_after(raw: Optional[str]) -> Optional[float]:
+    if not raw:
+        return None
+    try:
+        return max(0.0, float(raw))
+    except ValueError:
+        try:
+            dt = parsedate_to_datetime(raw)
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            return max(0.0, dt.timestamp() - time.time())
+        except (TypeError, ValueError, OverflowError):
+            return None
 
 
 class FreeProviderAdapter(ABC):
@@ -316,6 +364,8 @@ class FreeProviderAdapter(ABC):
                     provider_name=self.config.name,
                     status_code=exc.status_code,
                     retryable=exc.retryable,
+                    retry_after_seconds=exc.retry_after_seconds,
+                    reset_at=exc.reset_at,
                 ) from exc
             raise
         latency_ms = (time.monotonic() - start) * 1000.0

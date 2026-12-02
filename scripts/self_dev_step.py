@@ -286,6 +286,119 @@ def run_step(
             raise PermissionError(f"Unapproved test_targets override {test_list} != [{scope_meta['test_target']}].")
         test_list = [scope_meta["test_target"]]
 
+    if step == "provider-propose":
+        if scope_meta is None or scope_meta.get("provider") != "groq_free" or not scope_meta.get("synthetic_only"):
+            raise PermissionError("Free-provider proposal requires an exact synthetic-only scoped authorization.")
+        from core.council.free_provider_adapters import (
+            AdapterRequest, ChatMessage, GroqFreeAdapter, ReviewQuotaState,
+            QuotaAwareIndependentReviewer, ProviderRequestError,
+        )
+        from core.economy.quota_recovery_controller import (
+            QuotaExhaustionEvent, QuotaRecoveryController,
+        )
+        from core.self_dev.github_inbox import (
+            release_remote_pilot_budget, mark_remote_pilot_budget_uncertain,
+        )
+        policy_path = ws / "config" / "groq_free_tier_policy.json"
+        reviewer = QuotaAwareIndependentReviewer(
+            GroqFreeAdapter(GroqFreeAdapter.default_config(default_model=scope_meta["model"])),
+            policy_path=policy_path,
+            max_retries=0,
+        )
+        reviewer.validate_billing_eligibility()
+        recovery = QuotaRecoveryController(
+            storage_path=ws / "data" / "economy" / "quota_recovery_state.json",
+        )
+        candidates = [
+            ("antigravity", "gemini-4-hydrogen-low"),
+            ("groq", scope_meta["model"]),
+        ]
+        selected = recovery.select_available_provider(candidates)
+        if selected != ("groq", scope_meta["model"]):
+            return {
+                "status": "DEFERRED", "response": "", "model": scope_meta["model"],
+                "usage": {"total_tokens": 0, "cost_usd": 0.0,
+                          "usage_source": "persisted_quota_cooldown", "call_attempted": False},
+                "quota_recovery": "ALTERNATE_NOT_ELIGIBLE", "selected_provider": selected,
+            }
+        quota = ReviewQuotaState(
+            max_mission_requests=1,
+            max_mission_tokens=min(2000, int(scope_meta["token_budget"])),
+            state_path=ws / "data" / "council" / "groq_quota_state.json",
+        )
+        estimated_tokens = min(1000, quota.max_mission_tokens)
+        if not quota.reserve(estimated_tokens):
+            raise PermissionError("Free-provider quota reservation is unavailable; no request dispatched.")
+        # Scope metadata, not caller text or workspace source, is the complete outbound payload.
+        target = scope_meta["allowed_target_files"][0]
+        target_exists = assert_dev_path_contained(ws / target, ws).is_file()
+        edit_contract = (
+            "The approved implementation target already exists; provide its exact single-anchor replacement contract."
+            if target_exists else
+            "The approved implementation target is absent; use operation='create_file', existing_file=false, "
+            "baseline_sha256='__ABSENT__', and content."
+        )
+        prompt = (
+            "[SYNTHETIC ONLY] Return one JSON object with keys proposal_id, title, description, category, "
+            "target_files, diffs. Propose a minimal change only to this implementation target: "
+            f"{target}. {edit_contract} Acceptance test is independently authored and frozen at "
+            f"{scope_meta['test_target']}; never write or modify tests, configuration, gates, or runtime files. "
+            f"Synthetic task: {scope_meta['title']}. Requirement: {scope_meta['description']}. "
+            "Use the exact canonical proposal_id and exact allowed target list; diffs must contain only the implementation target. "
+            "Return only JSON, no markdown. Do not request tools or include credentials."
+        )
+        adapter = reviewer.adapter
+        try:
+            response = adapter.invoke(AdapterRequest(
+                messages=[
+                    ChatMessage(role="system", content="Implement the explicitly scoped synthetic code proposal. Output JSON only."),
+                    ChatMessage(role="user", content=prompt),
+                ],
+                model=scope_meta["model"], max_tokens=1200, estimated_cost_usd=0.0,
+            ))
+        except ProviderRequestError as exc:
+            quota.reconcile(estimated_tokens, 0)
+            if exc.status_code == 429:
+                recovery.checkpoint_on_exhaustion(
+                    task_id=scope_meta["task_id"],
+                    state_snapshot={"scope_digest": scope_meta["scope_digest"], "synthetic_only": True},
+                    event=QuotaExhaustionEvent(
+                        provider="groq", model=scope_meta["model"],
+                        reset_at=exc.reset_at, retry_after_seconds=exc.retry_after_seconds,
+                        reason="live_http_429",
+                    ),
+                )
+                return {
+                    "status": "FAILED", "response": "", "model": scope_meta["model"],
+                    "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0,
+                              "cost_usd": 0.0, "usage_source": "provider_429", "call_attempted": True},
+                    "is_quota_error": True, "quota_recovery": "LIVE_PROVIDER_429_CHECKPOINTED",
+                }
+            mark_remote_pilot_budget_uncertain(ws, scope_meta["task_id"], "provider_outcome_uncertain")
+            return {
+                "status": "FAILED", "response": "", "model": scope_meta["model"],
+                "usage": {"total_tokens": 0, "cost_usd": 0.0, "usage_source": "unknown",
+                          "call_attempted": True, "usage_unknown": True},
+                "is_quota_error": False, "quota_recovery": "UNCERTAIN_OUTCOME_HELD",
+            }
+        except Exception:
+            quota.reconcile(estimated_tokens, 0)
+            mark_remote_pilot_budget_uncertain(ws, scope_meta["task_id"], "provider_outcome_uncertain")
+            raise
+
+        actual = response.total_tokens or estimated_tokens
+        quota.reconcile(estimated_tokens, actual)
+        release_remote_pilot_budget(ws, scope_meta["task_id"])
+        return {
+            "status": "SUCCESS", "response": response.content, "model": response.model,
+            "usage": {"prompt_tokens": response.prompt_tokens,
+                      "completion_tokens": response.completion_tokens,
+                      "total_tokens": actual, "cost_usd": 0.0,
+                      "usage_source": "provider_response", "call_attempted": True},
+            "provider": "groq_free", "is_quota_error": False,
+            "scope_digest": scope_meta["scope_digest"],
+        }
+
     if step == "context":
         out_path = assert_dev_path_contained(run_dir / "context_and_proposal.json", ws)
         if out_path.exists():
@@ -697,6 +810,7 @@ def main(argv: List[str] | None = None) -> int:
         required=True,
         choices=(
             "context",
+            "provider-propose",
             "recover-proposal",
             "validate-preview",
             "isolated-stage-test",
