@@ -372,6 +372,10 @@ def run_step(
                     "status": "FAILED", "response": "", "model": scope_meta["model"],
                     "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0,
                               "cost_usd": 0.0, "usage_source": "provider_429", "call_attempted": True},
+                    "error": "provider_http_429_quota_rejection",
+                    "provider_error": {"kind": "http", "status_code": 429,
+                                        "retry_after_seconds": exc.retry_after_seconds,
+                                        "reset_at": exc.reset_at},
                     "is_quota_error": True, "quota_recovery": "LIVE_PROVIDER_429_CHECKPOINTED",
                 }
             mark_remote_pilot_budget_uncertain(ws, scope_meta["task_id"], "provider_outcome_uncertain")
@@ -379,6 +383,9 @@ def run_step(
                 "status": "FAILED", "response": "", "model": scope_meta["model"],
                 "usage": {"total_tokens": 0, "cost_usd": 0.0, "usage_source": "unknown",
                           "call_attempted": True, "usage_unknown": True},
+                "error": "provider_http_outcome_unknown" if exc.status_code is not None else "provider_transport_outcome_unknown",
+                "provider_error": {"kind": "http" if exc.status_code is not None else "transport",
+                                    "status_code": exc.status_code, "retryable": bool(exc.retryable)},
                 "is_quota_error": False, "quota_recovery": "UNCERTAIN_OUTCOME_HELD",
             }
         except Exception:
