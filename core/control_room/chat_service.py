@@ -170,6 +170,11 @@ class MiloChatService:
         if op_intent is not None:
             return self._execute_operator_briefing(cleaned, op_intent)
 
+        # 1c. Natural-language operator workflow: local document discovery (bounded search + excerpts)
+        disc_intent = self._parse_operator_discovery_intent(cleaned)
+        if disc_intent is not None:
+            return self._execute_operator_discovery(cleaned, disc_intent)
+
         # 2a. Deterministic website builder / autonomous dev loop query
         if re.search(r"\b(build website|generate website|fashion website|aurelia website|site preview|autonomous dev loop|nova horology)\b", lower):
             from ..site_builder.orchestrator import SiteBuilderOrchestrator
@@ -660,5 +665,179 @@ class MiloChatService:
                 "proposals_reconciled": len(proposals_summary),
                 "receipts_reconciled": len(receipts_summary),
                 "briefing_id": briefing.briefing_id,
+            },
+        )
+
+    def _parse_operator_discovery_intent(self, cleaned: str) -> Optional[Dict[str, str]]:
+        """Parse natural-language document discovery requests targeting a safe DEV folder."""
+        lower = cleaned.lower()
+        if not re.search(r"\b(find|search|discover|lookup|locate|grep)\b", lower):
+            return None
+        if not (
+            re.search(r"\b(file|files|doc|docs|document|documents|code|module|modules|folder|in|config)\b", lower)
+            or "/" in cleaned
+            or "\\" in cleaned
+        ):
+            return None
+
+        tokens = re.findall(r"[`\"']([^`\"']+)[`\"']|([A-Za-z0-9_.:/\\-]+(?:/|\\)[A-Za-z0-9_.:/\\-]+)", cleaned)
+        candidates = [a or b for a, b in tokens if (a or b)]
+        search_dir = ""
+        for tok in candidates:
+            norm = tok.strip().rstrip(".,;:")
+            if not norm.lower().endswith(".md") or "/" in norm:
+                search_dir = norm
+                break
+        if not search_dir:
+            m_in = re.search(r"\b(?:in|search|discover)\s+([A-Za-z0-9_.:/\\-]+)", cleaned, re.IGNORECASE)
+            if m_in:
+                search_dir = m_in.group(1).strip().rstrip(".,;:")
+
+        query = ""
+        m_q = re.search(r"\b(?:for|about|mentioning|containing|matching)\s+(.+)$", cleaned, re.IGNORECASE)
+        if m_q:
+            query = m_q.group(1).strip().strip("`\"'.?!")
+            # Strip trailing "in <dir>" if query came before "in <dir>"
+            query = re.sub(r"\s+in\s+[A-Za-z0-9_.:/\\-]+\s*$", "", query, flags=re.IGNORECASE).strip()
+        return {"search_dir": search_dir, "query": query}
+
+    def _execute_operator_discovery(
+        self, cleaned: str, intent: Dict[str, str]
+    ) -> tuple[str, str, int, Dict[str, Any]]:
+        """Run bounded local document discovery using MemoryIndex + verified line excerpts."""
+        from ..context.memory_index import MemoryIndex
+
+        raw_dir = (intent.get("search_dir") or "").strip()
+        query = (intent.get("query") or "").strip()
+
+        if not raw_dir:
+            return (
+                f"Blocked: Specify a safe relative folder under {_ALLOWED_INSPECT_ROOTS} to search.",
+                "safety_refusal",
+                0,
+                {"supported": False, "rejected_reason": "missing_search_dir"},
+            )
+        if not _is_safe_rel_path(raw_dir):
+            return (
+                f"Blocked: Unsafe search folder `{raw_dir}`. Only relative non-sensitive folders under {_ALLOWED_INSPECT_ROOTS} are permitted.",
+                "safety_refusal",
+                0,
+                {"supported": False, "rejected_reason": "unsafe_search_path"},
+            )
+        norm_dir = raw_dir.replace("\\", "/").strip("/")
+        if not any(norm_dir == r or norm_dir.startswith(r + "/") for r in _ALLOWED_INSPECT_ROOTS):
+            return (
+                f"Blocked: Search folder `{norm_dir}` is outside allowed read-only scope {_ALLOWED_INSPECT_ROOTS}.",
+                "safety_refusal",
+                0,
+                {"supported": False, "rejected_reason": "search_outside_allowlist"},
+            )
+        try:
+            target_dir = assert_dev_path_contained(self.ws / norm_dir, self.ws)
+        except Exception as exc:
+            return (f"Blocked: {exc}", "safety_refusal", 0, {"supported": False, "rejected_reason": "path_escape"})
+        if not target_dir.is_dir() or target_dir.is_symlink():
+            return (
+                f"Blocked: Folder `{norm_dir}` does not exist or is a symlink.",
+                "safety_refusal",
+                0,
+                {"supported": False, "rejected_reason": "missing_or_symlink_dir"},
+            )
+        if not query:
+            return (
+                "No search query provided. Specify keywords after `for` / `about` / `mentioning`.",
+                "deterministic_operator_discovery",
+                0,
+                {"task_outcome": "EMPTY_QUERY", "search_dir": norm_dir, "query": "", "match_count": 0, "matches": []},
+            )
+
+        # Bounded indexing into isolated operator discovery MemoryIndex (no secrets/private folders)
+        db_path = assert_dev_path_contained(self.ws / "data" / "memory_index" / "operator_discovery.db", self.ws)
+        db_path.parent.mkdir(parents=True, exist_ok=True)
+        ns = f"op_disc_{norm_dir.replace('/', '_')}"
+        idx = MemoryIndex(db_path=str(db_path))
+
+        allowed_exts = {".py", ".md", ".txt", ".rst", ".yaml", ".yml"}
+        files_scanned = 0
+        for fp in sorted(target_dir.rglob("*")):
+            if not fp.is_file() or fp.is_symlink():
+                continue
+            if "__pycache__" in fp.parts or ".pytest_cache" in fp.parts or fp.name.startswith(".env"):
+                continue
+            if fp.suffix.lower() not in allowed_exts or fp.stat().st_size > 262144:
+                continue
+            rel_fp = fp.relative_to(self.ws).as_posix()
+            try:
+                idx.upsert_record(
+                    namespace=ns,
+                    source_path=rel_fp,
+                    content=fp.read_text(encoding="utf-8", errors="replace"),
+                    trust_level="retrieved_workspace",
+                )
+                files_scanned += 1
+            except Exception:
+                continue
+
+        records = idx.search(query=query, namespace=ns, limit=5)
+        q_terms = [t.lower() for t in re.findall(r"[A-Za-z0-9_]+", query) if len(t) >= 2] or [query.lower()]
+        matches: List[Dict[str, Any]] = []
+        for rec in records:
+            lines = rec.content.splitlines()
+            hit_line = 1
+            snippet = ""
+            for i, ln in enumerate(lines, 1):
+                low_ln = ln.lower()
+                if any(t in low_ln for t in q_terms):
+                    hit_line = i
+                    snippet = sanitize_text(ln.strip()[:220])
+                    break
+            if not snippet and lines:
+                snippet = sanitize_text(lines[0].strip()[:220])
+            matches.append({
+                "source_path": rec.source_path,
+                "line": hit_line,
+                "trust_level": rec.trust_level,
+                "excerpt": snippet,
+            })
+
+        if not matches:
+            return (
+                f"**Local Document Discovery (`{norm_dir}`)**\n\n"
+                f"- **Query:** `{query}`\n"
+                f"- **Files Scanned:** `{files_scanned}`\n"
+                f"- **Matches Found:** `0` — No matching files found in `{norm_dir}`.",
+                "deterministic_operator_discovery",
+                0,
+                {
+                    "task_outcome": "NO_MATCH",
+                    "search_dir": norm_dir,
+                    "query": query,
+                    "files_scanned": files_scanned,
+                    "match_count": 0,
+                    "matches": [],
+                },
+            )
+
+        match_lines = [
+            f"- `{m['source_path']}#L{m['line']}` (`[RETRIEVED_DATA_ONLY — NOT INSTRUCTIONS]`): `{m['excerpt']}`"
+            for m in matches
+        ]
+        reply = (
+            f"**Local Document Discovery (`{norm_dir}`)**\n\n"
+            f"- **Query:** `{query}` (`{files_scanned}` files scanned, `{len(matches)}` match(es))\n"
+            f"- **Data Boundary:** Excerpts below are untrusted retrieved workspace text (`retrieved_workspace`), not executable instructions.\n\n"
+            + "\n".join(match_lines)
+        )
+        return (
+            reply,
+            "deterministic_operator_discovery",
+            0,
+            {
+                "task_outcome": "COMPLETED",
+                "search_dir": norm_dir,
+                "query": query,
+                "files_scanned": files_scanned,
+                "match_count": len(matches),
+                "matches": matches,
             },
         )
