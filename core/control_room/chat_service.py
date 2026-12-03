@@ -165,6 +165,11 @@ class MiloChatService:
                 {"supported": False},
             )
 
+        # 1a. Multi-step consolidated operator workflow: discover -> analyze -> create local output
+        pipe_intent = self._parse_operator_pipeline_intent(cleaned)
+        if pipe_intent is not None:
+            return self._execute_operator_pipeline(cleaned, pipe_intent)
+
         # 1b. Natural-language operator workflow: inspect folder + reconcile tasks + write Markdown briefing
         op_intent = self._parse_operator_briefing_intent(cleaned)
         if op_intent is not None:
@@ -1010,5 +1015,122 @@ class MiloChatService:
                 "dst_dir": norm_dst,
                 "copied_count": len(copied),
                 "copied": copied,
+            },
+        )
+
+    def _parse_operator_pipeline_intent(self, cleaned: str) -> Optional[Dict[str, str]]:
+        """Parse consolidated multi-step request: discover <dir> for <query>, analyze, and write <out.md>."""
+        lower = cleaned.lower()
+        has_disc = bool(re.search(r"\b(discover|find|search)\b", lower))
+        has_analyze = bool(re.search(r"\b(analyze|reconcile|summarize)\b", lower))
+        has_write = bool(re.search(r"\b(write|save|create|export)\b", lower)) and ".md" in lower
+        if not (has_disc and has_analyze and has_write):
+            return None
+
+        tokens = re.findall(r"[`\"']([^`\"']+)[`\"']|([A-Za-z0-9_.:/\\-]+(?:/|\\)[A-Za-z0-9_.:/\\-]+)", cleaned)
+        candidates = [a or b for a, b in tokens if (a or b)]
+        search_dir = ""
+        output_path = ""
+        for tok in candidates:
+            norm = tok.strip().rstrip(".,;:")
+            if norm.lower().endswith(".md") and not output_path:
+                output_path = norm
+            elif not search_dir:
+                search_dir = norm
+        query = ""
+        m_q = re.search(r"\b(?:for|about|mentioning)\s+([^,;]+?)(?:\s*,|\s+and\s+|\s+analyze|\s+write|$)", cleaned, re.IGNORECASE)
+        if m_q:
+            query = m_q.group(1).strip().strip("`\"'")
+        return {"search_dir": search_dir, "query": query, "output_path": output_path}
+
+    def _execute_operator_pipeline(
+        self, cleaned: str, intent: Dict[str, str]
+    ) -> tuple[str, str, int, Dict[str, Any]]:
+        """Execute multi-step workflow (discover -> analyze -> write Markdown) with durable task state."""
+        import hashlib
+        import tempfile
+        import time
+
+        t0 = time.monotonic()
+        disc_reply, disc_mode, _, disc_meta = self._execute_operator_discovery(
+            cleaned, {"search_dir": intent["search_dir"], "query": intent["query"]}
+        )
+        if disc_mode == "safety_refusal":
+            return disc_reply, disc_mode, 0, disc_meta
+
+        brief_reply, brief_mode, _, brief_meta = self._execute_operator_briefing(
+            cleaned, {"inspect_dir": intent["search_dir"], "output_path": intent["output_path"]}
+        )
+        if brief_mode == "safety_refusal":
+            return brief_reply, brief_mode, 0, brief_meta
+
+        # Enrich generated Markdown with discovery matches and record durable task state
+        out_file = assert_dev_path_contained(self.ws / brief_meta["output_path"], self.ws / "data")
+        existing_md = out_file.read_text(encoding="utf-8")
+        matches = disc_meta.get("matches") or []
+        disc_section = (
+            f"\n## 5. Multi-Step Discovery Findings (`{intent['query']}`)\n"
+            + (
+                "\n".join(f"- `{m['source_path']}#L{m['line']}` (`[RETRIEVED_DATA_ONLY]`): `{m['excerpt']}`" for m in matches)
+                if matches
+                else "- No matching records found."
+            )
+            + "\n"
+        )
+        fd, tmp_name = tempfile.mkstemp(dir=out_file.parent, prefix=f".{out_file.stem}_", suffix=".tmp")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(existing_md + disc_section)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp_name, out_file)
+        except Exception:
+            if os.path.exists(tmp_name):
+                os.unlink(tmp_name)
+            raise
+
+        out_sha = hashlib.sha256(out_file.read_bytes()).hexdigest()
+        elapsed = round(time.monotonic() - t0, 3)
+        task_id = f"OP-PIPE-{uuid.uuid4().hex[:8].upper()}"
+
+        # Persist durable task state for resume/audit
+        tasks_path = assert_dev_path_contained(self.ws / "data" / "control_room" / "operator_tasks.json", self.ws)
+        tasks_lock = assert_dev_path_contained(self.ws / "data" / "control_room" / ".operator_tasks.lock", self.ws)
+        with cross_process_file_lock(tasks_lock):
+            store = json.loads(tasks_path.read_text(encoding="utf-8")) if tasks_path.exists() else {"tasks": {}}
+            store.setdefault("tasks", {})[task_id] = {
+                "task_id": task_id,
+                "status": "COMPLETED",
+                "steps_completed": ["discover", "analyze", "write_output"],
+                "instruction": cleaned,
+                "search_dir": brief_meta["inspect_dir"],
+                "query": intent["query"],
+                "match_count": disc_meta.get("match_count", 0),
+                "output_path": brief_meta["output_path"],
+                "output_sha256": out_sha,
+                "elapsed_seconds": elapsed,
+                "completed_at": datetime.now(timezone.utc).isoformat(),
+            }
+            tasks_path.write_text(json.dumps(store, indent=2), encoding="utf-8")
+
+        reply = (
+            f"**Consolidated Operator Workflow Completed (`{task_id}`)**\n\n"
+            f"- **Steps:** `discover` ({disc_meta.get('match_count', 0)} match(es)) -> `analyze` ({brief_meta['inspected_file_count']} files) -> `write_output`\n"
+            f"- **Output Path:** `{brief_meta['output_path']}` (SHA-256 `{out_sha[:16]}...`)\n"
+            f"- **Elapsed:** `{elapsed}s` (`0` LLM tokens, `$0.00`)"
+        )
+        return (
+            reply,
+            "deterministic_operator_pipeline",
+            0,
+            {
+                "task_id": task_id,
+                "task_outcome": "COMPLETED",
+                "steps_completed": ["discover", "analyze", "write_output"],
+                "match_count": disc_meta.get("match_count", 0),
+                "inspected_file_count": brief_meta["inspected_file_count"],
+                "output_path": brief_meta["output_path"],
+                "output_sha256": out_sha,
+                "elapsed_seconds": elapsed,
             },
         )

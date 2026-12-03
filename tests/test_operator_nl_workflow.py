@@ -191,3 +191,38 @@ def test_file_organize_two_input_sets_preview_apply_no_overwrite_and_escape(tmp_
     with patch("core.self_dev.dev_activation._is_reparse_or_symlink", return_value=True):
         rj = svc.handle_user_message("Organize data/scratch_a into data/organized_j", confirm_goal_submit=True)["assistant_message"]
         assert rj["mode"] == "safety_refusal"
+
+
+def test_operator_consolidated_pipeline_and_cli_resume(tmp_path: Path):
+    import subprocess, sys
+
+    (tmp_path / "core" / "mod").mkdir(parents=True)
+    (tmp_path / "core" / "mod" / "planner.py").write_text("class DailyPlanner:\n    pass\n", encoding="utf-8")
+
+    svc = _make_service(tmp_path)
+    res = svc.handle_user_message(
+        "Discover core/mod for DailyPlanner, analyze and write briefing to data/briefings/q6_test.md",
+        confirm_goal_submit=True,
+    )["assistant_message"]
+    assert res["mode"] == "deterministic_operator_pipeline"
+    assert res["tokens_used"] == 0
+    assert res["metadata"]["task_outcome"] == "COMPLETED"
+    assert res["metadata"]["match_count"] >= 1
+    out_file = tmp_path / res["metadata"]["output_path"]
+    assert out_file.is_file()
+    txt = out_file.read_text(encoding="utf-8")
+    assert "core/mod/planner.py" in txt
+    assert "Multi-Step Discovery Findings" in txt
+
+    tid = res["metadata"]["task_id"]
+    cli_script = str(Path(__file__).resolve().parent.parent / "scripts" / "milo_operator.py")
+    proc = subprocess.run(
+        [sys.executable, "-B", cli_script, "--workspace", str(tmp_path), "--resume-task-id", tid],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    payload = json.loads(proc.stdout)
+    assert payload["status"] == "RESUMED_STATE"
+    assert payload["task"]["task_id"] == tid
+    assert payload["task"]["output_sha256"] == res["metadata"]["output_sha256"]
