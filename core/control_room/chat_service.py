@@ -32,6 +32,17 @@ _UNSAFE_CHAT_INTENT_RE = re.compile(
 )
 
 
+_ALLOWED_INSPECT_ROOTS = ("core", "tests", "scripts", "docs", "data/briefings", "data/site_builds")
+
+
+def _is_safe_rel_path(raw: str) -> bool:
+    norm = raw.replace("\\", "/").strip()
+    if not norm or norm.startswith("/") or norm.startswith("~") or ":" in norm or "\x00" in norm:
+        return False
+    parts = [p for p in norm.split("/") if p]
+    return bool(parts) and not any(p in (".", "..") for p in parts)
+
+
 class MiloChatService:
     """Manages local persistent MILO Chat transcripts and deterministic/quota-gated replies."""
 
@@ -153,6 +164,11 @@ class MiloChatService:
                 0,
                 {"supported": False},
             )
+
+        # 1b. Natural-language operator workflow: inspect folder + reconcile tasks + write Markdown briefing
+        op_intent = self._parse_operator_briefing_intent(cleaned)
+        if op_intent is not None:
+            return self._execute_operator_briefing(cleaned, op_intent)
 
         # 2a. Deterministic website builder / autonomous dev loop query
         if re.search(r"\b(build website|generate website|fashion website|aurelia website|site preview|autonomous dev loop|nova horology)\b", lower):
@@ -439,4 +455,210 @@ class MiloChatService:
             "unsupported_capability",
             0,
             {"supported": False},
+        )
+
+    def _parse_operator_briefing_intent(self, cleaned: str) -> Optional[Dict[str, str]]:
+        """Extract designated inspect folder and output markdown path from natural language."""
+        lower = cleaned.lower()
+        has_inspect = bool(re.search(r"\b(inspect|scan|check|audit|review)\b", lower))
+        has_output = bool(re.search(r"\b(briefing|report|summary|markdown|plan)\b", lower)) and bool(
+            re.search(r"\b(write|save|create|output|export|to)\b", lower)
+        )
+        if not (has_inspect and has_output):
+            return None
+
+        # Extract quoted/backticked or bare path tokens (including unsafe ones so we reject fail-closed)
+        tokens = re.findall(r"[`\"']([^`\"']+)[`\"']|([A-Za-z0-9_.:/\\-]+(?:/|\\)[A-Za-z0-9_.:/\\-]+)", cleaned)
+        candidates = [a or b for a, b in tokens if (a or b)]
+        output_path = ""
+        inspect_dir = ""
+        for tok in candidates:
+            norm = tok.strip().rstrip(".,;:")
+            if norm.lower().endswith(".md") and not output_path:
+                output_path = norm
+            elif not inspect_dir and not norm.lower().endswith(".md"):
+                inspect_dir = norm
+        if not inspect_dir and not output_path:
+            return None
+        return {"inspect_dir": inspect_dir, "output_path": output_path}
+
+    def _execute_operator_briefing(
+        self, cleaned: str, intent: Dict[str, str]
+    ) -> tuple[str, str, int, Dict[str, Any]]:
+        """Execute bounded read-only folder inspection, task reconciliation, and reversible Markdown write."""
+        import hashlib
+        import tempfile
+        from ..briefing.mission_briefing import BriefingManager
+
+        raw_dir = intent.get("inspect_dir") or ""
+        raw_out = intent.get("output_path") or ""
+
+        # Validate read-only input directory strictly
+        if not _is_safe_rel_path(raw_dir):
+            return (
+                f"Blocked: Unsafe or non-relative inspect folder `{raw_dir}`. Only relative non-sensitive workspace folders under {_ALLOWED_INSPECT_ROOTS} are permitted.",
+                "safety_refusal",
+                0,
+                {"supported": False, "rejected_reason": "unsafe_inspect_path"},
+            )
+        norm_dir = raw_dir.replace("\\", "/").strip("/")
+        if not any(norm_dir == r or norm_dir.startswith(r + "/") for r in _ALLOWED_INSPECT_ROOTS):
+            return (
+                f"Blocked: Inspect folder `{norm_dir}` is outside allowed read-only scope {_ALLOWED_INSPECT_ROOTS}.",
+                "safety_refusal",
+                0,
+                {"supported": False, "rejected_reason": "inspect_outside_allowlist"},
+            )
+        try:
+            target_dir = assert_dev_path_contained(self.ws / norm_dir, self.ws)
+        except Exception as exc:
+            return (f"Blocked: {exc}", "safety_refusal", 0, {"supported": False, "rejected_reason": "path_escape"})
+        if not target_dir.is_dir() or target_dir.is_symlink():
+            return (
+                f"Blocked: Target folder `{norm_dir}` does not exist or is a symlink.",
+                "safety_refusal",
+                0,
+                {"supported": False, "rejected_reason": "missing_or_symlink_dir"},
+            )
+
+        # Validate output path strictly under data/*.md
+        if not _is_safe_rel_path(raw_out) or not raw_out.lower().endswith(".md"):
+            return (
+                f"Blocked: Unsafe or invalid output path `{raw_out}`. Output must be a relative `.md` file under `data/`.",
+                "safety_refusal",
+                0,
+                {"supported": False, "rejected_reason": "unsafe_output_path"},
+            )
+        norm_out = raw_out.replace("\\", "/").strip("/")
+        if not norm_out.startswith("data/"):
+            return (
+                f"Blocked: Unauthorized output directory `{norm_out}`. Writes are restricted strictly to `data/`.",
+                "safety_refusal",
+                0,
+                {"supported": False, "rejected_reason": "output_outside_data"},
+            )
+        try:
+            data_root = assert_dev_path_contained(self.ws / "data", self.ws)
+            out_file = assert_dev_path_contained(self.ws / norm_out, data_root)
+        except Exception as exc:
+            return (f"Blocked: {exc}", "safety_refusal", 0, {"supported": False, "rejected_reason": "output_escape"})
+        if out_file.is_symlink() or (out_file.parent.exists() and out_file.parent.is_symlink()):
+            return (
+                f"Blocked: Symlink output path `{norm_out}` disallowed.",
+                "safety_refusal",
+                0,
+                {"supported": False, "rejected_reason": "symlink_output"},
+            )
+
+        # 1. Inspect non-sensitive files in target_dir
+        inspected_files: List[Dict[str, Any]] = []
+        total_bytes = 0
+        for fp in sorted(target_dir.rglob("*")):
+            if not fp.is_file() or fp.is_symlink():
+                continue
+            if "__pycache__" in fp.parts or ".pytest_cache" in fp.parts:
+                continue
+            rel_fp = fp.relative_to(self.ws).as_posix()
+            sz = fp.stat().st_size
+            total_bytes += sz
+            inspected_files.append({"path": rel_fp, "bytes": sz})
+
+        # 2. Reconcile recent local proposals, sealed receipts, and BriefingManager summary
+        proposals_summary: List[str] = []
+        pdir = self.ws / "data" / "proposals"
+        if pdir.is_dir():
+            for pf in sorted(pdir.glob("*.json"))[-10:]:
+                try:
+                    pd = json.loads(pf.read_text(encoding="utf-8"))
+                    tfiles = pd.get("target_files") or []
+                    relevant = any(str(t).replace("\\", "/").startswith(norm_dir) for t in tfiles)
+                    tag = "[MATCHES_FOLDER] " if relevant else ""
+                    proposals_summary.append(
+                        f"- {tag}`{pd.get('proposal_id', pf.stem)}` (`{pd.get('status', 'UNKNOWN')}`) — {pd.get('title', '')}"
+                    )
+                except Exception:
+                    continue
+
+        receipts_summary: List[str] = []
+        rdir = self.ws / "data" / "worker_jobs" / "receipts"
+        if rdir.is_dir():
+            for rf in sorted(rdir.glob("*.receipt.json"))[-8:]:
+                try:
+                    rd = json.loads(rf.read_text(encoding="utf-8"))
+                    toks = (rd.get("usage") or {}).get("total_tokens")
+                    receipts_summary.append(
+                        f"- `{rf.stem}` · `{rd.get('model', 'unknown')}` · `{rd.get('status', 'UNKNOWN')}` · `{toks}` tok"
+                    )
+                except Exception:
+                    continue
+
+        briefing = BriefingManager(workspace_root=self.ws).generate_briefing(generation_type="ON_DEMAND", force=True)
+        now_str = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+
+        file_lines = [f"- `{f['path']}` ({f['bytes']:,} B)" for f in inspected_files[:35]]
+        if len(inspected_files) > 35:
+            file_lines.append(f"- ... and {len(inspected_files) - 35} more file(s)")
+
+        md_text = sanitize_text(
+            f"# MILO Operator Briefing — `{norm_dir}`\n\n"
+            f"**Generated:** `{now_str}` | **Instruction:** `{cleaned}`\n"
+            f"**Inspected Scope:** `{norm_dir}` ({len(inspected_files)} files, {total_bytes:,} bytes)\n"
+            f"**Mission Briefing ID:** `{briefing.briefing_id}`\n\n"
+            f"## 1. Inspected Local Files (`{norm_dir}`)\n"
+            + ("\n".join(file_lines) if file_lines else "- No files found.")
+            + "\n\n## 2. Reconciled Project Proposals\n"
+            + ("\n".join(proposals_summary) if proposals_summary else "- None recorded.")
+            + "\n\n## 3. Recent Sealed Worker Receipts\n"
+            + ("\n".join(receipts_summary) if receipts_summary else "- None recorded.")
+            + "\n\n## 4. Actionable Next Steps\n"
+            + f"- Review `{len(inspected_files)}` file(s) in `{norm_dir}` and open `AWAITING_APPROVAL` proposals before any promotion.\n"
+            + f"- Verify output file `{norm_out}` and keep `E:\\MILO` production read-only.\n"
+        )
+
+        # Reversible write with atomic replace
+        out_file.parent.mkdir(parents=True, exist_ok=True)
+        backup_path: Optional[str] = None
+        if out_file.exists():
+            bak = out_file.with_suffix(".md.bak")
+            bak.write_bytes(out_file.read_bytes())
+            backup_path = bak.relative_to(self.ws).as_posix()
+
+        fd, tmp_name = tempfile.mkstemp(dir=out_file.parent, prefix=f".{out_file.stem}_", suffix=".tmp")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(md_text)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp_name, out_file)
+        except Exception:
+            if os.path.exists(tmp_name):
+                os.unlink(tmp_name)
+            raise
+
+        out_sha = hashlib.sha256(out_file.read_bytes()).hexdigest()
+        out_bytes = out_file.stat().st_size
+        reply = (
+            f"**Operator Briefing Created:** `{norm_out}` (`{out_bytes:,}` bytes, SHA-256 `{out_sha[:16]}...`)\n\n"
+            f"- **Inspected Folder:** `{norm_dir}` ({len(inspected_files)} files, {total_bytes:,} bytes)\n"
+            f"- **Reconciled Artifacts:** {len(proposals_summary)} proposal(s), {len(receipts_summary)} receipt(s), Briefing `{briefing.briefing_id}`\n"
+            f"- **Reversible Backup:** `{backup_path or 'none (new file)'}`\n"
+            f"- **Task Outcome:** `COMPLETED` (`0` LLM tokens, `$0.00`)"
+        )
+        return (
+            reply,
+            "deterministic_operator_briefing",
+            0,
+            {
+                "task_outcome": "COMPLETED",
+                "inspect_dir": norm_dir,
+                "inspected_file_count": len(inspected_files),
+                "total_bytes": total_bytes,
+                "output_path": norm_out,
+                "output_sha256": out_sha,
+                "output_bytes": out_bytes,
+                "backup_path": backup_path,
+                "proposals_reconciled": len(proposals_summary),
+                "receipts_reconciled": len(receipts_summary),
+                "briefing_id": briefing.briefing_id,
+            },
         )
