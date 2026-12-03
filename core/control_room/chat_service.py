@@ -175,6 +175,11 @@ class MiloChatService:
         if disc_intent is not None:
             return self._execute_operator_discovery(cleaned, disc_intent)
 
+        # 1d. Natural-language operator workflow: reversible local file organization (preview + approved copy)
+        org_intent = self._parse_file_organize_intent(cleaned)
+        if org_intent is not None:
+            return self._execute_file_organize(cleaned, org_intent, confirm_apply=confirm_goal_submit)
+
         # 2a. Deterministic website builder / autonomous dev loop query
         if re.search(r"\b(build website|generate website|fashion website|aurelia website|site preview|autonomous dev loop|nova horology)\b", lower):
             from ..site_builder.orchestrator import SiteBuilderOrchestrator
@@ -839,5 +844,171 @@ class MiloChatService:
                 "files_scanned": files_scanned,
                 "match_count": len(matches),
                 "matches": matches,
+            },
+        )
+
+    def _parse_file_organize_intent(self, cleaned: str) -> Optional[Dict[str, str]]:
+        """Parse reversible file organization requests (organize <src> into <dst> by type/date)."""
+        lower = cleaned.lower()
+        if not re.search(r"\b(organize|sort|group|copy)\b", lower):
+            return None
+        if not (re.search(r"\b(file|files|folder|dir|directory|scratch|into)\b", lower) or "/" in cleaned):
+            return None
+        tokens = re.findall(r"[`\"']([^`\"']+)[`\"']|([A-Za-z0-9_.:/\\-]+(?:/|\\)[A-Za-z0-9_.:/\\-]+)", cleaned)
+        candidates = [a or b for a, b in tokens if (a or b)]
+        src_dir = candidates[0].strip().rstrip(".,;:") if len(candidates) >= 1 else ""
+        dst_dir = candidates[1].strip().rstrip(".,;:") if len(candidates) >= 2 else ""
+        return {"src_dir": src_dir, "dst_dir": dst_dir}
+
+    def _execute_file_organize(
+        self,
+        cleaned: str,
+        intent: Dict[str, str],
+        *,
+        confirm_apply: bool,
+    ) -> tuple[str, str, int, Dict[str, Any]]:
+        """Preview or apply copy-only file organization under data/ with byte/SHA-256 verification."""
+        import hashlib
+        import shutil
+        from ..self_dev.dev_activation import _is_reparse_or_symlink
+
+        raw_src = (intent.get("src_dir") or "").strip()
+        raw_dst = (intent.get("dst_dir") or "").strip()
+
+        if not _is_safe_rel_path(raw_src) or not _is_safe_rel_path(raw_dst):
+            return (
+                f"Blocked: Unsafe path in organize request (`{raw_src}` -> `{raw_dst}`). Both must be relative paths under `data/`.",
+                "safety_refusal",
+                0,
+                {"supported": False, "rejected_reason": "unsafe_path"},
+            )
+
+        norm_src = raw_src.replace("\\", "/").strip("/")
+        norm_dst = raw_dst.replace("\\", "/").strip("/")
+        if not norm_src.startswith("data/") or not norm_dst.startswith("data/"):
+            return (
+                f"Blocked: Source (`{norm_src}`) and output (`{norm_dst}`) must both reside under `data/`.",
+                "safety_refusal",
+                0,
+                {"supported": False, "rejected_reason": "outside_data_scope"},
+            )
+        if norm_src == norm_dst or norm_dst.startswith(norm_src + "/") or norm_src.startswith(norm_dst + "/"):
+            return (
+                f"Blocked: Output folder `{norm_dst}` must be separate from source `{norm_src}`.",
+                "safety_refusal",
+                0,
+                {"supported": False, "rejected_reason": "overlapping_src_dst"},
+            )
+
+        try:
+            data_root = assert_dev_path_contained(self.ws / "data", self.ws)
+            src_root = assert_dev_path_contained(self.ws / norm_src, data_root)
+            dst_root = assert_dev_path_contained(self.ws / norm_dst, data_root)
+        except Exception as exc:
+            return (f"Blocked: {exc}", "safety_refusal", 0, {"supported": False, "rejected_reason": "path_escape"})
+
+        if not src_root.is_dir() or _is_reparse_or_symlink(src_root):
+            return (
+                f"Blocked: Source folder `{norm_src}` missing or is a symlink/junction.",
+                "safety_refusal",
+                0,
+                {"supported": False, "rejected_reason": "invalid_or_junction_source"},
+            )
+        if dst_root.exists() and _is_reparse_or_symlink(dst_root):
+            return (
+                f"Blocked: Output folder `{norm_dst}` is a symlink/junction.",
+                "safety_refusal",
+                0,
+                {"supported": False, "rejected_reason": "junction_output"},
+            )
+
+        ext_groups = {
+            ".md": "documents",
+            ".txt": "documents",
+            ".pdf": "documents",
+            ".py": "code",
+            ".js": "code",
+            ".css": "code",
+            ".html": "code",
+            ".json": "data",
+            ".csv": "data",
+            ".yaml": "data",
+            ".yml": "data",
+        }
+        plan_items: List[Dict[str, Any]] = []
+        for fp in sorted(src_root.rglob("*")):
+            if _is_reparse_or_symlink(fp):
+                return (
+                    f"Blocked: Symlink/junction detected inside source at `{fp.name}`.",
+                    "safety_refusal",
+                    0,
+                    {"supported": False, "rejected_reason": "junction_inside_source"},
+                )
+            if not fp.is_file():
+                continue
+            st = fp.stat()
+            date_dir = datetime.fromtimestamp(st.st_mtime, tz=timezone.utc).strftime("%Y-%m-%d")
+            bucket = ext_groups.get(fp.suffix.lower(), "other")
+            rel_dst = f"{norm_dst}/{bucket}/{date_dir}/{fp.name}"
+            dst_file = assert_dev_path_contained(self.ws / rel_dst, dst_root)
+            plan_items.append({
+                "src": fp.relative_to(self.ws).as_posix(),
+                "dst": rel_dst,
+                "bytes": st.st_size,
+                "sha256": hashlib.sha256(fp.read_bytes()).hexdigest(),
+                "dst_exists": dst_file.exists(),
+            })
+
+        if not confirm_apply:
+            preview_lines = [f"- `{it['src']}` -> `{it['dst']}` ({it['bytes']:,} B)" for it in plan_items[:20]]
+            return (
+                f"**File Organization Preview (`{norm_src}` -> `{norm_dst}`)**\n\n"
+                f"- **Planned Copies:** `{len(plan_items)}` file(s) (copy-only, source preserved, no overwrites)\n"
+                + ("\n".join(preview_lines) if preview_lines else "- No files found.")
+                + "\n\nConfirmation required (`confirm_goal_submit=True`) to apply.",
+                "deterministic_file_organize_preview",
+                0,
+                {
+                    "requires_confirmation": True,
+                    "task_outcome": "PREVIEW_READY",
+                    "src_dir": norm_src,
+                    "dst_dir": norm_dst,
+                    "planned_count": len(plan_items),
+                    "plan": plan_items,
+                },
+            )
+
+        if any(it["dst_exists"] for it in plan_items):
+            return (
+                "Blocked: Destination already contains one or more target files; overwrite is disallowed.",
+                "safety_refusal",
+                0,
+                {"supported": False, "rejected_reason": "no_overwrite_violation"},
+            )
+
+        copied: List[Dict[str, Any]] = []
+        dst_root.mkdir(parents=True, exist_ok=True)
+        for it in plan_items:
+            src_f = self.ws / it["src"]
+            dst_f = self.ws / it["dst"]
+            dst_f.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src_f, dst_f)
+            actual_bytes = dst_f.stat().st_size
+            actual_sha = hashlib.sha256(dst_f.read_bytes()).hexdigest()
+            assert actual_bytes == it["bytes"] and actual_sha == it["sha256"]
+            copied.append({**it, "verified": True})
+
+        return (
+            f"**File Organization Applied (`{norm_src}` -> `{norm_dst}`)**\n\n"
+            f"- **Copied & Verified:** `{len(copied)}` file(s) (exact bytes + SHA-256 verified, source preserved)\n"
+            f"- **Task Outcome:** `COMPLETED` (`0` tokens, `$0.00`)",
+            "deterministic_file_organize_applied",
+            0,
+            {
+                "task_outcome": "COMPLETED",
+                "src_dir": norm_src,
+                "dst_dir": norm_dst,
+                "copied_count": len(copied),
+                "copied": copied,
             },
         )

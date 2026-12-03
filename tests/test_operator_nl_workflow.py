@@ -137,3 +137,57 @@ def test_operator_discovery_two_queries_no_match_empty_and_safety(tmp_path: Path
     for bad in ("Search config for secret", "Find files in ../outside for token"):
         res = svc.handle_user_message(bad)["assistant_message"]
         assert res["mode"] == "safety_refusal"
+
+
+def test_file_organize_two_input_sets_preview_apply_no_overwrite_and_escape(tmp_path: Path):
+    from unittest.mock import patch
+
+    (tmp_path / "data" / "scratch_a").mkdir(parents=True)
+    (tmp_path / "data" / "scratch_a" / "note.md").write_text("# Note\n", encoding="utf-8")
+    (tmp_path / "data" / "scratch_a" / "mod.py").write_text("x = 42\n", encoding="utf-8")
+    (tmp_path / "data" / "scratch_a" / "cfg.json").write_text('{"a": 1}\n', encoding="utf-8")
+
+    (tmp_path / "data" / "scratch_b").mkdir(parents=True)
+    (tmp_path / "data" / "scratch_b" / "log.txt").write_text("ok\n", encoding="utf-8")
+    (tmp_path / "data" / "scratch_b" / "blob.bin").write_bytes(b"\x00\x01\x02\x03")
+
+    svc = _make_service(tmp_path)
+
+    # Set 1: Preview then Apply
+    p1 = svc.handle_user_message("Organize data/scratch_a into data/organized_a by type and date", confirm_goal_submit=False)["assistant_message"]
+    assert p1["mode"] == "deterministic_file_organize_preview"
+    assert p1["metadata"]["planned_count"] == 3
+    assert not (tmp_path / "data" / "organized_a").exists()
+
+    a1 = svc.handle_user_message("Organize data/scratch_a into data/organized_a by type and date", confirm_goal_submit=True)["assistant_message"]
+    assert a1["mode"] == "deterministic_file_organize_applied"
+    assert a1["metadata"]["copied_count"] == 3
+    for item in a1["metadata"]["copied"]:
+        assert item["verified"] is True
+        assert (tmp_path / item["src"]).is_file()
+        assert (tmp_path / item["dst"]).read_bytes() == (tmp_path / item["src"]).read_bytes()
+
+    # No-overwrite check on re-apply
+    dup = svc.handle_user_message("Organize data/scratch_a into data/organized_a by type and date", confirm_goal_submit=True)["assistant_message"]
+    assert dup["mode"] == "safety_refusal"
+    assert dup["metadata"]["rejected_reason"] == "no_overwrite_violation"
+
+    # Set 2: Distinct input set
+    a2 = svc.handle_user_message("Organize data/scratch_b into data/organized_b by type and date", confirm_goal_submit=True)["assistant_message"]
+    assert a2["mode"] == "deterministic_file_organize_applied"
+    assert a2["metadata"]["copied_count"] == 2
+    for item in a2["metadata"]["copied"]:
+        assert (tmp_path / item["dst"]).read_bytes() == (tmp_path / item["src"]).read_bytes()
+
+    # Escapes, outside data/, overlapping src/dst, and junction detection
+    for bad in (
+        "Organize data/../outside into data/organized_c",
+        "Organize core/alpha into data/organized_c",
+        "Organize data/scratch_a into data/scratch_a/sub",
+    ):
+        r = svc.handle_user_message(bad, confirm_goal_submit=True)["assistant_message"]
+        assert r["mode"] == "safety_refusal"
+
+    with patch("core.self_dev.dev_activation._is_reparse_or_symlink", return_value=True):
+        rj = svc.handle_user_message("Organize data/scratch_a into data/organized_j", confirm_goal_submit=True)["assistant_message"]
+        assert rj["mode"] == "safety_refusal"
