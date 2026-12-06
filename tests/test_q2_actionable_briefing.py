@@ -39,7 +39,7 @@ def test_actionable_briefing_with_real_pending_objectives_and_reminders(tmp_path
 
     gen = ExecutiveBriefingGenerator(workspace_root=tmp_path)
     soon = (datetime.now(timezone.utc) + timedelta(hours=3)).isoformat()
-    gen.obj_mgr.add_objective(
+    gen.obj_mgr.create_objective(
         objective_id="OBJ-LIVE-1",
         title="Verify Q2 pipeline delivery",
         description="Ship isolated staging deliverable",
@@ -47,13 +47,13 @@ def test_actionable_briefing_with_real_pending_objectives_and_reminders(tmp_path
         target_deadline=soon,
         context_tags=["q2", "dev"],
     )
-    gen.obj_mgr.add_objective(
+    gen.obj_mgr.create_objective(
         objective_id="OBJ-DONE-1",
         title="Already finished task",
         description="Should not appear in pending tasks",
         priority=ObjectivePriority.P2_MEDIUM,
-        status=ObjectiveStatus.COMPLETED,
     )
+    gen.obj_mgr.update_status("OBJ-DONE-1", ObjectiveStatus.COMPLETED)
     gen.rem_mgr.add_reminder(
         reminder_id="REM-1",
         title="Urgent Q2 check",
