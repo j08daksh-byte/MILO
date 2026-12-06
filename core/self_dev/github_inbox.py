@@ -29,7 +29,7 @@ import urllib.error
 import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 DEV_ROOT = Path(__file__).resolve().parent.parent.parent
 if str(DEV_ROOT) not in sys.path:
@@ -1784,6 +1784,8 @@ class GitHubInboxManager:
         workspace_root: Optional[Path] = None,
         client: Optional[GitHubClient] = None,
         config: Optional[Dict[str, Any]] = None,
+        clock: Optional[Callable[[], float]] = None,
+        provider_probe: Optional[Callable[[str, str], Tuple[bool, Optional[float], str]]] = None,
     ):
         self.ws = resolve_workspace_root(workspace_root)
         self.config = config if config is not None else self._load_config()
@@ -1803,6 +1805,97 @@ class GitHubInboxManager:
             self.ws / self.config.get("state_path", "data/github_inbox/processed_state.json"),
             self.ws,
         )
+        self._clock: Callable[[], float] = clock or time.time
+        self._provider_probe = provider_probe
+        self.quota_recovery_path = assert_dev_path_contained(
+            self.ws / "data" / "economy" / "quota_recovery_state.json",
+            self.ws,
+        )
+
+    def _get_quota_recovery(self):
+        from core.economy.quota_recovery_controller import QuotaRecoveryController
+        return QuotaRecoveryController(storage_path=self.quota_recovery_path, clock=self._clock)
+
+    @staticmethod
+    def _infer_provider_for_model(model_name: str) -> str:
+        low = str(model_name or "").lower()
+        if "codex" in low or low.startswith("gpt-"):
+            return "codex"
+        if "groq" in low or "llama" in low:
+            return "groq"
+        return "antigravity"
+
+    def _probe_provider_availability(self, provider: str, model: str) -> Tuple[bool, Optional[float], str]:
+        if self._provider_probe is not None:
+            return self._provider_probe(provider, model)
+        try:
+            from core.security.local_credential_store import LocalCredentialStore
+            inv = LocalCredentialStore(self.ws).presence_inventory(probe_runtime=True)
+            pdata = (inv.get("providers") or {}).get(provider)
+            if pdata is None:
+                return True, None, "provider_unlisted"
+            if pdata.get("eligible"):
+                return True, None, "eligible"
+            return False, None, str(pdata.get("block_reason") or "provider_unavailable_or_held")
+        except Exception as exc:
+            return False, None, f"provider_probe_error:{exc}"
+
+    @staticmethod
+    def _serialize_task_for_recovery(task: GitHubTaskRequest, *, goal_key: str) -> Dict[str, Any]:
+        from core.antigravity import sanitize_text
+        raw_payload = task.payload if isinstance(task.payload, dict) else {}
+        safe_payload = json.loads(sanitize_text(json.dumps(raw_payload, ensure_ascii=False)))
+        return {
+            "task": {
+                "task_id": task.task_id,
+                "issue_number": int(task.issue_number),
+                "comment_id": int(task.comment_id),
+                "author": str(task.author),
+                "task_type": str(task.task_type),
+                "payload": safe_payload,
+                "raw_text": sanitize_text(str(task.raw_text or "")),
+                "created_at": str(task.created_at or ""),
+                "content_hash": str(task.content_hash or ""),
+                "deadline_seconds": task.deadline_seconds,
+            },
+            "goal_key": goal_key,
+        }
+
+    def _has_ambiguous_or_held_reservation(self, task_id: str) -> bool:
+        res_file = self.ws / "data" / "github_inbox" / "pilot_budget_reservations.json"
+        if not res_file.exists():
+            return False
+        try:
+            res = json.loads(res_file.read_text(encoding="utf-8"))
+        except Exception:
+            return True
+        if not isinstance(res, dict):
+            return True
+        entry = res.get(task_id)
+        return isinstance(entry, dict) and entry.get("status") == "UNCERTAIN_SPEND_HELD"
+
+    def _is_recovery_task_authorized_and_unexpired(self, task_id: str, goal_key: str) -> Tuple[bool, str]:
+        auth_path = self.ws / "config" / "remote_pilot_authorization.json"
+        if not auth_path.exists():
+            return False, "missing_authorization"
+        try:
+            auth_cfg = json.loads(auth_path.read_text(encoding="utf-8"))
+            now_utc = datetime.fromtimestamp(self._clock(), timezone.utc)
+            exp_dt = datetime.fromisoformat(str(auth_cfg["expires_at"])).astimezone(timezone.utc)
+            if now_utc >= exp_dt:
+                return False, "authorization_expired"
+            auth_ws = auth_cfg.get("authorized_workspace_root")
+            if auth_ws and os.path.normcase(str(Path(str(auth_ws)).resolve())) != os.path.normcase(str(self.ws.resolve())):
+                return False, "workspace_mismatch"
+            scoped_map = auth_cfg.get("scoped_tasks")
+            if isinstance(scoped_map, dict) and task_id not in scoped_map:
+                # Allow non-scoped authorized goals if in authorized_goal_keys
+                allowed = {str(g).strip().lower() for g in (auth_cfg.get("authorized_goal_keys") or []) if str(g).strip()}
+                if allowed and goal_key.strip().lower() not in allowed:
+                    return False, "goal_outside_authorized_scope"
+            return True, "authorized"
+        except Exception as exc:
+            return False, f"invalid_authorization:{exc}"
 
     def _load_config(self) -> Dict[str, Any]:
         cfg_path = self.ws / "config" / "github_inbox.json"
@@ -2438,10 +2531,18 @@ class GitHubInboxManager:
         if task.task_type == "cancel":
             target_id = task.payload.get("envelope", {}).get("target_task_id") or task.payload.get("target_task_id")
             state = self.load_state()
-            if target_id and target_id in state.get("processed_tasks", {}):
-                state["processed_tasks"][target_id]["cancelled"] = True
-                state["processed_tasks"][target_id]["cancelled_at"] = datetime.now(timezone.utc).isoformat()
+            if target_id:
+                cancelled_set = set(state.get("cancelled_tasks") or [])
+                cancelled_set.add(str(target_id))
+                state["cancelled_tasks"] = sorted(cancelled_set)
+                if target_id in state.get("processed_tasks", {}):
+                    state["processed_tasks"][target_id]["cancelled"] = True
+                    state["processed_tasks"][target_id]["cancelled_at"] = datetime.now(timezone.utc).isoformat()
                 self.save_state(state)
+                try:
+                    self._get_quota_recovery().cancel_checkpoint(str(target_id))
+                except Exception:
+                    pass
             body = (
                 f"{receipt_tag}\n"
                 f"### 🛑 MILO Task Cancellation Receipt\n"
@@ -2516,8 +2617,13 @@ class GitHubInboxManager:
                 template = ALLOWED_DEV_GOAL_TEMPLATES[goal_key]
             ms_id = build_canonical_milestone_id(task.task_id, goal_key)
 
+            # Refuse quota checkpointing or dispatch if task was cancelled or had ambiguous hold
+            if self._has_ambiguous_or_held_reservation(task.task_id):
+                raise PermissionError(f"Task '{task.task_id}' has UNCERTAIN_SPEND_HELD reservation; automatic dispatch blocked.")
+
             # Validate baseline, checkout containment, goal scope, and reserve budget
             # strictly BEFORE initializing coordinator/supervisor state on disk.
+            # Non-quota validation errors (PermissionError / ValueError) propagate immediately without quota recovery.
             req_tokens = min(15000, int(task.payload.get("envelope", {}).get("token_budget") or template.token_budget))
             reserve_remote_pilot_budget(
                 self.ws,
@@ -2526,9 +2632,34 @@ class GitHubInboxManager:
                 requested_calls=1,
                 requested_tokens=req_tokens,
             )
+
+            provider_id = self._infer_provider_for_model(template.model)
+            avail, reset_at, avail_reason = self._probe_provider_availability(provider_id, template.model)
+            if not avail:
+                release_remote_pilot_budget(self.ws, task.task_id)
+                chk = self._get_quota_recovery().checkpoint_on_exhaustion(
+                    task_id=task.task_id,
+                    state_snapshot=self._serialize_task_for_recovery(task, goal_key=goal_key),
+                    provider=provider_id,
+                    model=template.model,
+                    reset_at=reset_at,
+                    reason=f"pre_dispatch_quota_or_cooldown:{avail_reason}",
+                )
+                return {
+                    "task_id": task.task_id,
+                    "status": "PAUSED_QUOTA_RECOVERY",
+                    "milestone_id": ms_id,
+                    "checkpoint_id": chk.checkpoint_id,
+                    "provider": provider_id,
+                    "model": template.model,
+                    "next_resume_at": chk.next_resume_at,
+                    "reason": avail_reason,
+                }
+
             report = None
             try:
                 from core.coordinator import MiloCoordinator
+                from core.council.economy import QuotaExhaustedPauseError
 
                 ms_spec = build_dev_goal_milestone(
                     workspace_root=self.ws,
@@ -2547,6 +2678,27 @@ class GitHubInboxManager:
                 )
                 sup.submit_milestone(ms_spec)
                 report = sup.run_milestone(ms_id)
+            except QuotaExhaustedPauseError as q_exc:
+                reconciled_clean = _reconcile_milestone_budget(self.ws, task.task_id, ms_id, report=None, exc=q_exc)
+                if reconciled_clean and not self._has_ambiguous_or_held_reservation(task.task_id):
+                    chk = self._get_quota_recovery().checkpoint_on_exhaustion(
+                        task_id=task.task_id,
+                        state_snapshot=self._serialize_task_for_recovery(task, goal_key=goal_key),
+                        provider=provider_id,
+                        model=template.model,
+                        reason=f"confirmed_quota_exhaustion:{q_exc}",
+                    )
+                    return {
+                        "task_id": task.task_id,
+                        "status": "PAUSED_QUOTA_RECOVERY",
+                        "milestone_id": ms_id,
+                        "checkpoint_id": chk.checkpoint_id,
+                        "provider": provider_id,
+                        "model": template.model,
+                        "next_resume_at": chk.next_resume_at,
+                        "reason": str(q_exc),
+                    }
+                raise
             except Exception as exc:
                 _reconcile_milestone_budget(self.ws, task.task_id, ms_id, report=None, exc=exc)
                 raise
@@ -2704,6 +2856,120 @@ class GitHubInboxManager:
                 changed = True
         return changed
 
+    def _resume_quota_paused_tasks_locked(
+        self,
+        *,
+        executed_tasks: List[Dict[str, Any]],
+        errors: List[str],
+    ) -> bool:
+        """
+        Resume eligible QuotaRecoveryController checkpoints under single-owner poll.lock.
+        Returns True if any resumed task hit another halt condition during this pass.
+        """
+        if not self.quota_recovery_path.exists():
+            return False
+        qrc = self._get_quota_recovery()
+        checkpoints = qrc.list_checkpoints()
+        if not checkpoints:
+            return False
+
+        now_iso = datetime.fromtimestamp(self._clock(), timezone.utc).isoformat()
+        _AMBIGUOUS_OR_TERMINAL = {
+            "RECOVERY_REQUIRED",
+            "INTERRUPTED_AFTER_NONCE_CONSUMPTION",
+            "NONCE_CONSUMED_DISPATCHING",
+            "COMPLETED",
+            "AWAITING_APPROVAL",
+            "STAGED_SANDBOX_TESTS_PASSED",
+            "FAILED",
+            "REJECTED",
+            "EXPIRED_OR_CANCELLED",
+        }
+        halt_coding = False
+        for chk in checkpoints:
+            if chk.status.value not in ("checkpointed", "cooling_down", "ready_to_resume"):
+                continue
+            snap = chk.state_snapshot if isinstance(chk.state_snapshot, dict) else {}
+            raw_task = snap.get("task")
+            if not isinstance(raw_task, dict) or not raw_task.get("task_id"):
+                continue
+            tid = str(raw_task["task_id"])
+            goal_key = str(snap.get("goal_key") or "")
+
+            state = self.load_state()
+            entry = (state.get("processed_tasks") or {}).get(tid) or {}
+            cancelled = tid in set(state.get("cancelled_tasks") or []) or bool(entry.get("cancelled"))
+            if cancelled:
+                qrc.cancel_checkpoint(tid)
+                state.setdefault("processed_tasks", {}).setdefault(tid, {})["status"] = "CANCELLED"
+                self.save_state(state)
+                continue
+
+            entry_status = str(entry.get("status") or "").upper()
+            if entry_status in _AMBIGUOUS_OR_TERMINAL or self._has_ambiguous_or_held_reservation(tid):
+                qrc.cancel_checkpoint(tid)
+                continue
+
+            auth_ok, auth_reason = self._is_recovery_task_authorized_and_unexpired(tid, goal_key)
+            if not auth_ok:
+                qrc.cancel_checkpoint(tid)
+                if tid in state.get("processed_tasks", {}):
+                    state["processed_tasks"][tid]["status"] = "EXPIRED_OR_CANCELLED"
+                    state["processed_tasks"][tid]["error"] = auth_reason
+                    self.save_state(state)
+                continue
+
+            decision = qrc.can_auto_resume(tid)
+            if not decision.can_resume:
+                continue
+
+            avail, _reset_at, _avail_reason = self._probe_provider_availability(chk.provider, chk.model)
+            if not avail:
+                continue
+
+            # Single-owner atomic claim before resume
+            resumed_task = GitHubTaskRequest(
+                task_id=tid,
+                issue_number=int(raw_task["issue_number"]),
+                comment_id=(int(raw_task["comment_id"]) if raw_task.get("comment_id") is not None else None),
+                author=str(raw_task["author"]),
+                task_type=str(raw_task["task_type"]),
+                payload=dict(raw_task.get("payload") or {}),
+                raw_text=str(raw_task.get("raw_text") or ""),
+                created_at=str(raw_task.get("created_at") or ""),
+                deadline_seconds=raw_task.get("deadline_seconds"),
+            )
+            self._record_task_state_immediate(resumed_task, "DISPATCHING", extra={"resumed_from_checkpoint": chk.checkpoint_id})
+            qrc.mark_resumed(tid)
+            try:
+                res = self.execute_task(resumed_task)
+                st2 = self.load_state()
+                st2["last_polled_at"] = now_iso
+                st2["processed_tasks"][tid] = {
+                    "issue_number": resumed_task.issue_number,
+                    "task_type": resumed_task.task_type,
+                    "status": res.get("status"),
+                    "comment_id": res.get("comment_id"),
+                    "receipt_post_pending": bool(res.get("receipt_post_pending", False)),
+                    "resumed_from_checkpoint": chk.checkpoint_id,
+                    "processed_at": now_iso,
+                    "content_hash": resumed_task.content_hash,
+                }
+                self.save_state(st2)
+                executed_tasks.append(res)
+                if str(res.get("status", "")).upper() in ("FAILED", "RECOVERY_REQUIRED", "PAUSED_QUOTA_RECOVERY"):
+                    halt_coding = True
+            except Exception as exc:
+                halt_coding = True
+                errors.append(f"Resumed task {tid} failed: {exc}")
+                mid_state = self.load_state()
+                mid_entry = mid_state.get("processed_tasks", {}).get(tid)
+                if isinstance(mid_entry, dict) and mid_entry.get("status") == "DISPATCHING":
+                    mid_entry["status"] = "RECOVERY_REQUIRED"
+                    mid_entry["error"] = f"Interrupted during resumed dispatch: {exc}"
+                    self.save_state(mid_state)
+        return halt_coding
+
     def _poll_and_execute_locked(self) -> Dict[str, Any]:
         state = self.load_state()  # verify durable state before any receipt publication
         if self._reconcile_in_flight_tasks(state):
@@ -2716,7 +2982,12 @@ class GitHubInboxManager:
 
         executed_tasks: List[Dict[str, Any]] = []
         errors: List[str] = []
-        halt_remaining_coding = False
+        halt_remaining_coding = self._resume_quota_paused_tasks_locked(
+            executed_tasks=executed_tasks,
+            errors=errors,
+        )
+        state = self.load_state()
+        state["last_polled_at"] = now_iso
 
         try:
             issues = self.client.list_issues(self.repo, state="open")
@@ -2799,7 +3070,7 @@ class GitHubInboxManager:
                         safe_tid = re.sub(r"[^A-Za-z0-9._-]+", "_", str(task.task_id))
                         (self._pending_receipts_dir() / f"{safe_tid}.json").unlink(missing_ok=True)
                     executed_tasks.append(result)
-                    if task.task_type in ("coding_task", "dev_goal") and str(result.get("status", "")).upper() in ("FAILED", "RECOVERY_REQUIRED"):
+                    if task.task_type in ("coding_task", "dev_goal") and str(result.get("status", "")).upper() in ("FAILED", "RECOVERY_REQUIRED", "PAUSED_QUOTA_RECOVERY"):
                         halt_remaining_coding = True
                 except InboxStateError:
                     raise
@@ -2821,7 +3092,13 @@ class GitHubInboxManager:
                         state["last_polled_at"] = now_iso
                         self.save_state(state)
 
-        self.save_state(state)
+        final_state = self.load_state()
+        final_state["last_polled_at"] = now_iso
+        if isinstance(state.get("processed_tasks"), dict):
+            for k, v in state["processed_tasks"].items():
+                if k not in final_state.get("processed_tasks", {}):
+                    final_state.setdefault("processed_tasks", {})[k] = v
+        self.save_state(final_state)
         return {
             "status": "OK",
             "polled_at": now_iso,

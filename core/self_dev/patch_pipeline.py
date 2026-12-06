@@ -349,6 +349,265 @@ def _resolve_ast_symbol_ownership(source: str, symbol_spec: str) -> bool:
     return False
 
 
+def _span_contains(node: ast.AST, start_line: int, end_line: int) -> bool:
+    n_start = int(getattr(node, "lineno", 0))
+    n_end = int(getattr(node, "end_lineno", n_start))
+    return n_start <= start_line and end_line <= n_end
+
+
+def _span_overlaps(node: ast.AST, start_line: int, end_line: int) -> bool:
+    n_start = int(getattr(node, "lineno", 0))
+    n_end = int(getattr(node, "end_lineno", n_start))
+    return not (n_end < start_line or n_start > end_line)
+
+
+def _find_direct_member(body: Sequence[ast.stmt], name: str) -> Optional[ast.stmt]:
+    for stmt in body:
+        if _ast_node_matches_name(stmt, name):
+            return stmt
+    return None
+
+
+def _stmt_identity_signature(stmt: ast.stmt, idx: int) -> tuple[str, Any]:
+    if isinstance(stmt, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+        return ("def", stmt.name)
+    if isinstance(stmt, ast.Assign):
+        targets = tuple(t.id for t in stmt.targets if isinstance(t, ast.Name))
+        if targets:
+            return ("assign", targets)
+    if isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
+        return ("annassign", stmt.target.id)
+    return ("stmt", idx, ast.dump(stmt, include_attributes=False))
+
+
+def _verify_body_siblings_unchanged(
+    orig_body: Sequence[ast.stmt],
+    new_body: Sequence[ast.stmt],
+    *,
+    allowed_names: set[str],
+    repl_start_line: int,
+    repl_end_line: int,
+    allow_new_method: bool,
+    sym: str,
+    rel_path: str,
+) -> List[ast.stmt]:
+    """Ensure zero unrelated sibling/module AST changes and collect explicitly newly added definitions."""
+    orig_by_def: Dict[str, ast.stmt] = {}
+    orig_non_defs: List[str] = []
+    for s in orig_body:
+        if isinstance(s, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+            orig_by_def[s.name] = s
+        else:
+            orig_non_defs.append(ast.dump(s, include_attributes=False))
+
+    new_by_def: Dict[str, ast.stmt] = {}
+    new_non_defs: List[str] = []
+    for s in new_body:
+        if isinstance(s, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+            new_by_def[s.name] = s
+        else:
+            new_non_defs.append(ast.dump(s, include_attributes=False))
+
+    if orig_non_defs != new_non_defs:
+        raise PatchValidationError(
+            f"AST ownership verification failed for target symbol '{sym}' in '{rel_path}': unrelated module/class statements changed."
+        )
+
+    for name, o_node in orig_by_def.items():
+        n_node = new_by_def.get(name)
+        if n_node is None:
+            raise PatchValidationError(
+                f"AST ownership verification failed for target symbol '{sym}' in '{rel_path}': removed existing symbol '{name}'."
+            )
+        if name not in allowed_names:
+            if ast.dump(o_node, include_attributes=False) != ast.dump(n_node, include_attributes=False):
+                raise PatchValidationError(
+                    f"AST ownership verification failed for target symbol '{sym}' in '{rel_path}': modified unrelated sibling '{name}'."
+                )
+
+    added_defs: List[ast.stmt] = []
+    for name, n_node in new_by_def.items():
+        if name not in orig_by_def:
+            if not allow_new_method or not isinstance(n_node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                raise PatchValidationError(
+                    f"AST ownership verification failed for target symbol '{sym}' in '{rel_path}': unexpected new definition '{name}'."
+                )
+            if not _span_overlaps(n_node, repl_start_line, repl_end_line):
+                raise PatchValidationError(
+                    f"AST ownership verification failed for target symbol '{sym}' in '{rel_path}': new method '{name}' outside changed span."
+                )
+            added_defs.append(n_node)
+    return added_defs
+
+
+def _verify_python_ast_ownership(
+    original: str,
+    result_text: str,
+    *,
+    anchor_start_line: int,
+    anchor_end_line: int,
+    repl_start_line: int,
+    repl_end_line: int,
+    sym: str,
+    rel_path: str,
+) -> None:
+    """Enforce exact qualified AST ownership of anchor span and resulting edits without blind leaf substrings."""
+    try:
+        orig_tree = ast.parse(original, filename=rel_path)
+        new_tree = ast.parse(result_text, filename=rel_path)
+    except SyntaxError as exc:
+        raise PatchValidationError(
+            f"AST ownership verification failed for target symbol '{sym}' in '{rel_path}': {exc}"
+        ) from exc
+
+    parts = [p.strip() for p in sym.split(".") if p.strip()]
+    if not parts or not _resolve_ast_symbol_ownership(result_text, sym):
+        raise PatchValidationError(
+            f"AST ownership verification failed for target symbol '{sym}' in '{rel_path}'."
+        )
+
+    if len(parts) >= 2:
+        # Resolve exact owner chain from module root
+        orig_cur: Sequence[ast.stmt] = orig_tree.body
+        new_cur: Sequence[ast.stmt] = new_tree.body
+        orig_owner: Optional[ast.AST] = None
+        new_owner: Optional[ast.AST] = None
+        for owner_part in parts[:-1]:
+            o_cand = _find_direct_member(orig_cur, owner_part)
+            n_cand = _find_direct_member(new_cur, owner_part)
+            if not isinstance(o_cand, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)) or not isinstance(
+                n_cand, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)
+            ):
+                raise PatchValidationError(
+                    f"AST ownership verification failed for target symbol '{sym}' in '{rel_path}'."
+                )
+            orig_owner = o_cand
+            new_owner = n_cand
+            orig_cur = o_cand.body
+            new_cur = n_cand.body
+
+        assert orig_owner is not None and new_owner is not None
+        root_cls = parts[0]
+        leaf = parts[-1]
+        _verify_body_siblings_unchanged(
+            orig_tree.body,
+            new_tree.body,
+            allowed_names={root_cls},
+            repl_start_line=repl_start_line,
+            repl_end_line=repl_end_line,
+            allow_new_method=False,
+            sym=sym,
+            rel_path=rel_path,
+        )
+        orig_leaf = _find_direct_member(orig_owner.body, leaf)
+        new_leaf = _find_direct_member(new_owner.body, leaf)
+        if new_leaf is None:
+            raise PatchValidationError(
+                f"AST ownership verification failed for target symbol '{sym}' in '{rel_path}'."
+            )
+        if orig_leaf is not None:
+            if not _span_contains(orig_leaf, anchor_start_line, anchor_end_line):
+                raise PatchValidationError(
+                    f"AST ownership verification failed for target symbol '{sym}' in '{rel_path}': anchor outside target span."
+                )
+        else:
+            if not _span_contains(orig_owner, anchor_start_line, anchor_end_line):
+                raise PatchValidationError(
+                    f"AST ownership verification failed for target symbol '{sym}' in '{rel_path}': anchor outside owning class '{orig_owner.name}'."
+                )
+            if not _span_overlaps(new_leaf, repl_start_line, repl_end_line):
+                raise PatchValidationError(
+                    f"AST ownership verification failed for target symbol '{sym}' in '{rel_path}'."
+                )
+
+        added = _verify_body_siblings_unchanged(
+            orig_owner.body,
+            new_owner.body,
+            allowed_names={leaf},
+            repl_start_line=repl_start_line,
+            repl_end_line=repl_end_line,
+            allow_new_method=isinstance(new_owner, ast.ClassDef),
+            sym=sym,
+            rel_path=rel_path,
+        )
+        if len(added) > 1 or (orig_leaf is None and [a.name for a in added if hasattr(a, "name")] != [leaf]):
+            raise PatchValidationError(
+                f"AST ownership verification failed for target symbol '{sym}' in '{rel_path}': ambiguous or unrequested definitions."
+            )
+        return
+
+    # Single-part target symbol: top-level definition or unique direct class method
+    target_name = parts[0]
+    orig_top = _find_direct_member(orig_tree.body, target_name)
+    new_top = _find_direct_member(new_tree.body, target_name)
+    if new_top is not None:
+        if orig_top is not None and not _span_contains(orig_top, anchor_start_line, anchor_end_line):
+            raise PatchValidationError(
+                f"AST ownership verification failed for target symbol '{sym}' in '{rel_path}': anchor outside target span."
+            )
+        if not _span_overlaps(new_top, repl_start_line, repl_end_line):
+            raise PatchValidationError(
+                f"AST ownership verification failed for target symbol '{sym}' in '{rel_path}'."
+            )
+        _verify_body_siblings_unchanged(
+            orig_tree.body,
+            new_tree.body,
+            allowed_names={target_name},
+            repl_start_line=repl_start_line,
+            repl_end_line=repl_end_line,
+            allow_new_method=(orig_top is None and isinstance(new_top, (ast.FunctionDef, ast.AsyncFunctionDef))),
+            sym=sym,
+            rel_path=rel_path,
+        )
+        return
+
+    # Check single-part method inside an existing top-level class
+    owning_cls_names = [
+        cls.name
+        for cls in new_tree.body
+        if isinstance(cls, ast.ClassDef)
+        and _find_direct_member(cls.body, target_name) is not None
+        and _span_overlaps(_find_direct_member(cls.body, target_name), repl_start_line, repl_end_line)  # type: ignore[arg-type]
+    ]
+    if len(owning_cls_names) != 1:
+        raise PatchValidationError(
+            f"AST ownership verification failed for target symbol '{sym}' in '{rel_path}'."
+        )
+    cls_name = owning_cls_names[0]
+    orig_cls = _find_direct_member(orig_tree.body, cls_name)
+    new_cls = _find_direct_member(new_tree.body, cls_name)
+    if not isinstance(orig_cls, ast.ClassDef) or not isinstance(new_cls, ast.ClassDef):
+        raise PatchValidationError(
+            f"AST ownership verification failed for target symbol '{sym}' in '{rel_path}'."
+        )
+    orig_m = _find_direct_member(orig_cls.body, target_name)
+    anchor_owner = orig_m if orig_m is not None else orig_cls
+    if not _span_contains(anchor_owner, anchor_start_line, anchor_end_line):
+        raise PatchValidationError(
+            f"AST ownership verification failed for target symbol '{sym}' in '{rel_path}': anchor outside owning scope."
+        )
+    _verify_body_siblings_unchanged(
+        orig_tree.body,
+        new_tree.body,
+        allowed_names={cls_name},
+        repl_start_line=repl_start_line,
+        repl_end_line=repl_end_line,
+        allow_new_method=False,
+        sym=sym,
+        rel_path=rel_path,
+    )
+    _verify_body_siblings_unchanged(
+        orig_cls.body,
+        new_cls.body,
+        allowed_names={target_name},
+        repl_start_line=repl_start_line,
+        repl_end_line=repl_end_line,
+        allow_new_method=True,
+        sym=sym,
+        rel_path=rel_path,
+    )
+
+
 def _apply_structured_edit_spec(
     original: str,
     spec: Dict[str, Any],
@@ -393,20 +652,26 @@ def _apply_structured_edit_spec(
         raise PatchValidationError(
             f"Source anchor for '{rel_path}' must match uniquely (found {count} matches)."
         )
+    start_idx = original.index(anchor)
+    anchor_start_line = original[:start_idx].count("\n") + 1
+    anchor_end_line = anchor_start_line + max(0, anchor.rstrip("\r\n").count("\n"))
     result_text = original.replace(anchor, replacement, 1)
+    repl_start_line = anchor_start_line
+    repl_end_line = repl_start_line + max(0, replacement.rstrip("\r\n").count("\n"))
     target_symbol = spec.get("target_symbol")
     if target_symbol:
         sym = str(target_symbol).strip()
         if rel_path.endswith(".py"):
-            leaf = sym.rsplit(".", 1)[-1]
-            if leaf not in anchor and leaf not in replacement:
-                raise PatchValidationError(
-                    f"Target symbol '{sym}' leaf '{leaf}' not found in anchor/replacement for '{rel_path}'."
-                )
-            if not _resolve_ast_symbol_ownership(result_text, sym):
-                raise PatchValidationError(
-                    f"AST ownership verification failed for target symbol '{sym}' in '{rel_path}'."
-                )
+            _verify_python_ast_ownership(
+                original,
+                result_text,
+                anchor_start_line=anchor_start_line,
+                anchor_end_line=anchor_end_line,
+                repl_start_line=repl_start_line,
+                repl_end_line=repl_end_line,
+                sym=sym,
+                rel_path=rel_path,
+            )
         elif sym not in anchor and sym not in replacement:
             raise PatchValidationError(
                 f"Target symbol '{sym}' not found in anchor/replacement for '{rel_path}'."

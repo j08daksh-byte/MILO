@@ -315,24 +315,33 @@ def _extract_bounded_python_blocks(source: str, keywords: Sequence[str], max_cha
                 first_stmt_start = int(getattr(node.body[0], "lineno", start + 1)) if node.body else start + 1
                 header_end = max(start + 1, first_stmt_start - 1)
                 scored_ranges.append((name_hits * 10 + 5, start, header_end))
-                for child in node.body:
+                for idx_c, child in enumerate(node.body):
                     if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
                         c_start = int(getattr(child, "lineno", start))
                         c_end = int(getattr(child, "end_lineno", c_start))
                         c_text = "".join(lines[c_start - 1 : c_end]).lower()
                         c_hits = sum(1 for k in kw_lower if k in child.name.lower() or k in c_text)
-                        if child.name == "__init__" or c_hits > 0:
-                            c_prio = c_hits * 5 + (6 if any(k in c_text for k in kw_lower if len(k) >= 10) else 0) + (3 if "return " in c_text else 0) + (4 if "report" in child.name.lower() else 0)
+                        name_match = sum(1 for k in kw_lower if k in child.name.lower())
+                        is_last_method = idx_c == len(node.body) - 1
+                        if child.name == "__init__" or c_hits > 0 or is_last_method:
+                            c_prio = name_match * 15 + c_hits * 5 + (6 if any(k in c_text for k in kw_lower if len(k) >= 10) else 0) + (3 if "return " in c_text else 0) + (1 if is_last_method else 0)
                             scored_ranges.append((c_prio, c_start, min(c_end, c_start + 35)))
         elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             name_hits = sum(1 for k in kw_lower if k in node.name.lower())
             if name_hits > 0:
                 scored_ranges.append((name_hits * 10, start, min(end, start + 35)))
 
-    # Keep highest priority blocks first, then emit selected blocks in source line order
+    # Keep imports bounded (<= 35% of max_chars) so prioritized classes/methods always have budget
     scored_ranges.sort(key=lambda item: (-item[0], item[1]))
-    chosen: List[Tuple[int, int]] = list(import_ranges)
-    total = sum(len(f"# lines {s}-{e}\n") + sum(len(lines[i - 1]) for i in range(s, e + 1)) for s, e in chosen)
+    chosen: List[Tuple[int, int]] = []
+    total = 0
+    max_import_chars = int(max_chars * 0.35)
+    for s, e in import_ranges:
+        imp_len = len(f"# lines {s}-{e}\n") + sum(len(lines[i - 1]) for i in range(s, e + 1))
+        if total + imp_len <= max_import_chars:
+            chosen.append((s, e))
+            total += imp_len
+
     for _prio, start, end in scored_ranges:
         block_len = len(f"# lines {start}-{end}\n") + sum(len(lines[i - 1]) for i in range(start, end + 1))
         if total + block_len > max_chars:
@@ -355,7 +364,7 @@ def _extract_bounded_python_blocks(source: str, keywords: Sequence[str], max_cha
 def _build_target_source_context(
     workspace_root: Optional[Path],
     template: AllowedDevGoalTemplate,
-    max_total_chars: int = 10500,
+    max_total_chars: int = 7200,
 ) -> str:
     """Build bounded, whitespace-preserving source context and baseline SHA256s for allowlisted targets ONLY."""
     if workspace_root is None:
@@ -473,19 +482,16 @@ def _build_bounded_prompt(
     return (
         "STRICT READ-ONLY CODE PROPOSAL (NO FILE WRITES, NO TOOL CALLS).\n"
         f"Goal ({template.goal_key}): {template.title}\n"
-        f"Description: {template.description}\n"
-        f"Allowlisted targets ONLY (do NOT include any other file): {targets_json}\n"
-        f"Token budget: <= {template.token_budget}.\n"
-        "Edit Contract: For existing files use operation='replace_anchor' with exact unique anchor_text, "
-        "baseline_sha256, and AST-verifiable target_symbol ('symbol' or 'ClassName.method'); "
-        "for new files use operation='create_file' with existing_file=false, baseline_sha256='__ABSENT__', and content."
+        f"Requirements: {template.description}\n"
+        f"Allowlisted targets ONLY: {targets_json} | Budget: <= {template.token_budget} tok.\n"
+        "Contract: existing->replace_anchor(exact unique anchor_text, baseline_sha256, AST target_symbol); "
+        "new->create_file(existing_file=false, baseline_sha256='__ABSENT__', content)."
         f"{source_block}\n"
-        "Output Format:\n"
-        "Return ONLY one valid JSON object (no markdown, no other text) with keys:\n"
+        "Return ONLY valid JSON (no markdown):\n"
         "{\n"
         f'  "proposal_id": "{proposal_ref}",\n'
         f'  "title": "{template.title}",\n'
-        f'  "description": "{template.description}",\n'
+        '  "description": "<1-sentence summary>",\n'
         '  "category": "DEV_OBJECTIVE",\n'
         f'  "target_files": {targets_json},\n'
         '  "diffs": {\n'
