@@ -398,7 +398,7 @@ class MiloChatService:
             held_list: List[str] = []
             try:
                 from ..security.local_credential_store import LocalCredentialStore
-                inv = LocalCredentialStore(self.ws).presence_inventory(probe_runtime=False)
+                inv = LocalCredentialStore(self.ws).presence_inventory(probe_runtime=True)
                 for p in (inv.get("providers") or {}).values():
                     label = f"{p.get('display_name') or p.get('provider_id')} ({p.get('default_model')})"
                     if p.get("eligible"):

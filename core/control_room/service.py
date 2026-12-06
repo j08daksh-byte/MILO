@@ -564,6 +564,15 @@ class ControlRoomService:
             },
         }
 
+    def _get_cached_cred_status(self, ttl_seconds: float = 30.0) -> Dict[str, Any]:
+        now = time.monotonic()
+        cached = getattr(self, "_cred_status_cache", None)
+        if cached and (now - cached[0]) < ttl_seconds:
+            return cached[1]
+        status = self.get_credentials_and_routing_status(probe_runtime=True)
+        self._cred_status_cache = (now, status)
+        return status
+
     def _collect_durable_task_history(self, limit: int = 40) -> Dict[str, Any]:
         """Load actual durable task records from TaskStore without fabricating entries."""
         tasks_dir = assert_dev_path_contained(self.ws / "data" / "tasks", self.ws)
@@ -741,7 +750,7 @@ class ControlRoomService:
         if self._host_caps is None:
             self._host_caps = OSIsolationManager(self.ws).inspect_host_capabilities()
         host_caps = self._host_caps
-        cred_status = self.get_credentials_and_routing_status(probe_runtime=False)
+        cred_status = self._get_cached_cred_status()
         durable_hist = self._collect_durable_task_history(limit=25)
         quota_rec = self._collect_quota_recovery_state()
         capability_truth = self._build_capability_truth(host_caps, cred_status)
@@ -1924,7 +1933,9 @@ class ControlRoomService:
 
     def onboard_credential(self, *, provider_id: str, api_key: str) -> Dict[str, Any]:
         """Encrypt and persist a provider API key locally via DPAPI without echoing secrets."""
-        return self.credential_store.save_key(provider_id=provider_id, secret_value=api_key)
+        res = self.credential_store.save_key(provider_id=provider_id, secret_value=api_key)
+        self._cred_status_cache = None
+        return res
 
     def evaluate_route(
         self,

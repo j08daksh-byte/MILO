@@ -2182,7 +2182,7 @@
       try {
         const dec = await apiFetch("/api/routing/evaluate", {
           method: "POST",
-          body: JSON.stringify({ prompt: txt, data_classification: rtCls.value, probe_runtime: false }),
+          body: JSON.stringify({ prompt: txt, data_classification: rtCls.value, probe_runtime: true }),
         });
         const prov = dec.selected_provider || "deterministic";
         const model = dec.selected_model || "-";

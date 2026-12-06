@@ -103,7 +103,7 @@ def test_q4_control_room_real_task_history_capabilities_and_auth(tmp_path: Path)
     rt_resp = client.post(
         "/api/routing/evaluate",
         headers={"X-MILO-Token": csrf},
-        json={"prompt": "Summarize internal status", "data_classification": "CONFIDENTIAL_PRIVATE", "probe_runtime": False},
+        json={"prompt": "Summarize internal status", "data_classification": "CONFIDENTIAL_PRIVATE", "probe_runtime": True},
     )
     assert rt_resp.status_code == 200
     rt_data = rt_resp.json()
