@@ -23,8 +23,20 @@ logger = logging.getLogger("milo.control_room.chat")
 from ..antigravity import sanitize_text
 from ..council.economy import EconomyMode, QuotaExhaustedPauseError
 from ..paths import assert_dev_path_contained, is_production_root
+from ..security.local_credential_store import detect_secret_in_text
 from ..self_dev.gate import cross_process_file_lock
 from ..self_dev.goal_intake import GoalValidationError, resolve_allowed_goal
+
+
+ALLOWED_AI_TOOL_INTENTS = frozenset({
+    "discover_files",
+    "write_briefing",
+    "operator_pipeline",
+    "organize_files",
+    "mission_briefing",
+    "status_snapshot",
+    "pending_approvals",
+})
 
 
 _UNSAFE_CHAT_INTENT_RE = re.compile(
@@ -121,6 +133,28 @@ class MiloChatService:
             raise ValueError("Chat message must not be empty.")
         if len(cleaned) > 2000:
             raise ValueError("Chat message exceeds 2000 character limit.")
+
+        if detect_secret_in_text(cleaned):
+            user_msg = self._append_message(
+                "founder",
+                "[SECRET_REDACTED_BY_CHAT_GATE]",
+                mode="user_input",
+                tokens_used=0,
+                metadata={"secret_redacted": True},
+            )
+            assistant_msg = self._append_message(
+                "milo",
+                "Blocked & redacted: API keys or secrets must never be sent in chat or GitHub. "
+                "Please add keys only through **System -> Credentials & Model Intelligence** "
+                "or loopback `POST /api/credentials/onboard` (stored locally via Windows DPAPI).",
+                mode="safety_refusal",
+                tokens_used=0,
+                metadata={"supported": False, "rejected_reason": "secret_in_chat"},
+            )
+            return {
+                "user_message": user_msg,
+                "assistant_message": assistant_msg,
+            }
 
         user_msg = self._append_message("founder", cleaned, mode="user_input", tokens_used=0)
         reply_text, reply_mode, tokens, meta = self._route_reply(
@@ -406,10 +440,22 @@ class MiloChatService:
                 {"milestone_id": sdata.get("milestone_id")},
             )
 
-        # 6. Deterministic status / doing / health / quota queries
-        if re.search(
-            r"\b(status|doing|health|runner|quota|pause|paused|stop|stopped|idle|working|alive|hello|hi|hey)\b",
-            lower,
+        # 6. Deterministic status / doing / health / quota queries & short greetings
+        is_short_greeting = bool(re.match(r"^(hi|hello|hey|yo|good morning|good evening|good afternoon)[!.,\s]*$", lower))
+        is_open_ended_ai_query = bool(
+            allow_ai
+            and not is_short_greeting
+            and re.search(
+                r"\b(explain|plan|compare|suggest|recommend|strategy|roadmap|analyze|analyse|write|design|prioritize|why does|how does)\b",
+                lower,
+            )
+        )
+        if not is_open_ended_ai_query and (
+            is_short_greeting
+            or re.search(
+                r"\b(status|doing|health|runner|quota|pause|paused|stop|stopped|idle|working|alive)\b",
+                lower,
+            )
         ):
             runner_state = health.get("state", "STOPPED")
             active_ms = health.get("active_milestone_id")
@@ -451,11 +497,40 @@ class MiloChatService:
                 )
             try:
                 ai_res = self._ai_responder(cleaned, snapshot)
+                raw_text = str(ai_res.get("raw_reply") or ai_res.get("text") or ai_res.get("reply") or "")
+                tokens = int(ai_res.get("tokens_used", 0))
+                ai_meta = dict(ai_res.get("metadata") or {})
+                for key in ("provider", "model", "usage_source", "latency_ms", "route_decision"):
+                    if key in ai_res and key not in ai_meta:
+                        ai_meta[key] = ai_res[key]
+
+                if ai_meta.get("onboarding_required"):
+                    return (
+                        str(ai_res.get("reply") or raw_text),
+                        "onboarding_required",
+                        0,
+                        ai_meta,
+                    )
+
+                handled_intent = self._try_execute_typed_ai_intent(
+                    raw_text=raw_text,
+                    cleaned=cleaned,
+                    snapshot=snapshot,
+                    confirm_goal_submit=confirm_goal_submit,
+                    ai_tokens=tokens,
+                    ai_meta=ai_meta,
+                )
+                if handled_intent is not None:
+                    return handled_intent
+
+                clean_reply = self._extract_chat_reply_text(raw_text) or str(
+                    ai_res.get("text") or ai_res.get("reply") or "No response returned."
+                )
                 return (
-                    str(ai_res.get("text") or ai_res.get("reply") or "No response returned."),
+                    clean_reply,
                     "ai_read_only",
-                    int(ai_res.get("tokens_used", 0)),
-                    dict(ai_res.get("metadata") or {}),
+                    tokens,
+                    ai_meta,
                 )
             except QuotaExhaustedPauseError as q_err:
                 return (f"AI responder paused due to quota guard: {q_err}", "quota_paused", 0, {})
@@ -1133,4 +1208,111 @@ class MiloChatService:
                 "output_sha256": out_sha,
                 "elapsed_seconds": elapsed,
             },
+        )
+
+    @staticmethod
+    def _parse_json_envelope(raw_text: str) -> Optional[Dict[str, Any]]:
+        txt = (raw_text or "").strip()
+        if not txt:
+            return None
+        # Strip optional markdown code fences
+        fence = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", txt, re.DOTALL)
+        candidate = fence.group(1) if fence else txt
+        if not candidate.startswith("{"):
+            s, e = candidate.find("{"), candidate.rfind("}")
+            if s != -1 and e > s:
+                candidate = candidate[s : e + 1]
+        try:
+            obj = json.loads(candidate)
+            return obj if isinstance(obj, dict) else None
+        except Exception:
+            return None
+
+    @classmethod
+    def _extract_chat_reply_text(cls, raw_text: str) -> Optional[str]:
+        obj = cls._parse_json_envelope(raw_text)
+        if obj and obj.get("response_type") == "chat_reply" and isinstance(obj.get("reply"), str):
+            return obj["reply"].strip()
+        return None
+
+    def _try_execute_typed_ai_intent(
+        self,
+        *,
+        raw_text: str,
+        cleaned: str,
+        snapshot: Dict[str, Any],
+        confirm_goal_submit: bool,
+        ai_tokens: int,
+        ai_meta: Dict[str, Any],
+    ) -> Optional[tuple[str, str, int, Dict[str, Any]]]:
+        """Validate model-proposed JSON envelope against typed allowlist and dispatch via local handlers."""
+        obj = self._parse_json_envelope(raw_text)
+        if not obj or obj.get("response_type") != "tool_intent":
+            return None
+
+        intent_name = str(obj.get("intent_name") or "").strip()
+        params = obj.get("parameters")
+        if intent_name not in ALLOWED_AI_TOOL_INTENTS or not isinstance(params, dict):
+            return (
+                f"Blocked model-proposed tool intent `{intent_name or 'unknown'}`: not in allowlist "
+                f"{sorted(ALLOWED_AI_TOOL_INTENTS)} or invalid parameters.",
+                "safety_refusal",
+                ai_tokens,
+                {**ai_meta, "rejected_reason": "disallowed_ai_tool_intent", "proposed_intent": intent_name},
+            )
+
+        if intent_name == "discover_files":
+            reply, mode, _, meta = self._execute_operator_discovery(
+                cleaned,
+                {"search_dir": str(params.get("search_dir") or ""), "query": str(params.get("query") or "")},
+            )
+        elif intent_name == "write_briefing":
+            reply, mode, _, meta = self._execute_operator_briefing(
+                cleaned,
+                {"inspect_dir": str(params.get("inspect_dir") or ""), "output_path": str(params.get("output_path") or "")},
+            )
+        elif intent_name == "operator_pipeline":
+            reply, mode, _, meta = self._execute_operator_pipeline(
+                cleaned,
+                {
+                    "search_dir": str(params.get("search_dir") or ""),
+                    "query": str(params.get("query") or ""),
+                    "output_path": str(params.get("output_path") or ""),
+                },
+            )
+        elif intent_name == "organize_files":
+            reply, mode, _, meta = self._execute_file_organize(
+                cleaned,
+                {"src_dir": str(params.get("src_dir") or ""), "dst_dir": str(params.get("dst_dir") or "")},
+                confirm_apply=confirm_goal_submit,
+            )
+        elif intent_name == "mission_briefing":
+            from ..briefing.mission_briefing import BriefingManager
+
+            mgr = BriefingManager(workspace_root=self.ws)
+            b = mgr.get_latest_briefing()
+            if b is None or bool(params.get("force")):
+                b = mgr.generate_briefing(generation_type="ON_DEMAND", force=True)
+            reply, mode, meta = b.narrative, "ai_tool_intent", {"briefing_id": b.briefing_id}
+        elif intent_name == "status_snapshot":
+            health = snapshot.get("runner_health") or {}
+            reply = (
+                f"**Verified Status Snapshot:** supervisor=`{health.get('state', 'STOPPED')}`, "
+                f"economy=`{snapshot.get('economy_mode')}`, "
+                f"pending_proposals=`{len(snapshot.get('pending_proposals') or [])}`"
+            )
+            mode, meta = "ai_tool_intent", {"runner_state": health.get("state")}
+        else:  # pending_approvals
+            pending_props = snapshot.get("pending_proposals") or []
+            reply = f"**Verified Pending Approvals:** `{len(pending_props)}` proposal(s) awaiting review."
+            mode, meta = "ai_tool_intent", {"pending_proposals_count": len(pending_props)}
+
+        if mode == "safety_refusal":
+            return reply, mode, ai_tokens, {**ai_meta, **meta, "proposed_intent": intent_name}
+
+        return (
+            reply,
+            f"ai_tool_intent:{intent_name}",
+            ai_tokens,
+            {**ai_meta, **meta, "validated_tool_intent": intent_name, "source_handler_mode": mode},
         )

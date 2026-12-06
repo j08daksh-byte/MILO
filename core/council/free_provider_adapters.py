@@ -60,6 +60,7 @@ class ProviderType(str, Enum):
     GROQ = "groq"
     CEREBRAS = "cerebras"
     OPENROUTER = "openrouter"
+    GEMINI = "gemini"
     OLLAMA = "ollama"
 
 
@@ -238,16 +239,22 @@ class FreeProviderAdapter(ABC):
         config: ProviderConfig,
         transport: Optional[HttpTransport] = None,
         environ: Optional[Mapping[str, str]] = None,
+        credential_lookup: Optional[Callable[[str], Optional[str]]] = None,
     ) -> None:
         self.config = config
         self._transport: HttpTransport = transport or urllib_transport
         self._environ = environ
+        self._credential_lookup = credential_lookup
 
     def get_api_key(self) -> Optional[str]:
-        """Fetch API key from environment (or Windows HKCU\\Environment) without hardcoded secrets."""
+        """Fetch API key from injected lookup, environment, or HKCU\\Environment without hardcoded secrets."""
         env_var = self.config.api_key_env_var
         if env_var is None:
             return None
+        if self._credential_lookup is not None:
+            looked = (self._credential_lookup(self.config.name) or "").strip()
+            if looked:
+                return looked
         env = self._environ if self._environ is not None else os.environ
         value = env.get(env_var, "").strip()
         if not value and self._environ is None and os.name == "nt":
@@ -527,6 +534,123 @@ class OpenRouterFreeAdapter(OpenAICompatibleFreeAdapter):
         )
 
 
+class GeminiFreeAdapter(FreeProviderAdapter):
+    """Google Gemini API free-tier adapter ($0.00 spend guard, public/non-sensitive routes only)."""
+
+    ALLOWED_FREE_MODELS: Tuple[str, ...] = (
+        "gemini-2.5-flash",
+        "gemini-2.5-flash-lite",
+        "gemini-2.0-flash",
+        "gemini-2.0-flash-lite",
+    )
+
+    @classmethod
+    def default_config(
+        cls,
+        name: str = "gemini_api",
+        default_model: str = "gemini-2.5-flash",
+        api_key_env_var: str = "GEMINI_API_KEY",
+    ) -> ProviderConfig:
+        return ProviderConfig(
+            name=name,
+            provider_type=ProviderType.GEMINI,
+            base_url="https://generativelanguage.googleapis.com/v1beta",
+            default_model=default_model,
+            api_key_env_var=api_key_env_var,
+            timeout_seconds=25.0,
+        )
+
+    def _validate_free_model(self, model: str) -> str:
+        cleaned = model.strip()
+        if cleaned not in self.ALLOWED_FREE_MODELS:
+            raise SpendGuardViolationError(
+                f"Gemini model '{cleaned}' is not in the approved free-tier allowlist {self.ALLOWED_FREE_MODELS}."
+            )
+        return cleaned
+
+    def invoke(self, request: AdapterRequest) -> AdapterResponse:
+        target = (request.model or self.config.default_model).strip()
+        self._validate_free_model(target)
+        self._last_requested_model = target
+        return super().invoke(request)
+
+    def build_endpoint_url(self) -> str:
+        model = getattr(self, "_last_requested_model", None) or self.config.default_model
+        return f"{self.config.base_url.rstrip('/')}/models/{model}:generateContent"
+
+    def build_headers(self) -> Dict[str, str]:
+        api_key = self.get_api_key()
+        headers = {
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            "User-Agent": "MILO-Council-Client/1.0",
+        }
+        if api_key:
+            headers["x-goog-api-key"] = api_key
+        headers.update(self.config.extra_headers)
+        return headers
+
+    def build_payload(self, request: AdapterRequest, model: str) -> Dict[str, Any]:
+        system_parts = [m.content for m in request.messages if m.role == "system"]
+        contents = [
+            {
+                "role": "model" if m.role == "assistant" else "user",
+                "parts": [{"text": m.content}],
+            }
+            for m in request.messages
+            if m.role != "system"
+        ]
+        gen_cfg: Dict[str, Any] = {"temperature": request.temperature}
+        if request.max_tokens is not None:
+            gen_cfg["maxOutputTokens"] = request.max_tokens
+        payload: Dict[str, Any] = {"contents": contents, "generationConfig": gen_cfg}
+        if system_parts:
+            payload["systemInstruction"] = {"parts": [{"text": "\n\n".join(system_parts)}]}
+        return payload
+
+    def parse_response(
+        self,
+        raw: Dict[str, Any],
+        model: str,
+        latency_ms: float,
+    ) -> AdapterResponse:
+        candidates = raw.get("candidates")
+        if not isinstance(candidates, list) or not candidates:
+            raise ProviderRequestError(
+                f"Provider '{self.config.name}' returned no candidates.",
+                provider_name=self.config.name,
+                retryable=False,
+            )
+        content_obj = (candidates[0] or {}).get("content") if isinstance(candidates[0], dict) else None
+        parts = content_obj.get("parts") if isinstance(content_obj, dict) else None
+        text_chunks = [
+            str(p.get("text"))
+            for p in (parts or [])
+            if isinstance(p, dict) and isinstance(p.get("text"), str)
+        ]
+        if not text_chunks:
+            raise ProviderRequestError(
+                f"Provider '{self.config.name}' returned empty candidate content.",
+                provider_name=self.config.name,
+                retryable=False,
+            )
+        usage = raw.get("usageMetadata") if isinstance(raw.get("usageMetadata"), dict) else {}
+        prompt_tokens = int(usage.get("promptTokenCount", 0) or 0)
+        completion_tokens = int(usage.get("candidatesTokenCount", 0) or 0)
+        total_tokens = int(usage.get("totalTokenCount", prompt_tokens + completion_tokens) or 0)
+        return AdapterResponse(
+            provider_name=self.config.name,
+            model=str(raw.get("modelVersion") or model),
+            content="".join(text_chunks),
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+            total_tokens=total_tokens,
+            cost_usd=0.0,
+            latency_ms=latency_ms,
+            raw_response=raw,
+        )
+
+
 class OllamaLocalAdapter(FreeProviderAdapter):
     """Local Ollama adapter (no API key required, $0.00 local compute)."""
 
@@ -641,12 +765,42 @@ class FreeProviderRegistry:
         cls,
         transport: Optional[HttpTransport] = None,
         environ: Optional[Mapping[str, str]] = None,
+        credential_lookup: Optional[Callable[[str], Optional[str]]] = None,
     ) -> FreeProviderRegistry:
         registry = cls()
         registry.register(OllamaLocalAdapter(OllamaLocalAdapter.default_config(), transport=transport, environ=environ))
-        registry.register(GroqFreeAdapter(GroqFreeAdapter.default_config(), transport=transport, environ=environ))
-        registry.register(CerebrasFreeAdapter(CerebrasFreeAdapter.default_config(), transport=transport, environ=environ))
-        registry.register(OpenRouterFreeAdapter(OpenRouterFreeAdapter.default_config(), transport=transport, environ=environ))
+        registry.register(
+            GeminiFreeAdapter(
+                GeminiFreeAdapter.default_config(),
+                transport=transport,
+                environ=environ,
+                credential_lookup=credential_lookup,
+            )
+        )
+        registry.register(
+            OpenRouterFreeAdapter(
+                OpenRouterFreeAdapter.default_config(),
+                transport=transport,
+                environ=environ,
+                credential_lookup=credential_lookup,
+            )
+        )
+        registry.register(
+            CerebrasFreeAdapter(
+                CerebrasFreeAdapter.default_config(),
+                transport=transport,
+                environ=environ,
+                credential_lookup=credential_lookup,
+            )
+        )
+        registry.register(
+            GroqFreeAdapter(
+                GroqFreeAdapter.default_config(),
+                transport=transport,
+                environ=environ,
+                credential_lookup=credential_lookup,
+            )
+        )
         return registry
 
     def invoke_with_fallback(

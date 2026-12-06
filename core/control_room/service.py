@@ -10,6 +10,7 @@ for the Control Room web/desktop interface without adding a second orchestrator.
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 import socket
@@ -17,14 +18,24 @@ import sqlite3
 import subprocess
 import sys
 import time
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from ..antigravity import sanitize_text
+from ..antigravity import AntigravityAdapter, sanitize_text
 from ..council.economy import EconomyMode, TokenQuotaEconomy
+from ..council.free_provider_adapters import AdapterRequest, ChatMessage, FreeProviderRegistry, ProviderRequestError
+from ..council.models import CouncilTier, ModelUsageEntry
+from ..council.router import ModelRouter
 from ..council.telemetry import UsageLedger
+from ..economy.provider_quota_telemetry import ProviderConfig as TelemetryProviderConfig
+from ..economy.provider_quota_telemetry import ProviderQuotaTelemetry, QuotaWindowConfig
 from ..paths import PRODUCTION_ROOT, assert_dev_path_contained, is_production_root
+from ..router.capability_router import CapabilityRouter, DataClassification
+from ..security.local_credential_store import LocalCredentialStore
+
+logger = logging.getLogger("milo.control_room.service")
 from ..self_dev.attention import FounderAttentionQueue, ResolutionState
 from ..self_dev.gate import FounderApprovalGate, GateApprovalError, cross_process_file_lock
 from ..self_dev.goal_intake import (
@@ -187,6 +198,20 @@ class ControlRoomService:
         self._sched_cached_at: float = 0.0
         self._host_caps: Optional[Dict[str, Any]] = None
         self._chat: Optional[MiloChatService] = None
+        self.credential_store = LocalCredentialStore(self.ws)
+        self.provider_telemetry = ProviderQuotaTelemetry()
+        for pid in ("antigravity", "gemini_api", "openrouter", "cerebras", "ollama", "groq"):
+            self.provider_telemetry.register_provider(
+                TelemetryProviderConfig(
+                    provider_id=pid,
+                    rolling_window=QuotaWindowConfig(window_seconds=18000.0),
+                    default_cooldown_seconds=60.0,
+                    max_cooldown_seconds=1800.0,
+                )
+            )
+        self.free_registry = FreeProviderRegistry.create_default_registry(
+            credential_lookup=self.credential_store.get_key
+        )
 
     @property
     def chat_service(self) -> MiloChatService:
@@ -227,32 +252,199 @@ class ControlRoomService:
             "recent_activity": entries,
         }
 
-    def _read_only_chat_ai_responder(self, prompt: str, snapshot: Dict[str, Any]) -> Dict[str, Any]:
-        """Bounded optional read-only AI responder — invoked ONLY on explicit user opt-in."""
-        from ..coordinator import MiloCoordinator
+    def _read_only_chat_ai_responder(
+        self,
+        prompt: str,
+        snapshot: Dict[str, Any],
+        *,
+        confirm_goal_submit: bool = False,
+    ) -> Dict[str, Any]:
+        """Task-aware read-only AI responder using unified CapabilityRouter, $0.00 guard, and telemetry."""
+        ledger_path = assert_dev_path_contained(self.ws / "data" / "council_usage_ledger.jsonl", self.ws)
+        ledger = UsageLedger(ledger_path=str(ledger_path))
+        econ = TokenQuotaEconomy(ledger=ledger)
 
-        coord = MiloCoordinator(workspace_root=str(self.ws))
-        bounded_prompt = (
-            "You are MILO running in strict READ-ONLY Control Room advisory mode. "
-            "Do not propose bypassing approvals, modifying E:\\MILO production, or executing shell commands. "
-            f"Current snapshot: runner_state={(snapshot.get('runner_health') or {}).get('state')}, "
+        decision = CapabilityRouter.select_intelligence_route(
+            prompt=prompt,
+            workspace_root=self.ws,
+            economy=econ,
+            telemetry=self.provider_telemetry,
+            probe_runtime=True,
+        )
+
+        if decision.onboarding_required or not decision.selected_provider or not decision.selected_model:
+            rec_list = (decision.onboarding_action or {}).get("recommended_providers") or []
+            rec_lines = [
+                f"- **{r['display_name']}** (`{r['env_var']}`): {r['signup_url']} — {r['privacy_note']}"
+                for r in rec_list
+            ]
+            msg = (
+                "No eligible zero-cost AI provider is currently available for this request.\n\n"
+                "**Minimal Secure Local Onboarding:**\n"
+                + ("\n".join(rec_lines) if rec_lines else "- Configure an eligible provider key locally.")
+                + "\n\nAdd keys ONLY in **System -> Credentials & Model Intelligence** or `POST /api/credentials/onboard` (never paste keys in chat or GitHub). Deterministic local capabilities remain active at `$0.00`."
+            )
+            return {
+                "reply": msg,
+                "tokens_used": 0,
+                "usage_source": "zero_model",
+                "provider": None,
+                "model": None,
+                "metadata": {
+                    "route_decision": decision.to_dict(),
+                    "onboarding_required": True,
+                },
+            }
+
+        system_prompt = (
+            "You are MILO running in strict READ-ONLY Control Room advisory & typed-intent mode. "
+            "Never propose shell commands, bypassing approvals, credentials/secrets, or touching E:\\MILO production.\n"
+            "If the user is asking a normal question or planning request, respond with JSON:\n"
+            '{"response_type":"chat_reply","reply":"<concise helpful answer>"}\n'
+            "If the user wants to run a safe local workspace discovery, briefing, pipeline, or file-organize preview, respond ONLY with JSON matching one allowlisted intent:\n"
+            '{"response_type":"tool_intent","intent_name":"discover_files|write_briefing|operator_pipeline|organize_files|mission_briefing|status_snapshot|pending_approvals","parameters":{...},"explanation":"<1 sentence>"}\n'
+            "Allowed parameters: discover_files{search_dir,query}, write_briefing{inspect_dir,output_path}, "
+            "operator_pipeline{search_dir,query,output_path}, organize_files{src_dir,dst_dir}, mission_briefing{force}, status_snapshot{}, pending_approvals{}.\n"
+            "Allowed read dirs: core, tests, scripts, docs, data/briefings, data/site_builds. Allowed write dirs: data/... (never core/, config/, or E:\\MILO)."
+        )
+        user_context = (
+            f"Runtime snapshot: runner_state={(snapshot.get('runner_health') or {}).get('state')}, "
             f"economy_mode={snapshot.get('economy_mode')}, "
-            f"pending_proposals={snapshot.get('pending_proposals_count')}.\n\n"
-            f"Founder question: {prompt}"
+            f"pending_proposals={len(snapshot.get('pending_proposals') or [])}, "
+            f"route={decision.selected_provider}:{decision.selected_model} ({decision.data_classification.value}).\n\n"
+            f"Founder prompt: {prompt}"
         )
-        res = coord.antigravity.execute_task(
-            task_id=f"CHAT-AI-{int(time.time())}",
-            prompt=bounded_prompt,
-            model="gemini-4-hydrogen-low",
-            execution_policy="READ_ONLY",
-            timeout=45.0,
-        )
-        if not res.success:
-            raise RuntimeError(res.error or res.raw_stderr or "Antigravity worker did not succeed")
+
+        provider = decision.selected_provider
+        model_id = decision.selected_model
+        task_id = f"CHAT-AI-{uuid.uuid4().hex[:8].upper()}"
+        t0 = time.monotonic()
+
+        in_tok = 0
+        out_tok = 0
+        total_tok = 0
+        usage_src = "unknown"
+        raw_reply = ""
+        err_msg: Optional[str] = None
+        success = False
+        is_rate_limit = False
+
+        try:
+            if provider == "antigravity":
+                adapter = AntigravityAdapter(default_workspace=str(self.ws))
+                res = adapter.execute_prompt(
+                    prompt=f"{system_prompt}\n\n{user_context}",
+                    model=model_id,
+                    effort=decision.selected_effort if decision.selected_effort not in ("none", "local") else None,
+                    execution_policy="DOCUMENTATION_ONLY",
+                    timeout=45.0,
+                    disable_slash_commands=True,
+                )
+                latency_ms = round(float(res.duration_seconds or (time.monotonic() - t0)) * 1000.0, 2)
+                usage = res.usage or {}
+                in_tok = int(usage.get("input_tokens") or 0)
+                out_tok = int(usage.get("output_tokens") or 0)
+                think_tok = int(usage.get("thinking_tokens") or 0)
+                total_tok = int(usage.get("total_tokens") or (in_tok + out_tok + think_tok))
+                if total_tok > 0 or in_tok > 0 or out_tok > 0:
+                    usage_src = "cli_reported"
+                if res.status == "SUCCESS" and (res.response or "").strip():
+                    success = True
+                    raw_reply = str(res.response)
+                else:
+                    is_rate_limit = bool(res.is_quota_error)
+                    err_msg = res.error or res.raw_stderr or "Antigravity worker did not succeed."
+            else:
+                adapter_obj = self.free_registry.get(provider)
+                req = AdapterRequest(
+                    messages=[
+                        ChatMessage(role="system", content=system_prompt),
+                        ChatMessage(role="user", content=user_context),
+                    ],
+                    model=model_id,
+                    temperature=0.2,
+                    max_tokens=512,
+                    estimated_cost_usd=0.0,
+                )
+                resp = adapter_obj.invoke(req)
+                latency_ms = round(float(resp.latency_ms or (time.monotonic() - t0) * 1000.0), 2)
+                in_tok = int(resp.prompt_tokens or 0)
+                out_tok = int(resp.completion_tokens or 0)
+                total_tok = int(resp.total_tokens or (in_tok + out_tok))
+                if total_tok > 0 or in_tok > 0 or out_tok > 0:
+                    usage_src = "api_reported"
+                raw_reply = str(resp.content)
+                success = bool(raw_reply.strip())
+                if not success:
+                    err_msg = f"Empty response from provider '{provider}'."
+        except ProviderRequestError as pre:
+            latency_ms = round((time.monotonic() - t0) * 1000.0, 2)
+            err_msg = str(pre)
+            is_rate_limit = pre.status_code == 429
+        except Exception as exc:
+            latency_ms = round((time.monotonic() - t0) * 1000.0, 2)
+            err_msg = str(exc)
+
+        # Record telemetry & usage idempotently without retries on ambiguous outcome
+        try:
+            self.provider_telemetry.record_usage(provider, requests=1, tokens=total_tok)
+            self.provider_telemetry.record_outcome(
+                provider,
+                success=success,
+                latency_ms=max(1.0, latency_ms),
+                error_type=("rate_limit" if is_rate_limit else ("provider_error" if not success else None)),
+            )
+            if is_rate_limit:
+                self.provider_telemetry.trigger_cooldown(provider, duration_seconds=120.0, reason="HTTP 429 / quota")
+        except Exception:
+            pass
+
+        try:
+            tier_val = (
+                ModelRouter.VERIFIED_MODELS.get(model_id, {}).get("tier", CouncilTier.TIER_1_DEFAULT).value
+                if provider == "antigravity"
+                else CouncilTier.TIER_1_DEFAULT.value
+            )
+            ledger.record_usage(
+                ModelUsageEntry(
+                    timestamp=datetime.now(timezone.utc).isoformat(),
+                    model_id=f"{provider}:{model_id}",
+                    tier=tier_val,
+                    task_id=task_id,
+                    input_tokens=in_tok,
+                    output_tokens=out_tok,
+                    thinking_tokens=0,
+                    cache_read_tokens=0,
+                    total_tokens=total_tok,
+                    duration_seconds=round(latency_ms / 1000.0, 3),
+                    success=success,
+                    error=_sanitize_public_text(err_msg, limit=240) if err_msg else None,
+                    invocation_id=task_id,
+                    usage_source=usage_src,
+                )
+            )
+        except Exception:
+            pass
+
+        if not success:
+            raise RuntimeError(err_msg or f"Provider '{provider}' invocation failed.")
+
         return {
-            "reply": _sanitize_public_text(res.output, limit=1800),
-            "tokens_used": int(res.total_tokens or 0),
-            "model": res.model_used,
+            "reply": _sanitize_public_text(raw_reply, limit=2400),
+            "raw_reply": raw_reply,
+            "tokens_used": total_tok,
+            "usage_source": usage_src,
+            "provider": provider,
+            "model": model_id,
+            "latency_ms": latency_ms,
+            "route_decision": decision.to_dict(),
+            "metadata": {
+                "provider": provider,
+                "model": model_id,
+                "usage_source": usage_src,
+                "latency_ms": latency_ms,
+                "route_decision": decision.to_dict(),
+            },
         }
 
     def get_overview(self) -> Dict[str, Any]:
@@ -1439,4 +1631,59 @@ class ControlRoomService:
         ctrl = AutonomousDevCampaignController(self.ws)
         camp = ctrl.decide_campaign(campaign_id, decision=decision, founder_notes=notes)
         return camp.to_dict()
+
+    def get_credentials_and_routing_status(self, *, probe_runtime: bool = True) -> Dict[str, Any]:
+        """Return safe presence-only credential inventory, host fitness, and live telemetry snapshot."""
+        inv = self.credential_store.presence_inventory(probe_runtime=probe_runtime)
+        tel = self.provider_telemetry.get_aggregated_snapshot()
+        tel_summary = {
+            pid: {
+                "status": snap.status.value,
+                "available": snap.available,
+                "in_cooldown": snap.in_cooldown,
+                "total_requests": snap.total_requests,
+                "success_rate": snap.success_rate,
+                "avg_latency_ms": snap.avg_latency_ms,
+            }
+            for pid, snap in tel.providers.items()
+        }
+        return {
+            **inv,
+            "telemetry": tel_summary,
+            "onboarding": self.credential_store.format_onboarding_action(inv),
+            "routing_policy": self._read_model_routing_config(),
+        }
+
+    def onboard_credential(self, *, provider_id: str, api_key: str) -> Dict[str, Any]:
+        """Encrypt and persist a provider API key locally via DPAPI without echoing secrets."""
+        return self.credential_store.save_key(provider_id=provider_id, secret_value=api_key)
+
+    def evaluate_route(
+        self,
+        *,
+        prompt: str,
+        data_classification: Optional[str] = None,
+        requires_coding_tools: Optional[bool] = None,
+        consequential: bool = False,
+        high_risk: bool = False,
+        speed_priority: bool = False,
+        probe_runtime: bool = True,
+    ) -> Dict[str, Any]:
+        """Evaluate unified task-aware route selection without making an external AI call."""
+        ledger = UsageLedger(ledger_path=str(self.ws / "data" / "council_usage_ledger.jsonl"))
+        econ = TokenQuotaEconomy(ledger=ledger)
+        cls_enum = DataClassification(data_classification) if data_classification else None
+        decision = CapabilityRouter.select_intelligence_route(
+            prompt=prompt,
+            workspace_root=self.ws,
+            requires_coding_tools=requires_coding_tools,
+            data_classification=cls_enum,
+            consequential=consequential,
+            high_risk=high_risk,
+            speed_priority=speed_priority,
+            economy=econ,
+            telemetry=self.provider_telemetry,
+            probe_runtime=probe_runtime,
+        )
+        return decision.to_dict()
 

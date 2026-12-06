@@ -27,8 +27,11 @@ logger = logging.getLogger("milo.antigravity")
 
 # Regular expressions for credential sanitization
 CREDENTIAL_PATTERNS = [
-    re.compile(r'\b(sk-[a-zA-Z0-9_\-]{20,})\b', re.IGNORECASE),
+    re.compile(r'\b(sk-or-[a-zA-Z0-9_\-]{16,})\b', re.IGNORECASE),
     re.compile(r'\b(sk-ant-[a-zA-Z0-9_\-]{20,})\b', re.IGNORECASE),
+    re.compile(r'\b(sk-[a-zA-Z0-9_\-]{20,})\b', re.IGNORECASE),
+    re.compile(r'\b(gsk_[a-zA-Z0-9_\-]{20,})\b'),
+    re.compile(r'\b(csk-[a-zA-Z0-9_\-]{16,})\b', re.IGNORECASE),
     re.compile(r'\b(gh[pousr]_[0-9a-zA-Z]{20,})\b'),
     re.compile(r'\b(github_pat_[0-9a-zA-Z_]{20,})\b'),
     re.compile(r'\b(glpat-[0-9a-zA-Z_\-]{20,})\b'),

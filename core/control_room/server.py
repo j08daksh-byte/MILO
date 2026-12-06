@@ -102,6 +102,21 @@ class AuthUnlockBody(BaseModel):
     token: str = Field(..., min_length=16, max_length=256)
 
 
+class CredentialOnboardBody(BaseModel):
+    provider_id: str = Field(..., pattern="^(gemini_api|openrouter|cerebras)$")
+    api_key: str = Field(..., min_length=10, max_length=512)
+
+
+class RouteEvaluateBody(BaseModel):
+    prompt: str = Field(..., min_length=1, max_length=2000)
+    data_classification: Optional[str] = Field(default=None, pattern="^(PUBLIC_SYNTHETIC|INTERNAL_WORKSPACE|CONFIDENTIAL_PRIVATE)$")
+    requires_coding_tools: Optional[bool] = None
+    consequential: bool = False
+    high_risk: bool = False
+    speed_priority: bool = False
+    probe_runtime: bool = False
+
+
 def _derive_csrf_token(session_token: str) -> str:
     return hmac.new(
         session_token.encode("utf-8"),
@@ -531,6 +546,35 @@ def create_app(
     def api_campaign_decide(campaign_id: str, body: CampaignDecideBody):
         try:
             return service.decide_campaign(campaign_id, decision=body.decision, notes=body.notes)
+        except Exception as exc:
+            raise _map_domain_error(exc)
+
+    @app.get("/api/credentials/status")
+    def api_credentials_status(probe_runtime: bool = Query(default=True)):
+        try:
+            return service.get_credentials_and_routing_status(probe_runtime=probe_runtime)
+        except Exception as exc:
+            raise _map_domain_error(exc)
+
+    @app.post("/api/credentials/onboard")
+    def api_credentials_onboard(body: CredentialOnboardBody):
+        try:
+            return service.onboard_credential(provider_id=body.provider_id, api_key=body.api_key)
+        except Exception as exc:
+            raise _map_domain_error(exc)
+
+    @app.post("/api/routing/evaluate")
+    def api_routing_evaluate(body: RouteEvaluateBody):
+        try:
+            return service.evaluate_route(
+                prompt=body.prompt,
+                data_classification=body.data_classification,
+                requires_coding_tools=body.requires_coding_tools,
+                consequential=body.consequential,
+                high_risk=body.high_risk,
+                speed_priority=body.speed_priority,
+                probe_runtime=body.probe_runtime,
+            )
         except Exception as exc:
             raise _map_domain_error(exc)
 

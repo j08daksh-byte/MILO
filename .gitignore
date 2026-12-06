@@ -9,6 +9,8 @@
 secrets/
 secrets.*
 credentials.json
+*.dpapi.json
+data/control_room/credentials.dpapi.json
 token.json
 auth.json
 

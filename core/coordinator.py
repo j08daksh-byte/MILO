@@ -619,8 +619,10 @@ class MiloCoordinator:
                     conversation_id=conversation_id,
                 )
 
-        # 5. Standard Mode (Default fallback)
+        # 5. Standard Mode (Task-aware Capability & Intelligence Routing)
         routed_model = model
+        routed_effort = effort
+        route_decision_summary: Optional[Dict[str, Any]] = None
         if self.economy is not None:
             try:
                 decision = self.economy.route_task_economically(
@@ -630,6 +632,8 @@ class MiloCoordinator:
                 )
                 if routed_model is None:
                     routed_model = decision.model_id
+                    if routed_effort is None:
+                        routed_effort = decision.effort
             except Exception as econ_ex:
                 err_msg = f"PAUSED_QUOTA / Economy blocked execution: {econ_ex}"
                 logger.warning(f"Task '{task_id}' blocked by TokenQuotaEconomy: {econ_ex}")
@@ -645,6 +649,35 @@ class MiloCoordinator:
                     duration_seconds=0.0,
                 )
 
+        if model is None:
+            try:
+                from .router.capability_router import CapabilityRouter
+
+                intel_decision = CapabilityRouter.select_intelligence_route(
+                    prompt=prompt,
+                    workspace_root=self.workspace_root,
+                    requires_coding_tools=bool(target_paths) or execution_policy == "TOOL_AUTHORIZED",
+                    consequential=consequential,
+                    economy=self.economy,
+                    probe_runtime=False,
+                )
+                route_decision_summary = {
+                    "task_category": intel_decision.task_category.value,
+                    "complexity": intel_decision.complexity.value,
+                    "data_classification": intel_decision.data_classification.value,
+                    "selected_provider": intel_decision.selected_provider,
+                    "selected_model": intel_decision.selected_model,
+                    "selected_effort": intel_decision.selected_effort,
+                    "selected_agent": intel_decision.selected_agent,
+                    "decision_reason": intel_decision.decision_reason,
+                }
+                if intel_decision.selected_provider == "antigravity" and intel_decision.selected_model:
+                    routed_model = intel_decision.selected_model
+                    if routed_effort is None and intel_decision.selected_effort not in ("none", "local"):
+                        routed_effort = intel_decision.selected_effort
+            except Exception as route_ex:
+                logger.debug(f"Task-aware route advisory skipped for '{task_id}': {route_ex}")
+
         framed_prompt = self.build_task_prompt(prompt, include_memory=include_memory)
 
         result: AntigravityResult = self.adapter.execute_prompt(
@@ -653,16 +686,20 @@ class MiloCoordinator:
             workspace=str(self.workspace_root),
             timeout=timeout,
             model=routed_model,
-            effort=effort,
+            effort=routed_effort,
             execution_policy=execution_policy,
         )
-        return self._finalize_standard_result(
+        updated_record = self._finalize_standard_result(
             task_id=task_id,
             result=result,
             routed_model=routed_model,
             conversation_id=conversation_id,
             invocation_id=invocation_id or f"{task_id}:standard",
         )
+        if route_decision_summary is not None:
+            updated_record.metadata["route_decision"] = route_decision_summary
+            self.task_store._atomic_write(self.task_store._task_path(task_id), updated_record.to_dict())
+        return updated_record
 
     def _finalize_standard_result(
         self,

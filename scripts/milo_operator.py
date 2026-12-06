@@ -7,11 +7,15 @@ import json
 import sys
 from pathlib import Path
 
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="MILO Local DEV Operator Entrypoint")
     parser.add_argument("--workspace", required=True, help="Path to isolated DEV workspace")
     parser.add_argument("--message", default="", help="Natural-language operator instruction")
     parser.add_argument("--confirm", action="store_true", help="Confirm previewed reversible action")
+    parser.add_argument("--allow-ai", action="store_true", help="Allow bounded zero-cost AI routing if needed")
+    parser.add_argument("--credentials-status", action="store_true", help="Show presence-only credential and host inventory")
+    parser.add_argument("--evaluate-route", action="store_true", help="Evaluate task-aware model/tool route without calling AI")
     parser.add_argument("--resume-task-id", default="", help="Inspect/resume a previously recorded operator task")
     args = parser.parse_args(argv)
 
@@ -19,7 +23,7 @@ def main(argv: list[str] | None = None) -> int:
     repo_root = Path(__file__).resolve().parent.parent
     sys.path.insert(0, str(repo_root))
 
-    from core.control_room.chat_service import MiloChatService
+    from core.control_room.service import ControlRoomService
 
     if args.resume_task_id:
         tpath = ws / "data" / "control_room" / "operator_tasks.json"
@@ -34,23 +38,24 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps({"status": "RESUMED_STATE", "task": rec}, indent=2))
         return 0
 
-    if not args.message.strip():
-        parser.error("--message is required unless --resume-task-id is provided")
+    cr = ControlRoomService(workspace_root=ws)
 
-    svc = MiloChatService(
-        workspace_root=ws,
-        state_provider=lambda: {
-            "runner_health": {"state": "IDLE"},
-            "runner_control": {},
-            "milestones_by_state": {},
-            "pending_proposals": [],
-            "recent_activity": [],
-            "economy_mode": "NORMAL",
-        },
-        summary_provider=lambda _ms=None: {},
-        goal_submitter=lambda *_a, **_kw: {},
+    if args.credentials_status:
+        print(json.dumps(cr.get_credentials_and_routing_status(probe_runtime=True), indent=2))
+        return 0
+
+    if not args.message.strip():
+        parser.error("--message is required unless --resume-task-id or --credentials-status is provided")
+
+    if args.evaluate_route:
+        print(json.dumps(cr.evaluate_route(prompt=args.message, probe_runtime=True), indent=2))
+        return 0
+
+    res = cr.chat_service.handle_user_message(
+        args.message,
+        confirm_goal_submit=args.confirm,
+        allow_ai=args.allow_ai,
     )
-    res = svc.handle_user_message(args.message, confirm_goal_submit=args.confirm)
     print(json.dumps(res["assistant_message"], indent=2))
     return 0
 
