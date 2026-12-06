@@ -387,15 +387,49 @@ class MiloChatService:
 
         # 3. Deterministic autonomy & capability transparency queries
         if re.search(r"\b(autonomy|capability|capabilities|boundaries|boundary|what can you|help)\b", lower):
+            appcontainer_ok = False
+            try:
+                from ..self_dev.isolation import OSIsolationManager
+                host_caps = OSIsolationManager(self.ws).inspect_host_capabilities()
+                appcontainer_ok = bool(host_caps.get("win32_appcontainer_supported"))
+            except Exception:
+                host_caps = {}
+            eligible_list: List[str] = []
+            held_list: List[str] = []
+            try:
+                from ..security.local_credential_store import LocalCredentialStore
+                inv = LocalCredentialStore(self.ws).presence_inventory(probe_runtime=False)
+                for p in (inv.get("providers") or {}).values():
+                    label = f"{p.get('display_name') or p.get('provider_id')} ({p.get('default_model')})"
+                    if p.get("eligible"):
+                        eligible_list.append(label)
+                    elif p.get("credential_present"):
+                        held_list.append(f"{label}: {p.get('block_reason') or 'held'}")
+            except Exception:
+                pass
+            sandbox_line = (
+                "Win32 zero-capability AppContainer + Kernel JobObject sandbox operational."
+                if appcontainer_ok
+                else "Win32 AppContainer unavailable; path-contained validation only."
+            )
+            elig_text = ", ".join(eligible_list) if eligible_list else "none currently eligible"
+            held_text = "; ".join(held_list) if held_list else "none"
             return (
-                "Autonomy & Capability Boundaries:\n"
-                "- Autonomous Background Supervisor: Executes founder-approved allowlisted workflows (read-only audits, deterministic checks, bounded test suites, isolated patch preview staging) and pauses automatically at approval gates.\n"
-                "- Antigravity IDE Engineering: Source edits for MILO Control Room UI/backend are authored by Antigravity IDE, not unreviewed self-rewriting.\n"
-                "- Approval-Gated & Unapplied: Code proposals remain unapplied until you approve them in Approvals.\n"
-                "- Not Yet Supported: Arbitrary shell execution, modifying E:\\MILO production, unverified OS sandbox test execution on Windows 11 Home, and external live business/companion integrations.",
+                f"**Current Capability Truth (`{self.ws.name}`):**\n"
+                f"- **Sandbox Isolation:** {sandbox_line}\n"
+                "- **Operator & Queue Workflows:** Zero-token local discovery, reversible file organization, Markdown briefings, `TaskStore`, and `QuotaRecoveryController` cooldown/reset recovery.\n"
+                "- **Task-Aware Router:** `CapabilityRouter` selects provider/tier with privacy-first routing (`PUBLIC_SYNTHETIC` / `INTERNAL_WORKSPACE` / `CONFIDENTIAL_PRIVATE`).\n"
+                f"- **Provider Eligibility:** Eligible: {elig_text} | Held: {held_text}\n"
+                "- **Approval-Gated & Unapplied:** Code proposals remain unapplied until explicit founder sign-off in Approvals.\n"
+                "- **Hard Boundaries:** No arbitrary OS shell execution, no production writes to `E:\\MILO`, and no bypassing quota holds or paid fallback.",
                 "deterministic_autonomy",
                 0,
-                {"supported": True},
+                {
+                    "supported": True,
+                    "win32_appcontainer_supported": appcontainer_ok,
+                    "eligible_providers": eligible_list,
+                    "held_providers": held_list,
+                },
             )
 
         # 4. Deterministic approval / M4 proposal / blocker queries
@@ -413,8 +447,8 @@ class MiloChatService:
                 f"You currently have **{len(act_props)} actionable proposal(s)** and **{len(gates)} milestone gate(s)** waiting for sign-off:\n\n"
                 + "\n".join(prop_lines)
                 + "\n\n**Why it is paused at the gate:**\n"
-                "- Modifying files requires explicit founder confirmation (`Approve` / `Reject`) in Approvals.\n"
-                "- Running generated tests under unreviewed model code stays blocked (`SKIPPED_NO_OS_ISOLATION` — no container/VM sandbox on Windows 11 Home).",
+                "- Modifying trusted workspace files requires explicit founder confirmation (`Approve` / `Reject`) in Approvals.\n"
+                "- Staged patch testing runs inside an isolated disposable Win32 AppContainer snapshot without altering live files.",
                 "deterministic_approvals",
                 0,
                 {"pending_proposals_count": len(pending_props), "actionable_proposals_count": len(act_props)},

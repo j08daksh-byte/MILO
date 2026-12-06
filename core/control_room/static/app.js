@@ -335,6 +335,10 @@
     }
 
     document.getElementById("top-status-label").textContent = pres.label || "Ready";
+    const gLabel = document.getElementById("guardrail-label");
+    if (gLabel && ov.workspace_name) {
+      gLabel.textContent = `${ov.workspace_name} · Dev Workspace`;
+    }
 
     const quickBtn = document.getElementById("btn-quick-pause");
     if (ctrl.paused || ctrl.stopped_by_founder) {
@@ -606,7 +610,7 @@
       return;
     }
 
-    const pres = ov.presence || { state: "idle", headline: "Standing by cleanly in Dev M2.6." };
+    const pres = ov.presence || { state: "idle", headline: "Standing by cleanly." };
     const effectiveState = computeEffectivePresence();
     const counts = ov.counts || {};
     const hasMessages = (state.chatMessages || []).length > 0;
@@ -903,8 +907,8 @@
     mHeadLeft.appendChild(mTitle);
 
     const mBadges = el("div", "mission-launcher-badges");
-    mBadges.appendChild(el("span", "tag tag-ok", "Workspace: dev_M2_6 (Isolated)"));
-    mBadges.appendChild(el("span", "tag tag-accent", "Budget: $0.00 · gemini-3.8-flash-low (≤1 AI Call)"));
+    mBadges.appendChild(el("span", "tag tag-ok", `Workspace: ${ov.workspace_name || "Isolated"}`));
+    mBadges.appendChild(el("span", "tag tag-accent", "Budget: $0.00 · Task-Aware Router"));
     mBadges.appendChild(el("span", "tag", "Pipeline: 6-Step Autonomous Loop"));
     mHeadLeft.appendChild(mBadges);
     mHead.appendChild(mHeadLeft);
@@ -1190,6 +1194,73 @@
     bridgeSec.appendChild(bridgeCard);
     canvas.appendChild(bridgeSec);
 
+    // Current Capability Truth & Provider Eligibility (Zero Extra AI Calls)
+    const capTruth = ov.capability_truth || {};
+    const liveCaps = capTruth.verified_live || [];
+    const provList = ov.provider_eligibility || capTruth.provider_eligibility || [];
+    if (liveCaps.length || provList.length) {
+      const capSec = el("div", "editorial-section focus-hide");
+      const capHead = el("div", "editorial-head");
+      capHead.appendChild(el("h2", "editorial-label", "Capability Truth & Provider Eligibility"));
+      const sysBtn = el("button", "btn btn-subtle btn-sm", "Inspect Routing & System");
+      sysBtn.type = "button";
+      sysBtn.addEventListener("click", () => switchView("system"));
+      capHead.appendChild(sysBtn);
+      capSec.appendChild(capHead);
+
+      const capList = el("div", "editorial-list");
+      for (const item of liveCaps) {
+        const row = el("div", "editorial-row");
+        const main = el("div", "editorial-row-main");
+        main.appendChild(el("span", "editorial-row-title", item.name));
+        main.appendChild(el("span", "muted-copy", item.detail || ""));
+        row.appendChild(main);
+        const cls = item.status === "OPERATIONAL" || item.status === "ELIGIBLE" ? "tag tag-ok" : "tag tag-warn";
+        row.appendChild(el("span", cls, item.status || "UNKNOWN"));
+        capList.appendChild(row);
+      }
+      for (const p of provList) {
+        const row = el("div", "editorial-row");
+        const main = el("div", "editorial-row-main");
+        main.appendChild(el("span", "editorial-row-title", `Provider: ${p.display_name} (${p.default_model || "-"})`));
+        const note = p.block_reason ? `${p.privacy_note || ""} · Hold: ${p.block_reason}` : (p.privacy_note || "");
+        main.appendChild(el("span", "muted-copy", note));
+        row.appendChild(main);
+        const cls = p.eligible ? "tag tag-ok" : (p.credential_present ? "tag tag-warn" : "tag");
+        const lbl = p.eligible ? `Eligible (${p.credential_source})` : (p.credential_present ? "Held" : "Not Configured");
+        row.appendChild(el("span", cls, lbl));
+        capList.appendChild(row);
+      }
+      capSec.appendChild(capList);
+      canvas.appendChild(capSec);
+    }
+
+    // Durable Task History Preview (TaskStore)
+    const dTasks = ov.durable_tasks || [];
+    const dtSec = el("div", "editorial-section focus-hide");
+    const dtHead = el("div", "editorial-head");
+    dtHead.appendChild(el("h2", "editorial-label", "Recent Durable Tasks (TaskStore)"));
+    const dtBtn = el("button", "btn btn-subtle btn-sm", "Full History");
+    dtBtn.type = "button";
+    dtBtn.addEventListener("click", () => switchView("missions"));
+    dtHead.appendChild(dtBtn);
+    dtSec.appendChild(dtHead);
+    const dtList = el("div", "editorial-list");
+    for (const t of dTasks.slice(0, 4)) {
+      const row = el("div", "editorial-row");
+      const main = el("div", "editorial-row-main");
+      main.appendChild(el("span", "editorial-row-title", `${t.task_id}${t.worker_type ? " · " + t.worker_type : ""}`));
+      main.appendChild(el("span", "subtle-id", `${formatTime(t.completed_at || t.started_at || t.created_at)}${t.error ? " · " + t.error : ""}`));
+      row.appendChild(main);
+      row.appendChild(el("span", tagClassForState(t.state), t.state));
+      dtList.appendChild(row);
+    }
+    if (!dTasks.length) {
+      dtList.appendChild(el("div", "muted-copy", "No durable TaskStore records recorded in this workspace yet."));
+    }
+    dtSec.appendChild(dtList);
+    canvas.appendChild(dtSec);
+
     pane.appendChild(canvas);
   }
 
@@ -1461,6 +1532,71 @@
       list.appendChild(el("div", "surface", "No missions match this filter."));
     }
     pane.appendChild(list);
+
+    // Durable Task History (TaskStore) & QuotaRecovery Checkpoints
+    const durableTasks = mData.durable_tasks || [];
+    const dtCard = el("div", "surface");
+    const dtH = el("div", "surface-head");
+    dtH.appendChild(el("h2", "surface-title", "Durable Task Queue History (TaskStore)"));
+    const dtCounts = mData.durable_task_counts || {};
+    dtH.appendChild(
+      el(
+        "span",
+        "tag tag-accent",
+        `Done: ${dtCounts.COMPLETED || 0} · Pending: ${dtCounts.PENDING || 0} · Failed: ${dtCounts.FAILED || 0}`
+      )
+    );
+    dtCard.appendChild(dtH);
+    if (!durableTasks.length) {
+      dtCard.appendChild(el("div", "muted-copy", "No durable TaskStore records recorded in this workspace yet."));
+    } else {
+      for (const dt of durableTasks) {
+        const row = el("div", "row-item");
+        const leftCol = el("div", "stack-gap");
+        leftCol.appendChild(
+          el(
+            "strong",
+            "",
+            `${dt.task_id}${dt.worker_type ? " · " + dt.worker_type : ""}${dt.reserved_provider ? " (" + dt.reserved_provider + ")" : ""}`
+          )
+        );
+        if (dt.prompt_preview) leftCol.appendChild(el("div", "muted-copy", dt.prompt_preview));
+        leftCol.appendChild(
+          el(
+            "div",
+            "subtle-id",
+            `Created ${formatTime(dt.created_at)}${dt.completed_at ? " · Finished " + formatTime(dt.completed_at) : ""}${dt.error ? " · " + dt.error : ""}`
+          )
+        );
+        row.appendChild(leftCol);
+        row.appendChild(el("span", tagClassForState(dt.state), dt.state));
+        dtCard.appendChild(row);
+      }
+    }
+    pane.appendChild(dtCard);
+
+    const qrState = mData.quota_recovery || { checkpoints: [] };
+    const qrChks = qrState.checkpoints || [];
+    if (qrChks.length) {
+      const qrCard = el("div", "surface");
+      qrCard.appendChild(el("h2", "surface-title", "Quota Recovery Checkpoints"));
+      for (const c of qrChks) {
+        const row = el("div", "row-item");
+        const leftCol = el("div", "stack-gap");
+        leftCol.appendChild(el("strong", "", `${c.task_id} (${c.provider}/${c.model})`));
+        leftCol.appendChild(
+          el(
+            "div",
+            "subtle-id",
+            `Attempt ${c.attempt_count}/${c.max_attempts} · Scope: ${c.scope}${c.last_error ? " · " + c.last_error : ""}`
+          )
+        );
+        row.appendChild(leftCol);
+        row.appendChild(el("span", tagClassForState(c.status), c.status));
+        qrCard.appendChild(row);
+      }
+      pane.appendChild(qrCard);
+    }
   }
 
   /* 4. APPROVALS (ACTIONABLE FIRST + HISTORICAL ARCHIVE) */
@@ -1988,6 +2124,80 @@
       credCard.appendChild(onbForm);
       pane.appendChild(credCard);
     }
+
+    const qrSys = sys.quota_recovery || { checkpoints: [] };
+    const qrSysCard = el("div", "surface");
+    const qrsHead = el("div", "surface-head");
+    qrsHead.appendChild(el("h2", "surface-title", "Quota Recovery Controller Checkpoints"));
+    qrsHead.appendChild(
+      el("span", qrSys.active_count ? "tag tag-warn" : "tag tag-ok", `Active: ${qrSys.active_count || 0}`)
+    );
+    qrSysCard.appendChild(qrsHead);
+    const qrItems = qrSys.checkpoints || [];
+    if (!qrItems.length) {
+      qrSysCard.appendChild(el("div", "muted-copy", "No active quota recovery cooldowns or checkpoints recorded in this workspace."));
+    } else {
+      for (const c of qrItems) {
+        const row = el("div", "row-item");
+        const col = el("div", "stack-gap");
+        col.appendChild(el("strong", "", `${c.task_id} · ${c.provider}/${c.model}`));
+        col.appendChild(el("div", "subtle-id", `Attempt ${c.attempt_count}/${c.max_attempts} · ${c.last_error || "checkpointed"}`));
+        row.appendChild(col);
+        row.appendChild(el("span", tagClassForState(c.status), c.status));
+        qrSysCard.appendChild(row);
+      }
+    }
+    pane.appendChild(qrSysCard);
+
+    const routeCard = el("div", "surface");
+    routeCard.appendChild(el("h2", "surface-title", "Task-Aware Intelligence Router (Dry-Run · 0 AI Tokens)"));
+    routeCard.appendChild(
+      el("div", "subtle-id", "Inspect how MILO selects model, privacy boundary, and coding worker eligibility for any prompt.")
+    );
+    const rtForm = el("form", "row-gap");
+    const rtPrompt = document.createElement("input");
+    rtPrompt.className = "input";
+    rtPrompt.type = "text";
+    rtPrompt.placeholder = "Enter sample task (e.g. Review private founder budget report)...";
+    rtPrompt.value = "Summarize MILO task status and privacy routing";
+    const rtCls = document.createElement("select");
+    rtCls.className = "select";
+    for (const cVal of ["INTERNAL_WORKSPACE", "CONFIDENTIAL_PRIVATE", "PUBLIC_SYNTHETIC"]) {
+      const opt = document.createElement("option");
+      opt.value = cVal;
+      opt.textContent = cVal;
+      rtCls.appendChild(opt);
+    }
+    const rtBtn = el("button", "btn btn-accent btn-sm", "Evaluate Route");
+    rtBtn.type = "submit";
+    rtForm.appendChild(rtPrompt);
+    rtForm.appendChild(rtCls);
+    rtForm.appendChild(rtBtn);
+    const rtResult = el("div", "subtle-id", "Submit to inspect live CapabilityRouter selection.");
+    rtForm.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const txt = rtPrompt.value.trim();
+      if (!txt) return;
+      rtResult.textContent = "Evaluating route (0 AI tokens)...";
+      try {
+        const dec = await apiFetch("/api/routing/evaluate", {
+          method: "POST",
+          body: JSON.stringify({ prompt: txt, data_classification: rtCls.value, probe_runtime: false }),
+        });
+        const prov = dec.selected_provider || "deterministic";
+        const model = dec.selected_model || "-";
+        const agent = dec.selected_agent || "-";
+        const cat = dec.task_category || "-";
+        const comp = dec.complexity || "-";
+        const reason = dec.decision_reason || "Evaluated locally.";
+        rtResult.textContent = `Route: provider=${prov} · model=${model} · agent=${agent} (${cat}/${comp}) · ${reason}`;
+      } catch (err) {
+        rtResult.textContent = `Route evaluation failed: ${err.message}`;
+      }
+    });
+    routeCard.appendChild(rtForm);
+    routeCard.appendChild(rtResult);
+    pane.appendChild(routeCard);
 
     const logCard = el("div", "surface");
     logCard.appendChild(el("h2", "surface-title", "Recent Control Room Server Logs"));

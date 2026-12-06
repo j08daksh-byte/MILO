@@ -37,9 +37,11 @@ from ..council.router import ModelRouter
 from ..council.telemetry import UsageLedger
 from ..economy.provider_quota_telemetry import ProviderConfig as TelemetryProviderConfig
 from ..economy.provider_quota_telemetry import ProviderQuotaTelemetry, QuotaWindowConfig
+from ..economy.quota_recovery_controller import QuotaRecoveryController
 from ..paths import PRODUCTION_ROOT, assert_dev_path_contained, is_production_root
 from ..router.capability_router import CapabilityRouter, DataClassification
 from ..security.local_credential_store import LocalCredentialStore
+from ..task_store import TaskStore
 
 logger = logging.getLogger("milo.control_room.service")
 from ..self_dev.attention import FounderAttentionQueue, ResolutionState
@@ -562,6 +564,137 @@ class ControlRoomService:
             },
         }
 
+    def _collect_durable_task_history(self, limit: int = 40) -> Dict[str, Any]:
+        """Load actual durable task records from TaskStore without fabricating entries."""
+        tasks_dir = assert_dev_path_contained(self.ws / "data" / "tasks", self.ws)
+        if not tasks_dir.exists():
+            return {"tasks": [], "counts": {"PENDING": 0, "RUNNING": 0, "COMPLETED": 0, "FAILED": 0}}
+        store = TaskStore(storage_dir=str(tasks_dir))
+        records = store.list_tasks(reverse=True, limit=limit)
+        items: List[Dict[str, Any]] = []
+        for rec in records:
+            meta = rec.metadata or {}
+            items.append(
+                {
+                    "task_id": rec.task_id,
+                    "state": rec.state.value,
+                    "created_at": rec.created_at,
+                    "started_at": rec.started_at,
+                    "completed_at": rec.completed_at,
+                    "duration_seconds": rec.duration_seconds,
+                    "prompt_preview": _sanitize_public_text(rec.prompt, limit=160),
+                    "error": _sanitize_public_text(rec.error, limit=200) if rec.error else None,
+                    "worker_type": meta.get("worker_type"),
+                    "reserved_provider": meta.get("reserved_provider"),
+                    "reserved_tokens": meta.get("reserved_tokens"),
+                    "execution_policy": meta.get("execution_policy"),
+                    "invocation_id": meta.get("invocation_id"),
+                }
+            )
+        return {"tasks": items, "counts": store.count_by_state()}
+
+    def _collect_quota_recovery_state(self) -> Dict[str, Any]:
+        """Inspect QuotaRecoveryController checkpoint file read-only without forcing recovery."""
+        rec_path = assert_dev_path_contained(self.ws / "data" / "economy" / "quota_recovery_state.json", self.ws)
+        if not rec_path.exists():
+            return {"exists": False, "checkpoints": [], "active_count": 0}
+        try:
+            ctrl = QuotaRecoveryController(storage_path=rec_path)
+            all_chks = ctrl.list_checkpoints()
+            items = [
+                {
+                    "checkpoint_id": c.checkpoint_id,
+                    "task_id": c.task_id,
+                    "provider": c.provider,
+                    "model": c.model,
+                    "scope": c.scope.value,
+                    "status": c.status.value,
+                    "attempt_count": c.attempt_count,
+                    "max_attempts": c.max_attempts,
+                    "next_resume_at": c.next_resume_at,
+                    "cooldown_seconds": c.cooldown_seconds,
+                    "last_error": _sanitize_public_text(c.last_error, limit=200),
+                }
+                for c in all_chks
+            ]
+            active = sum(1 for i in items if i["status"] in ("checkpointed", "cooling_down", "ready_to_resume"))
+            return {"exists": True, "checkpoints": items, "active_count": active}
+        except Exception as exc:
+            return {"exists": True, "checkpoints": [], "active_count": 0, "error": _sanitize_public_text(exc, limit=160)}
+
+    def _build_capability_truth(
+        self,
+        host_caps: Dict[str, Any],
+        cred_status: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        """Derive current live vs gated vs unsupported capabilities from actual host and provider state."""
+        providers = cred_status.get("providers") or {}
+        eligible_providers = [p for p in providers.values() if p.get("eligible")]
+        held_providers = [p for p in providers.values() if p.get("credential_present") and not p.get("eligible")]
+        appcontainer_ok = bool(host_caps.get("win32_appcontainer_supported"))
+        codex_info = providers.get("codex") or {}
+        return {
+            "workspace_name": self.ws.name,
+            "verified_live": [
+                {
+                    "id": "sandbox",
+                    "name": "Isolated Staging Sandbox",
+                    "status": "OPERATIONAL" if appcontainer_ok else "FALLBACK",
+                    "detail": (
+                        "Win32 zero-capability AppContainer + Kernel JobObject verified on host."
+                        if appcontainer_ok
+                        else "Win32 AppContainer unavailable; path-contained workspace validation only."
+                    ),
+                },
+                {
+                    "id": "operator_workflows",
+                    "name": "Deterministic Chat & Local Operator Workflows",
+                    "status": "OPERATIONAL",
+                    "detail": "Zero-token status, local workspace discovery, reversible file organization, and Markdown briefings.",
+                },
+                {
+                    "id": "durable_queue_recovery",
+                    "name": "Durable Task Queue & Quota Recovery",
+                    "status": "OPERATIONAL",
+                    "detail": "TaskStore atomic persistence and QuotaRecoveryController cooldown/reset auto-resume.",
+                },
+                {
+                    "id": "capability_router",
+                    "name": "Task-Aware Model & Privacy Router",
+                    "status": "OPERATIONAL" if eligible_providers else "LIMITED",
+                    "detail": (
+                        f"{len(eligible_providers)} eligible provider(s); {len(held_providers)} held provider(s); "
+                        "private-by-default routing enforced before dispatch."
+                    ),
+                },
+                {
+                    "id": "codex_worker",
+                    "name": "Scoped Codex CLI Coding Worker",
+                    "status": "ELIGIBLE" if codex_info.get("eligible") else ("HELD" if codex_info.get("credential_present") else "UNAVAILABLE"),
+                    "detail": _sanitize_public_text(codex_info.get("block_reason") or codex_info.get("privacy_note") or "Scoped read-only worker lane.", limit=180),
+                },
+            ],
+            "provider_eligibility": [
+                {
+                    "provider_id": pid,
+                    "display_name": p.get("display_name") or pid,
+                    "default_model": p.get("default_model"),
+                    "eligible": bool(p.get("eligible")),
+                    "credential_present": bool(p.get("credential_present")),
+                    "credential_source": p.get("credential_source"),
+                    "block_reason": _sanitize_public_text(p.get("block_reason") or "", limit=180) or None,
+                    "privacy_note": _sanitize_public_text(p.get("privacy_note") or "", limit=180),
+                }
+                for pid, p in providers.items()
+            ],
+            "unsupported_or_blocked": [
+                "Unrestricted OS shell execution",
+                f"Automated promotion/writes to production {PRODUCTION_ROOT}",
+                "Docker / Hyper-V / Windows Sandbox VM isolation (Win32 AppContainer + JobObject used instead)",
+                "Paid API fallback or bypassing unresolved quota holds",
+            ],
+        }
+
     def get_overview(self) -> Dict[str, Any]:
         from scripts.milo_control import collect_approvals, collect_status
 
@@ -608,6 +741,10 @@ class ControlRoomService:
         if self._host_caps is None:
             self._host_caps = OSIsolationManager(self.ws).inspect_host_capabilities()
         host_caps = self._host_caps
+        cred_status = self.get_credentials_and_routing_status(probe_runtime=False)
+        durable_hist = self._collect_durable_task_history(limit=25)
+        quota_rec = self._collect_quota_recovery_state()
+        capability_truth = self._build_capability_truth(host_caps, cred_status)
 
         counts = {
             "active": len(active_ms),
@@ -623,6 +760,10 @@ class ControlRoomService:
             "historical_subtask_gates": len(demo_gates),
             "unread_notifications": notifs["unread_count"],
             "unresolved_attention": notifs["unresolved_count"],
+            "durable_tasks_total": sum(durable_hist["counts"].values()),
+            "durable_tasks_completed": durable_hist["counts"].get("COMPLETED", 0),
+            "durable_tasks_failed": durable_hist["counts"].get("FAILED", 0),
+            "quota_recovery_active": quota_rec.get("active_count", 0),
             "active_worker_jobs": sum(
                 1 for j in jobs if str(j.get("status") or "").lower() in ("queued", "running", "starting")
             ),
@@ -631,6 +772,7 @@ class ControlRoomService:
         return {
             "generated_at": datetime.now(timezone.utc).isoformat(),
             "workspace_root": str(self.ws),
+            "workspace_name": self.ws.name,
             "production_root": str(PRODUCTION_ROOT),
             "status": status,
             "economy": econ_summary,
@@ -638,8 +780,13 @@ class ControlRoomService:
             "counts": counts,
             "presence": presence_info,
             "host_isolation_capabilities": host_caps,
+            "capability_truth": capability_truth,
+            "provider_eligibility": capability_truth["provider_eligibility"],
+            "durable_tasks": durable_hist["tasks"][:10],
+            "durable_task_counts": durable_hist["counts"],
+            "quota_recovery": quota_rec,
             "autonomy_boundaries": {
-                "antigravity_ide": "Control Room V2.1 design & workspace engineering edited by Antigravity IDE.",
+                "antigravity_ide": f"Control Room & workspace engineering in isolated {self.ws.name}.",
                 "autonomous_supervisor": "Background runner executes approved allowlisted milestones and stops cleanly at gates.",
                 "test_sandbox": (
                     "Win32 zero-capability AppContainer + Kernel JobObject sandbox operational for disposable snapshot testing."
@@ -650,12 +797,7 @@ class ControlRoomService:
                     f"{len(actionable_props)} actionable proposal(s) awaiting sign-off "
                     f"({len(demo_props)} historical demo entry/entries archived); 0 auto-applied."
                 ),
-                "not_yet_supported": [
-                    "Unrestricted OS or shell execution",
-                    "Automated production deployment to E:\\MILO",
-                    "Docker / Hyper-V / Windows Sandbox VM isolation (not installed on Windows 11 Home; AppContainer + JobObject used instead)",
-                    "Live Personal Companion or Business Venture external connectors",
-                ],
+                "not_yet_supported": capability_truth["unsupported_or_blocked"],
             },
             "active_missions": active_ms[:6],
             "awaiting_missions": awaiting_ms[:6],
@@ -722,13 +864,13 @@ class ControlRoomService:
             return {
                 "state": "approval",
                 "label": "Ready for input",
-                "headline": f"All quiet in Dev M2.6 — {actionable_pend} decision(s) waiting for your review.",
+                "headline": f"All quiet in {self.ws.name} — {actionable_pend} decision(s) waiting for your review.",
                 "subline": "Background supervisor is healthy with zero idle token consumption.",
             }
         return {
             "state": "idle",
             "label": "Ready",
-            "headline": "Standing by cleanly in Dev M2.6.",
+            "headline": f"Standing by cleanly in {self.ws.name}.",
             "subline": "No active tasks or pending gates. Ask anything or stage a bounded mission.",
         }
 
@@ -932,11 +1074,21 @@ class ControlRoomService:
                     continue
             missions_enriched.append(item)
 
+        durable_hist = self._collect_durable_task_history(limit=40)
+        durable_items = durable_hist["tasks"]
+        if q:
+            durable_items = [
+                t for t in durable_items
+                if q in f"{t.get('task_id', '')} {t.get('state', '')} {t.get('prompt_preview', '')} {t.get('error') or ''}".lower()
+            ]
         missions_enriched.sort(key=lambda m: str(m.get("updated_at") or m.get("created_at") or ""), reverse=True)
         return {
             "missions": missions_enriched,
             "worker_jobs": jobs,
             "group_counts": group_counts,
+            "durable_tasks": durable_items,
+            "durable_task_counts": durable_hist["counts"],
+            "quota_recovery": self._collect_quota_recovery_state(),
         }
 
     def _build_proposal_preview(self, proposal: Dict[str, Any]) -> Dict[str, Any]:
@@ -1333,6 +1485,7 @@ class ControlRoomService:
             "last_failed_execution": last_error,
             "scheduled_task": self._get_scheduler_status(force_refresh=refresh_scheduler),
             "model_routing": self._read_model_routing_config(),
+            "quota_recovery": self._collect_quota_recovery_state(),
             "server_logs": recent_logs,
         }
 
