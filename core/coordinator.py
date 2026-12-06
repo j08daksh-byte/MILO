@@ -901,6 +901,71 @@ class MiloCoordinator:
             invocation_id=invocation_id or getattr(job_handle, "invocation_id", f"{task_id}:async"),
         )
 
+    def build_codex_worker_command(
+        self,
+        *,
+        prompt: str,
+        workspace: str | Path,
+        output_last_message_path: str | Path,
+        execution_policy: str = "READ_ONLY",
+        model: Optional[str] = None,
+        effort: Optional[str] = None,
+        cli_path: Optional[str] = None,
+    ) -> tuple[List[str], str]:
+        """
+        Build a scoped, non-interactive `codex exec` command without arbitrary bypass flags.
+        Raises PermissionError if workspace targets production or subscription verification fails.
+        """
+        from .paths import is_production_root
+        from .security.local_credential_store import probe_codex_subscription_status, resolve_codex_cli_path
+
+        ws_resolved = Path(workspace).resolve()
+        if is_production_root(ws_resolved):
+            raise PermissionError(f"Refusing Codex worker inside READ-ONLY production '{ws_resolved}'.")
+
+        sub = probe_codex_subscription_status()
+        resolved_cli = resolve_codex_cli_path(cli_path) or sub.get("cli_path")
+        if not resolved_cli:
+            raise FileNotFoundError("Official Codex CLI binary is not installed.")
+        if cli_path is None and not sub.get("eligible"):
+            raise PermissionError(sub.get("block_reason") or "Codex subscription eligibility unverified.")
+
+        chosen_model = (model or sub.get("configured_model") or "gpt-6-luna").strip()
+        sandbox_mode = "workspace-write" if execution_policy == "TOOL_AUTHORIZED" else "read-only"
+        cmd: List[str] = [
+            str(resolved_cli),
+            "exec",
+            "--json",
+            "-o",
+            str(output_last_message_path),
+            "-C",
+            str(ws_resolved),
+            "--sandbox",
+            sandbox_mode,
+            "--ephemeral",
+            "--skip-git-repo-check",
+            "-m",
+            chosen_model,
+        ]
+        if effort and effort in ("low", "medium", "high"):
+            cmd.extend(["-c", f'model_reasoning_effort="{effort}"'])
+        cmd.append(prompt)
+        return cmd, chosen_model
+
+    def _get_worker_quota_state(self, provider: str) -> Any:
+        from .council.free_provider_adapters import ReviewQuotaState
+
+        q_path = self.workspace_root / "data" / "council" / f"worker_{provider}_quota_state.json"
+        return ReviewQuotaState(
+            rpm_limit=30,
+            tpm_limit=200000,
+            rpd_limit=1000,
+            tpd_limit=500000,
+            max_mission_requests=100,
+            max_mission_tokens=500000,
+            state_path=q_path,
+        )
+
     def dispatch_durable_worker(
         self,
         task_id: str,
@@ -908,6 +973,8 @@ class MiloCoordinator:
         subtask_id: str,
         prompt: str,
         worker_cmd: Optional[List[str]] = None,
+        worker_type: str = "agy_cli",
+        worker_workspace: Optional[str | Path] = None,
         conversation_id: Optional[str] = None,
         timeout: Optional[float] = None,
         target_paths: Optional[List[str]] = None,
@@ -944,19 +1011,45 @@ class MiloCoordinator:
         to_secs = float(timeout or getattr(self.adapter, "default_timeout_seconds", 120.0))
         deadline_iso = (datetime.now(timezone.utc) + timedelta(seconds=to_secs)).isoformat()
         run_nonce = uuid.uuid4().hex
-        worker_type = "subprocess_raw" if worker_cmd else "agy_cli"
+        resolved_worker_type = "subprocess_raw" if worker_cmd else worker_type
+        worker_ws = Path(worker_workspace or self.workspace_root).resolve()
+        estimated_tokens = max(800, min(8000, len(prompt) * 2 + 600))
+        reserved_provider: Optional[str] = None
 
-        # Pre-check economy BEFORE creating job or spawning process
+        # Pre-check command construction, economy & durable reservation BEFORE creating job or spawning process
         routed_model = model
-        if worker_cmd is None and self.economy is not None:
+        logs_dir = self.worker_job_registry.base_dir / "logs"
+        logs_dir.mkdir(parents=True, exist_ok=True)
+        temp_settings_path: Optional[str] = None
+        agy_log_path: Optional[str] = None
+        codex_output_path: Optional[str] = None
+        spec_path = self.worker_job_registry.spec_path_for(task_id)
+
+        if resolved_worker_type in ("agy_cli", "codex_cli"):
             try:
-                decision = self.economy.route_task_economically(
-                    task_id=task_id,
-                    task_prompt=prompt,
-                    consequential=consequential,
-                )
-                if routed_model is None:
-                    routed_model = decision.model_id
+                if self.economy is not None:
+                    decision = self.economy.route_task_economically(
+                        task_id=task_id,
+                        task_prompt=prompt,
+                        consequential=consequential,
+                    )
+                    if routed_model is None and resolved_worker_type == "agy_cli":
+                        routed_model = decision.model_id
+                if resolved_worker_type == "codex_cli":
+                    codex_output_path = str(logs_dir / f"{spec_path.stem.replace('.spec', '')}.codex.last.txt")
+                    framed = self.build_task_prompt(prompt, include_memory=include_memory)
+                    cmd, chosen_model = self.build_codex_worker_command(
+                        prompt=framed,
+                        workspace=worker_ws,
+                        output_last_message_path=codex_output_path,
+                        execution_policy=execution_policy,
+                        model=routed_model,
+                        effort=effort,
+                    )
+                    qstate = self._get_worker_quota_state("codex")
+                    if not qstate.reserve(estimated_tokens):
+                        raise PermissionError("Codex worker quota limit reached or prior uncertain-usage hold active.")
+                    reserved_provider = "codex"
             except Exception as econ_ex:
                 if existing_task is None:
                     self.task_store.create_task(task_id=task_id, prompt=prompt, conversation_id=conversation_id)
@@ -974,7 +1067,7 @@ class MiloCoordinator:
                         subtask_id=subtask_id,
                         invocation_id=task_id,
                         run_nonce=run_nonce,
-                        worker_type=worker_type,
+                        worker_type=resolved_worker_type,
                         execution_policy=execution_policy,
                         consequential=consequential,
                         state=WorkerJobState.FAILED,
@@ -1000,6 +1093,9 @@ class MiloCoordinator:
                     "invocation_id": task_id,
                     "run_nonce": run_nonce,
                     "execution_policy": execution_policy,
+                    "worker_type": resolved_worker_type,
+                    "reserved_provider": reserved_provider,
+                    "reserved_tokens": estimated_tokens if reserved_provider else 0,
                 },
             )
             task_rec = self.task_store.update_task_state(task_id, TaskState.RUNNING)
@@ -1015,7 +1111,7 @@ class MiloCoordinator:
                 subtask_id=subtask_id,
                 invocation_id=task_id,
                 run_nonce=run_nonce,
-                worker_type=worker_type,
+                worker_type=resolved_worker_type,
                 execution_policy=execution_policy,
                 consequential=consequential,
                 state=WorkerJobState.DISPATCHING,
@@ -1029,14 +1125,11 @@ class MiloCoordinator:
         if not created:
             return task_rec, job_rec
 
-        spec_path = self.worker_job_registry.spec_path_for(task_id)
-        logs_dir = self.worker_job_registry.base_dir / "logs"
-        logs_dir.mkdir(parents=True, exist_ok=True)
-        temp_settings_path: Optional[str] = None
-        agy_log_path: Optional[str] = None
         if worker_cmd:
             cmd = list(worker_cmd)
             chosen_model = model or "deterministic-subprocess"
+        elif resolved_worker_type == "codex_cli":
+            pass  # Already validated and built pre-reservation
         else:
             agy_log_path = str(logs_dir / f"{spec_path.stem.replace('.spec', '')}.agy.log")
             framed = self.build_task_prompt(prompt, include_memory=include_memory)
@@ -1056,13 +1149,14 @@ class MiloCoordinator:
             "run_nonce": run_nonce,
             "milestone_id": milestone_id,
             "subtask_id": subtask_id,
-            "worker_type": worker_type,
+            "worker_type": resolved_worker_type,
             "execution_policy": execution_policy,
             "workspace_root": str(self.workspace_root),
-            "workspace": str(self.workspace_root),
+            "workspace": str(worker_ws),
             "registry_base_dir": str(self.worker_job_registry.base_dir),
             "receipt_path": str(receipt_path),
             "agy_log_path": agy_log_path,
+            "codex_output_path": codex_output_path,
             "cmd": cmd,
             "timeout_seconds": to_secs,
             "model": chosen_model,
@@ -1110,6 +1204,33 @@ class MiloCoordinator:
         )
         return task_rec, job_rec
 
+    def _reconcile_worker_quota_hold(
+        self,
+        existing_task: Optional[TaskRecord],
+        receipt: Optional[Dict[str, Any]],
+        *,
+        succeeded: bool,
+    ) -> None:
+        if existing_task is None:
+            return
+        meta = existing_task.metadata or {}
+        provider = meta.get("reserved_provider")
+        est = int(meta.get("reserved_tokens") or 0)
+        if not provider or est <= 0 or meta.get("reservation_reconciled"):
+            return
+        qstate = self._get_worker_quota_state(str(provider))
+        usage = (receipt or {}).get("usage") or {}
+        usage_src = str(usage.get("usage_source") or "unknown")
+        tot = int(usage.get("total_tokens") or 0)
+        if tot == 0:
+            tot = int(usage.get("input_tokens") or 0) + int(usage.get("output_tokens") or 0)
+        if succeeded and usage_src == "cli_reported" and tot > 0:
+            qstate.reconcile(est, tot)
+        else:
+            qstate.reconcile(est, est, headers={"x-ratelimit-remaining-requests": "0"})
+        existing_task.metadata["reservation_reconciled"] = True
+        self.task_store._atomic_write(self.task_store._task_path(existing_task.task_id), existing_task.to_dict())
+
     def collect_durable_worker(
         self,
         task_id: str,
@@ -1128,11 +1249,12 @@ class MiloCoordinator:
 
         cls, receipt, detail = self.worker_job_registry.classify_recovery(task_id)
         if cls == RecoveryClassification.CASE_C_ACTIVE_WORKER:
-            wait_budget = max_wait_seconds if max_wait_seconds is not None else job.timeout_seconds
+            wait_budget = max_wait_seconds if max_wait_seconds is not None else (job.timeout_seconds + 5.0)
             if job.timeout_deadline:
                 try:
                     rem = (datetime.fromisoformat(job.timeout_deadline) - datetime.now(timezone.utc)).total_seconds()
-                    wait_budget = min(wait_budget, max(0.05, rem))
+                    # Allow shim 5s grace beyond worker timeout to kill child & flush sealed receipt
+                    wait_budget = min(wait_budget, max(0.05, rem + 5.0))
                 except Exception:
                     pass
             exited = wait_for_process_exit(job.process_identity, timeout_seconds=max(0.05, wait_budget))
@@ -1177,6 +1299,7 @@ class MiloCoordinator:
                 is_quota_error=bool(receipt.get("is_quota_error")),
                 is_tool_denial=bool(receipt.get("is_tool_denial")),
             )
+            self._reconcile_worker_quota_hold(existing_task, receipt, succeeded=True)
             task_rec = self._finalize_standard_result(
                 task_id=task_id,
                 result=res,
@@ -1219,6 +1342,7 @@ class MiloCoordinator:
                 is_quota_error=is_quota,
                 is_tool_denial=is_denial,
             )
+            self._reconcile_worker_quota_hold(existing_task, receipt, succeeded=False)
             task_rec = self._finalize_standard_result(
                 task_id=task_id,
                 result=res,
@@ -1241,6 +1365,7 @@ class MiloCoordinator:
             )
             if existing_task is not None and existing_task.state == TaskState.FAILED:
                 return existing_task, updated_job, cls
+            self._reconcile_worker_quota_hold(existing_task, None, succeeded=False)
             task_rec = self.task_store.update_task_state(
                 task_id=task_id,
                 state=TaskState.FAILED,
@@ -1265,6 +1390,7 @@ class MiloCoordinator:
         )
         if existing_task is not None and existing_task.state == TaskState.FAILED:
             return existing_task, updated_job, cls
+        self._reconcile_worker_quota_hold(existing_task, None, succeeded=False)
         task_rec = self.task_store.update_task_state(
             task_id=task_id,
             state=TaskState.FAILED,

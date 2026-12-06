@@ -24,8 +24,14 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from ..antigravity import AntigravityAdapter, sanitize_text
-from ..council.economy import EconomyMode, TokenQuotaEconomy
-from ..council.free_provider_adapters import AdapterRequest, ChatMessage, FreeProviderRegistry, ProviderRequestError
+from ..council.economy import EconomyMode, QuotaExhaustedPauseError, TokenQuotaEconomy
+from ..council.free_provider_adapters import (
+    AdapterRequest,
+    ChatMessage,
+    FreeProviderRegistry,
+    ProviderRequestError,
+    ReviewQuotaState,
+)
 from ..council.models import CouncilTier, ModelUsageEntry
 from ..council.router import ModelRouter
 from ..council.telemetry import UsageLedger
@@ -200,7 +206,7 @@ class ControlRoomService:
         self._chat: Optional[MiloChatService] = None
         self.credential_store = LocalCredentialStore(self.ws)
         self.provider_telemetry = ProviderQuotaTelemetry()
-        for pid in ("antigravity", "gemini_api", "openrouter", "cerebras", "ollama", "groq"):
+        for pid in ("antigravity", "codex", "gemini_api", "openrouter", "cerebras", "ollama", "groq"):
             self.provider_telemetry.register_provider(
                 TelemetryProviderConfig(
                     provider_id=pid,
@@ -252,6 +258,22 @@ class ControlRoomService:
             "recent_activity": entries,
         }
 
+    def _get_chat_quota_state(self, provider: str) -> ReviewQuotaState:
+        """Return durable per-provider quota reservation tracker reusing ReviewQuotaState."""
+        q_path = assert_dev_path_contained(
+            self.ws / "data" / "council" / f"chat_{provider}_quota_state.json",
+            self.ws,
+        )
+        return ReviewQuotaState(
+            rpm_limit=30,
+            tpm_limit=200000,
+            rpd_limit=1000,
+            tpd_limit=500000,
+            max_mission_requests=100,
+            max_mission_tokens=500000,
+            state_path=q_path,
+        )
+
     def _read_only_chat_ai_responder(
         self,
         prompt: str,
@@ -259,7 +281,7 @@ class ControlRoomService:
         *,
         confirm_goal_submit: bool = False,
     ) -> Dict[str, Any]:
-        """Task-aware read-only AI responder using unified CapabilityRouter, $0.00 guard, and telemetry."""
+        """Task-aware read-only AI responder with pre-dispatch durable reservation and privacy isolation."""
         ledger_path = assert_dev_path_contained(self.ws / "data" / "council_usage_ledger.jsonl", self.ws)
         ledger = UsageLedger(ledger_path=str(ledger_path))
         econ = TokenQuotaEconomy(ledger=ledger)
@@ -296,27 +318,50 @@ class ControlRoomService:
                 },
             }
 
-        system_prompt = (
-            "You are MILO running in strict READ-ONLY Control Room advisory & typed-intent mode. "
-            "Never propose shell commands, bypassing approvals, credentials/secrets, or touching E:\\MILO production.\n"
-            "If the user is asking a normal question or planning request, respond with JSON:\n"
-            '{"response_type":"chat_reply","reply":"<concise helpful answer>"}\n'
-            "If the user wants to run a safe local workspace discovery, briefing, pipeline, or file-organize preview, respond ONLY with JSON matching one allowlisted intent:\n"
-            '{"response_type":"tool_intent","intent_name":"discover_files|write_briefing|operator_pipeline|organize_files|mission_briefing|status_snapshot|pending_approvals","parameters":{...},"explanation":"<1 sentence>"}\n'
-            "Allowed parameters: discover_files{search_dir,query}, write_briefing{inspect_dir,output_path}, "
-            "operator_pipeline{search_dir,query,output_path}, organize_files{src_dir,dst_dir}, mission_briefing{force}, status_snapshot{}, pending_approvals{}.\n"
-            "Allowed read dirs: core, tests, scripts, docs, data/briefings, data/site_builds. Allowed write dirs: data/... (never core/, config/, or E:\\MILO)."
-        )
-        user_context = (
-            f"Runtime snapshot: runner_state={(snapshot.get('runner_health') or {}).get('state')}, "
-            f"economy_mode={snapshot.get('economy_mode')}, "
-            f"pending_proposals={len(snapshot.get('pending_proposals') or [])}, "
-            f"route={decision.selected_provider}:{decision.selected_model} ({decision.data_classification.value}).\n\n"
-            f"Founder prompt: {prompt}"
-        )
-
         provider = decision.selected_provider
         model_id = decision.selected_model
+        is_public_training_route = provider in ("gemini_api", "openrouter", "cerebras")
+
+        # Never leak internal workspace snapshots or pending proposals onto external public/training routes
+        if is_public_training_route:
+            system_prompt = (
+                "You are MILO running in stateless PUBLIC_SYNTHETIC read-only mode. "
+                "Respond concisely with JSON: {\"response_type\":\"chat_reply\",\"reply\":\"<answer>\"}."
+            )
+            user_context = f"Context: explicit PUBLIC_SYNTHETIC query only.\n\nPrompt: {prompt}"
+        else:
+            system_prompt = (
+                "You are MILO running in strict READ-ONLY Control Room advisory & typed-intent mode. "
+                "Never propose shell commands, bypassing approvals, credentials/secrets, or touching E:\\MILO production.\n"
+                "If the user is asking a normal question or planning request, respond with JSON:\n"
+                '{"response_type":"chat_reply","reply":"<concise helpful answer>"}\n'
+                "If the user wants to run a safe local workspace discovery, briefing, pipeline, or file-organize preview, respond ONLY with JSON matching one allowlisted intent:\n"
+                '{"response_type":"tool_intent","intent_name":"discover_files|write_briefing|operator_pipeline|organize_files|mission_briefing|status_snapshot|pending_approvals","parameters":{...},"explanation":"<1 sentence>"}\n'
+                "Allowed parameters: discover_files{search_dir,query}, write_briefing{inspect_dir,output_path}, "
+                "operator_pipeline{search_dir,query,output_path}, organize_files{src_dir,dst_dir}, mission_briefing{force}, status_snapshot{}, pending_approvals{}.\n"
+                "Allowed read dirs: core, tests, scripts, docs, data/briefings, data/site_builds. Allowed write dirs: data/... (never core/, config/, or E:\\MILO)."
+            )
+            user_context = (
+                f"Runtime snapshot: runner_state={(snapshot.get('runner_health') or {}).get('state')}, "
+                f"economy_mode={snapshot.get('economy_mode')}, "
+                f"pending_proposals={len(snapshot.get('pending_proposals') or [])}, "
+                f"route={provider}:{model_id} ({decision.data_classification.value}).\n\n"
+                f"Founder prompt: {prompt}"
+            )
+
+        # Durable pre-dispatch reservation BEFORE any live invocation
+        estimated_tokens = max(600, min(4000, len(prompt) * 2 + 500))
+        qstate = self._get_chat_quota_state(provider)
+        if not qstate.reserve(estimated_tokens):
+            self.provider_telemetry.trigger_cooldown(
+                provider,
+                duration_seconds=180.0,
+                reason="Durable reservation cap or uncertain-usage hold active",
+            )
+            raise QuotaExhaustedPauseError(
+                f"Blocked dispatch for '{provider}': quota limit reached or prior uncertain-usage hold active."
+            )
+
         task_id = f"CHAT-AI-{uuid.uuid4().hex[:8].upper()}"
         t0 = time.monotonic()
 
@@ -354,6 +399,51 @@ class ControlRoomService:
                 else:
                     is_rate_limit = bool(res.is_quota_error)
                     err_msg = res.error or res.raw_stderr or "Antigravity worker did not succeed."
+            elif provider == "codex":
+                import tempfile
+                from ..coordinator import MiloCoordinator
+                from ..self_dev.worker_shim import _parse_codex_jsonl_output
+
+                coord = MiloCoordinator(workspace_root=str(self.ws))
+                fd, last_msg_tmp = tempfile.mkstemp(dir=str(self.data_dir), prefix=".codex_chat_", suffix=".txt")
+                os.close(fd)
+                try:
+                    cmd, _ = coord.build_codex_worker_command(
+                        prompt=f"{system_prompt}\n\n{user_context}",
+                        workspace=self.ws,
+                        output_last_message_path=last_msg_tmp,
+                        execution_policy="READ_ONLY",
+                        model=model_id,
+                        effort=decision.selected_effort if decision.selected_effort in ("low", "medium", "high") else None,
+                    )
+                    cflags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if sys.platform == "win32" else 0
+                    proc = subprocess.run(
+                        cmd,
+                        cwd=str(self.ws),
+                        stdin=subprocess.DEVNULL,
+                        capture_output=True,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
+                        timeout=60.0,
+                        creationflags=cflags,
+                    )
+                    latency_ms = round((time.monotonic() - t0) * 1000.0, 2)
+                    msg_text, usage, parsed_err = _parse_codex_jsonl_output(proc.stdout or "", Path(last_msg_tmp))
+                    in_tok = int(usage.get("input_tokens") or 0)
+                    out_tok = int(usage.get("output_tokens") or 0)
+                    total_tok = int(usage.get("total_tokens") or (in_tok + out_tok))
+                    if usage.get("usage_source") == "cli_reported" and total_tok > 0:
+                        usage_src = "cli_reported"
+                    comb_err = f"{proc.stderr or ''} {proc.stdout or ''} {parsed_err or ''}"
+                    is_rate_limit = bool(proc.returncode != 0 and re.search(r"\b(429|quota|usage\s*limit|rate\s*limit)\b", comb_err, re.IGNORECASE))
+                    if proc.returncode == 0 and parsed_err is None and msg_text.strip():
+                        success = True
+                        raw_reply = msg_text
+                    else:
+                        err_msg = parsed_err or (proc.stderr or "").strip() or f"Codex exited {proc.returncode}"
+                finally:
+                    AntigravityAdapter._unlink_quietly(last_msg_tmp)
             else:
                 adapter_obj = self.free_registry.get(provider)
                 req = AdapterRequest(
@@ -385,17 +475,38 @@ class ControlRoomService:
             latency_ms = round((time.monotonic() - t0) * 1000.0, 2)
             err_msg = str(exc)
 
+        # Reconcile measured tokens OR hold uncertain reservation (never record unknown usage as 0)
+        usage_known = (usage_src in ("cli_reported", "api_reported")) and (total_tok > 0)
+        unknown_usage_hold = not usage_known
+        telemetry_tokens = total_tok if usage_known else estimated_tokens
+        if usage_known:
+            qstate.reconcile(estimated_tokens, total_tok)
+        else:
+            qstate.reconcile(
+                estimated_tokens,
+                estimated_tokens,
+                headers={"x-ratelimit-remaining-requests": "0"},
+            )
+
         # Record telemetry & usage idempotently without retries on ambiguous outcome
         try:
-            self.provider_telemetry.record_usage(provider, requests=1, tokens=total_tok)
+            self.provider_telemetry.record_usage(provider, requests=1, tokens=telemetry_tokens)
             self.provider_telemetry.record_outcome(
                 provider,
                 success=success,
                 latency_ms=max(1.0, latency_ms),
-                error_type=("rate_limit" if is_rate_limit else ("provider_error" if not success else None)),
+                error_type=(
+                    "rate_limit"
+                    if is_rate_limit
+                    else ("unknown_usage_hold" if not success else None)
+                ),
             )
-            if is_rate_limit:
-                self.provider_telemetry.trigger_cooldown(provider, duration_seconds=120.0, reason="HTTP 429 / quota")
+            if is_rate_limit or (not success and unknown_usage_hold):
+                self.provider_telemetry.trigger_cooldown(
+                    provider,
+                    duration_seconds=180.0,
+                    reason="HTTP 429 / ambiguous outcome reservation hold",
+                )
         except Exception:
             pass
 
@@ -415,7 +526,7 @@ class ControlRoomService:
                     output_tokens=out_tok,
                     thinking_tokens=0,
                     cache_read_tokens=0,
-                    total_tokens=total_tok,
+                    total_tokens=telemetry_tokens,
                     duration_seconds=round(latency_ms / 1000.0, 3),
                     success=success,
                     error=_sanitize_public_text(err_msg, limit=240) if err_msg else None,
@@ -432,8 +543,10 @@ class ControlRoomService:
         return {
             "reply": _sanitize_public_text(raw_reply, limit=2400),
             "raw_reply": raw_reply,
-            "tokens_used": total_tok,
+            "tokens_used": telemetry_tokens,
             "usage_source": usage_src,
+            "unknown_usage_hold": unknown_usage_hold,
+            "reserved_tokens": estimated_tokens,
             "provider": provider,
             "model": model_id,
             "latency_ms": latency_ms,
@@ -442,6 +555,8 @@ class ControlRoomService:
                 "provider": provider,
                 "model": model_id,
                 "usage_source": usage_src,
+                "unknown_usage_hold": unknown_usage_hold,
+                "reserved_tokens": estimated_tokens,
                 "latency_ms": latency_ms,
                 "route_decision": decision.to_dict(),
             },

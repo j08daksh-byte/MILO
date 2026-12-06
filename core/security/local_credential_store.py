@@ -24,8 +24,113 @@ import urllib.error
 import urllib.request
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
+import glob
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Tuple
+
+
+_WINDOWSAPPS_CODEX_GLOB = r"C:\Program Files\WindowsApps\OpenAI.Codex_*\app\resources\codex.exe"
+
+
+def resolve_codex_cli_path(explicit_path: Optional[str] = None) -> Optional[str]:
+    """Locate official OpenAI Codex CLI binary without triggering heavy downloads or modifying PATH."""
+    candidates: List[Path] = []
+    if explicit_path:
+        candidates.append(Path(explicit_path))
+    which_codex = shutil.which("codex") or shutil.which("codex.exe")
+    if which_codex:
+        candidates.append(Path(which_codex))
+    e_local = Path(r"E:\MILO\tools\codex\node_modules\.bin\codex.cmd")
+    if e_local.exists():
+        candidates.append(e_local)
+    for hit in sorted(glob.glob(_WINDOWSAPPS_CODEX_GLOB), reverse=True):
+        candidates.append(Path(hit))
+    plugin_codex = Path.home() / ".codex" / "plugins" / ".plugin-appserver" / "codex.exe"
+    candidates.append(plugin_codex)
+    for c in candidates:
+        if c.exists():
+            return str(c)
+    return None
+
+
+def probe_codex_subscription_status() -> Dict[str, Any]:
+    """
+    Inspect Codex CLI binary and non-secret ChatGPT subscription auth state.
+    Never returns tokens, keys, or PII. Fail closed if API key billing is active or session expired.
+    """
+    cli_path = resolve_codex_cli_path()
+    auth_path = Path.home() / ".codex" / "auth.json"
+    cfg_path = Path.home() / ".codex" / "config.toml"
+    auth_mode = ""
+    plan_type = ""
+    api_key_present = False
+    session_valid = False
+    configured_model = "gpt-6-luna"
+
+    def _decode_jwt(tok: str) -> Dict[str, Any]:
+        if not tok or tok.count(".") != 2:
+            return {}
+        try:
+            seg = tok.split(".")[1]
+            seg += "=" * (-len(seg) % 4)
+            parsed = json.loads(base64.urlsafe_b64decode(seg))
+            return parsed if isinstance(parsed, dict) else {}
+        except Exception:
+            return {}
+
+    if auth_path.exists():
+        try:
+            raw = json.loads(auth_path.read_text(encoding="utf-8"))
+            auth_mode = str(raw.get("auth_mode") or "").strip().lower()
+            api_key_present = bool(raw.get("OPENAI_API_KEY"))
+            tokens = raw.get("tokens") if isinstance(raw.get("tokens"), dict) else {}
+            id_claims = _decode_jwt(str(tokens.get("id_token") or ""))
+            acc_claims = _decode_jwt(str(tokens.get("access_token") or ""))
+            auth_claim = (
+                acc_claims.get("https://api.openai.com/auth")
+                or id_claims.get("https://api.openai.com/auth")
+                or {}
+            )
+            plan_type = str(auth_claim.get("chatgpt_plan_type") or "")
+            acc_exp = acc_claims.get("exp")
+            now_ts = datetime.now(timezone.utc).timestamp()
+            has_refresh = bool(tokens.get("refresh_token"))
+            access_valid = bool(tokens.get("access_token")) and (acc_exp is None or float(acc_exp) > now_ts)
+            session_valid = access_valid or has_refresh
+        except Exception:
+            session_valid = False
+
+    if cfg_path.exists():
+        try:
+            for ln in cfg_path.read_text(encoding="utf-8", errors="replace").splitlines():
+                m = re.match(r'^\s*model\s*=\s*"([^"]+)"', ln)
+                if m:
+                    configured_model = m.group(1).strip()
+                    break
+        except Exception:
+            pass
+
+    zero_marginal_cost = (auth_mode == "chatgpt") and (not api_key_present)
+    eligible = bool(cli_path) and session_valid and zero_marginal_cost
+    block_reason = ""
+    if not cli_path:
+        block_reason = "Official Codex CLI binary not found."
+    elif api_key_present or auth_mode != "chatgpt":
+        block_reason = "Codex auth is not confirmed subscription-only ($0.00 marginal spend requires ChatGPT subscription mode without API key)."
+    elif not session_valid:
+        block_reason = "Codex ChatGPT subscription session missing or expired."
+
+    return {
+        "cli_installed": bool(cli_path),
+        "cli_path": cli_path,
+        "auth_mode": auth_mode or "none",
+        "plan_type": plan_type or "unknown",
+        "api_key_present": api_key_present,
+        "session_valid": session_valid,
+        "configured_model": configured_model,
+        "eligible": eligible,
+        "block_reason": block_reason,
+    }
 
 
 @dataclass(frozen=True)
@@ -148,6 +253,23 @@ PROVIDER_CATALOG: Dict[str, ProviderDescriptor] = {
         supports_structured_intent=True,
         default_model="llama3.2:3b",
         models=("llama3.2:3b", "qwen2.5:3b"),
+    ),
+    "codex": ProviderDescriptor(
+        provider_id="codex",
+        display_name="OpenAI Codex CLI (ChatGPT Included Quota)",
+        env_var=None,
+        fallback_env_vars=(),
+        signup_url="https://chatgpt.com/",
+        recommended_first=False,
+        may_train_on_free_tier=False,
+        privacy_note=(
+            "Uses logged-in ChatGPT subscription session without OPENAI_API_KEY ($0.00 marginal spend); "
+            "scoped via --sandbox and isolated workspace root."
+        ),
+        supports_workspace_tools=True,
+        supports_structured_intent=True,
+        default_model="gpt-6-luna",
+        models=("gpt-6-luna", "gpt-5.6-luna", "codex-auto-review"),
     ),
 }
 
@@ -530,6 +652,10 @@ class LocalCredentialStore:
             "ollama",
             _probe_ollama_endpoint() if probe_runtime else {"cli_installed": False, "endpoint_reachable": False, "models": []},
         )
+        codex_probe = probes.get(
+            "codex",
+            probe_codex_subscription_status() if probe_runtime else {"cli_installed": False, "session_valid": False, "eligible": False, "auth_mode": "unknown", "plan_type": "unknown", "block_reason": "Unprobed"},
+        )
 
         providers: Dict[str, Dict[str, Any]] = {}
         for pid, desc in PROVIDER_CATALOG.items():
@@ -540,6 +666,16 @@ class LocalCredentialStore:
                 eligible = cli_ok and cred_present
                 active_verified = eligible
                 block_reason = "" if eligible else "Antigravity CLI or authenticated session missing."
+            elif pid == "codex":
+                cred_present = bool(codex_probe.get("session_valid"))
+                cred_source = (
+                    f"codex_chatgpt_session:{codex_probe.get('plan_type', 'unknown')}"
+                    if cred_present
+                    else "missing"
+                )
+                eligible = bool(codex_probe.get("eligible"))
+                active_verified = eligible
+                block_reason = str(codex_probe.get("block_reason") or "")
             elif pid == "ollama":
                 models_installed = list(ollama_probe.get("models") or [])
                 cred_present = bool(ollama_probe.get("endpoint_reachable"))
@@ -596,6 +732,9 @@ class LocalCredentialStore:
             "cli_status": {
                 "agy_installed": bool(agy_bin),
                 "agy_session_present": bool(agy_session),
+                "codex_installed": bool(codex_probe.get("cli_installed")),
+                "codex_session_valid": bool(codex_probe.get("session_valid")),
+                "codex_plan_type": codex_probe.get("plan_type"),
                 "ollama_installed": bool(ollama_probe.get("cli_installed")),
                 "ollama_reachable": bool(ollama_probe.get("endpoint_reachable")),
                 "ollama_models": list(ollama_probe.get("models") or []),

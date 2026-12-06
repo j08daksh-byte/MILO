@@ -20,18 +20,69 @@ import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict
+from typing import Any, Dict, Optional
 
 DEV_ROOT = Path(__file__).resolve().parent.parent.parent
 if str(DEV_ROOT) not in sys.path:
     sys.path.insert(0, str(DEV_ROOT))
 
-from core.antigravity import AntigravityAdapter
+from core.antigravity import AntigravityAdapter, sanitize_text
 from core.self_dev.worker_registry import (
     WorkerJobRegistry,
     WorkerJobState,
     capture_process_identity,
 )
+
+
+def _parse_codex_jsonl_output(raw_stdout: str, output_file: Optional[Path]) -> tuple[str, Dict[str, Any], Optional[str]]:
+    """Parse Codex `exec --json` JSONL events and optional `-o` message file cleanly."""
+    import json
+
+    last_msg = ""
+    if output_file is not None and output_file.exists():
+        try:
+            last_msg = output_file.read_text(encoding="utf-8", errors="replace").strip()
+        except OSError:
+            last_msg = ""
+
+    usage_dict: Dict[str, Any] = {"usage_source": "unknown"}
+    err_msg: Optional[str] = None
+    fallback_msgs: list[str] = []
+
+    for ln in (raw_stdout or "").splitlines():
+        s = ln.strip()
+        if not s.startswith("{"):
+            continue
+        try:
+            ev = json.loads(s)
+        except ValueError:
+            continue
+        ev_type = str(ev.get("type") or "")
+        if ev_type == "item.completed":
+            item = ev.get("item") if isinstance(ev.get("item"), dict) else {}
+            if item.get("type") == "agent_message" and isinstance(item.get("text"), str):
+                fallback_msgs.append(item["text"])
+        elif ev_type == "turn.completed":
+            raw_u = ev.get("usage") if isinstance(ev.get("usage"), dict) else {}
+            in_t = int(raw_u.get("input_tokens") or 0)
+            cached_t = int(raw_u.get("cached_input_tokens") or 0)
+            out_t = int(raw_u.get("output_tokens") or 0)
+            tot_t = in_t + out_t
+            if tot_t > 0 or cached_t > 0:
+                usage_dict = {
+                    "input_tokens": in_t,
+                    "output_tokens": out_t,
+                    "cache_read_tokens": cached_t,
+                    "total_tokens": tot_t,
+                    "usage_source": "cli_reported",
+                }
+        elif ev_type in ("error", "turn.failed"):
+            msg = ev.get("message") or (ev.get("error") or {}).get("message") if isinstance(ev.get("error"), dict) else ev.get("error")
+            if msg:
+                err_msg = str(msg)
+
+    final_text = last_msg or ("\n".join(fallback_msgs).strip())
+    return final_text, usage_dict, err_msg
 
 
 def run_worker_spec(spec_path: Path) -> int:
@@ -52,6 +103,7 @@ def run_worker_spec(spec_path: Path) -> int:
     receipt_path = Path(spec["receipt_path"])
     temp_settings_path = spec.get("temp_settings_path")
     agy_log_path = spec.get("agy_log_path")
+    codex_output_path = spec.get("codex_output_path")
 
     registry = WorkerJobRegistry(
         workspace_root=spec.get("workspace_root") or workspace,
@@ -91,23 +143,70 @@ def run_worker_spec(spec_path: Path) -> int:
     receipt_payload: Dict[str, Any]
     exit_rc = 0
 
+    logs_dir = registry.base_dir / "logs"
+    logs_dir.mkdir(parents=True, exist_ok=True)
+    safe_stem = receipt_path.name.replace(".receipt.json", "")
+    out_log_path = logs_dir / f"{safe_stem}.stdout.tmp"
+    err_log_path = logs_dir / f"{safe_stem}.stderr.tmp"
+
     try:
         cflags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if sys.platform == "win32" else 0
-        proc = subprocess.Popen(
-            cmd,
-            cwd=workspace,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            creationflags=cflags,
-        )
-        stdout_data, stderr_data = proc.communicate(timeout=timeout_seconds)
+        with open(out_log_path, "w", encoding="utf-8", errors="replace") as out_f, open(
+            err_log_path, "w", encoding="utf-8", errors="replace"
+        ) as err_f:
+            proc = subprocess.Popen(
+                cmd,
+                cwd=workspace,
+                stdin=subprocess.DEVNULL,
+                stdout=out_f,
+                stderr=err_f,
+                creationflags=cflags,
+            )
+            proc.wait(timeout=timeout_seconds)
+        stdout_data = out_log_path.read_text(encoding="utf-8", errors="replace") if out_log_path.exists() else ""
+        stderr_data = err_log_path.read_text(encoding="utf-8", errors="replace") if err_log_path.exists() else ""
         duration = round(time.perf_counter() - t0, 3)
 
-        if worker_type == "subprocess_raw":
+        if worker_type == "codex_cli":
+            raw_out = sanitize_text(stdout_data or "")
+            raw_err = sanitize_text(stderr_data or "")
+            ok = proc.returncode == 0
+            out_file_p = Path(codex_output_path) if codex_output_path else None
+            msg_text, usage, parsed_err = _parse_codex_jsonl_output(raw_out, out_file_p)
+            combined_err = f"{raw_err} {raw_out} {parsed_err or ''}"
+            import re
+            is_denial = bool(re.search(r"(permission\s+denied|tool\s+denied|sandbox\s+denied)", combined_err, re.IGNORECASE))
+            is_quota = bool(not ok and re.search(r"\b(429|quota|usage\s*limit|rate\s*limit|insufficient_quota)\b", combined_err, re.IGNORECASE))
+            res_ok = ok and (parsed_err is None) and (not is_denial) and (not is_quota) and bool(msg_text.strip())
+            err_final = parsed_err or (raw_err.strip() if not res_ok else None)
+            if not res_ok and not err_final:
+                err_final = f"Codex worker failed (exit_code={proc.returncode})."
+            receipt_payload = {
+                "invocation_id": invocation_id,
+                "run_nonce": run_nonce,
+                "milestone_id": milestone_id,
+                "subtask_id": subtask_id,
+                "worker_type": worker_type,
+                "execution_policy": execution_policy,
+                "pid": shim_identity.get("pid"),
+                "creation_filetime": shim_identity.get("creation_filetime"),
+                "status": "SUCCESS" if res_ok else "FAILED",
+                "exit_code": int(proc.returncode),
+                "response": msg_text,
+                "error": sanitize_text(err_final) if err_final else None,
+                "raw_stdout": raw_out,
+                "raw_stderr": raw_err,
+                "conversation_id": conversation_id,
+                "model": chosen_model or "codex-cli",
+                "usage": usage,
+                "is_quota_error": is_quota,
+                "is_tool_denial": is_denial,
+                "duration_seconds": duration,
+                "started_at": started_at,
+                "finished_at": datetime.now(timezone.utc).isoformat(),
+            }
+            exit_rc = 0 if receipt_payload["status"] == "SUCCESS" else 1
+        elif worker_type == "subprocess_raw":
             raw_out = stdout_data or ""
             raw_err = stderr_data or ""
             ok = proc.returncode == 0
@@ -251,6 +350,9 @@ def run_worker_spec(spec_path: Path) -> int:
         stop_hb.set()
         hb_thread.join(timeout=1.0)
         AntigravityAdapter._unlink_quietly(temp_settings_path)
+        AntigravityAdapter._unlink_quietly(codex_output_path)
+        AntigravityAdapter._unlink_quietly(str(out_log_path))
+        AntigravityAdapter._unlink_quietly(str(err_log_path))
 
     # Atomic durable receipt written BEFORE updating registry terminal state
     sealed = WorkerJobRegistry.write_receipt(receipt_path, receipt_payload)

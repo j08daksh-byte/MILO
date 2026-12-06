@@ -175,14 +175,24 @@ class CapabilityRouter:
 
     @classmethod
     def classify_data_privacy(cls, prompt: str, explicit: Optional[DataClassification] = None) -> DataClassification:
+        """
+        Fail-safe privacy classification:
+        - Private/secret/source markers -> CONFIDENTIAL_PRIVATE
+        - Explicit PUBLIC_SYNTHETIC override or explicit '[PUBLIC_SYNTHETIC]' marker -> PUBLIC_SYNTHETIC
+        - Explicit workspace/milestone/repo context -> INTERNAL_WORKSPACE
+        - Default for all unclassified personal/unknown text -> CONFIDENTIAL_PRIVATE
+        """
         if explicit is not None:
             return explicit
-        if detect_secret_in_text(prompt) or cls._PRIVATE_PATH_RE.search(prompt or ""):
+        raw = prompt or ""
+        if detect_secret_in_text(raw) or cls._PRIVATE_PATH_RE.search(raw):
             return DataClassification.CONFIDENTIAL_PRIVATE
-        lower = (prompt or "").lower()
+        if "[PUBLIC_SYNTHETIC]" in raw.upper():
+            return DataClassification.PUBLIC_SYNTHETIC
+        lower = raw.lower()
         if any(w in lower for w in ("workspace", "briefing", "milestone", "proposal", "task", "milo", "repo")):
             return DataClassification.INTERNAL_WORKSPACE
-        return DataClassification.PUBLIC_SYNTHETIC
+        return DataClassification.CONFIDENTIAL_PRIVATE
 
     @classmethod
     def classify_task_and_complexity(
@@ -237,7 +247,7 @@ class CapabilityRouter:
         economy: Optional[TokenQuotaEconomy] = None,
         telemetry: Optional[ProviderQuotaTelemetry] = None,
         credential_inventory: Optional[Dict[str, Any]] = None,
-        allow_training_provider_for_internal: bool = True,
+        allow_training_provider_for_internal: bool = False,
         probe_runtime: bool = True,
     ) -> IntelligenceRouteDecision:
         """
@@ -327,6 +337,12 @@ class CapabilityRouter:
                 agy_effort,
             ),
             (
+                "codex",
+                str(((inventory.get("providers") or {}).get("codex") or {}).get("default_model") or "gpt-6-luna"),
+                "codex_independent_reviewer" if category == TaskCategory.INDEPENDENT_REVIEW else "codex_coding_worker",
+                "medium" if complexity != TaskComplexity.COMPLEX else "high",
+            ),
+            (
                 "gemini_api",
                 "gemini-2.5-flash-lite" if speed_priority else "gemini-2.5-flash",
                 "advisory_model",
@@ -389,6 +405,15 @@ class CapabilityRouter:
                         score += 15.0
                     if complexity == TaskComplexity.COMPLEX:
                         score += 10.0
+                elif pid == "codex":
+                    if category == TaskCategory.INDEPENDENT_REVIEW:
+                        score += 34.0  # Prefer cross-provider family for independent verification
+                    elif needs_tools or category == TaskCategory.COMPLEX_CODING:
+                        score += 33.0
+                    else:
+                        score += 14.0
+                    if privacy == DataClassification.CONFIDENTIAL_PRIVATE:
+                        score += 12.0
                 elif pid == "gemini_api":
                     score += 24.0 if category in (TaskCategory.CONVERSATION_QA, TaskCategory.STRUCTURED_PLANNING) else 10.0
                     if speed_priority:

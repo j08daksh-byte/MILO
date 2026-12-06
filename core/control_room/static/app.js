@@ -1939,7 +1939,8 @@
         const row = el("div", "row-item");
         const leftCol = el("div", "stack-gap");
         leftCol.appendChild(el("strong", "", `${p.display_name} (${p.default_model})`));
-        leftCol.appendChild(el("div", "subtle-id", `${p.privacy_note} ${p.block_reason ? "Status note: " + p.block_reason : ""}`));
+        const noteText = `${p.privacy_note}${p.block_reason ? " Status note: " + p.block_reason : ""}${p.signup_url && !p.credential_present ? " · Signup: " + p.signup_url : ""}`;
+        leftCol.appendChild(el("div", "subtle-id", noteText));
         const stTag = el(
           "span",
           p.eligible ? "tag tag-ok" : (p.credential_present ? "tag tag-warn" : "tag"),

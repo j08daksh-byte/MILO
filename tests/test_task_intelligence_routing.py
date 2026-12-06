@@ -435,3 +435,180 @@ def test_coordinator_standard_execution_records_task_aware_route(tmp_path: Path)
         )
     assert rec.state.value == "COMPLETED"
     assert rec.metadata.get("route_decision", {}).get("task_category") == "COMPLEX_CODING"
+
+
+def test_unclassified_text_defaults_private_and_public_routes_omit_runtime_snapshot(tmp_path: Path):
+    (tmp_path / "config").mkdir(parents=True)
+    # 1. Unclassified text without PUBLIC_SYNTHETIC defaults CONFIDENTIAL_PRIVATE & blocks training APIs
+    cls_unknown = CapabilityRouter.classify_data_privacy("Summarize my notes for tomorrow")
+    assert cls_unknown == DataClassification.CONFIDENTIAL_PRIVATE
+    d_unknown = CapabilityRouter.select_intelligence_route(
+        "Summarize my notes for tomorrow",
+        workspace_root=tmp_path,
+        credential_inventory=_make_inventory(agy=True, gemini=True, openrouter=True, ollama=False),
+    )
+    cmap = {c.provider_id: c for c in d_unknown.candidates}
+    assert cmap["gemini_api"].eligible is False
+    assert any("privacy_policy_blocked" in r for r in cmap["gemini_api"].rejected_reasons)
+    assert cmap["openrouter"].eligible is False
+
+    # 2. Explicit [PUBLIC_SYNTHETIC] routes to gemini_api when configured, WITHOUT runtime snapshot
+    svc = ControlRoomService(workspace_root=tmp_path)
+    captured = {}
+
+    class _FakeResp:
+        content = '{"response_type":"chat_reply","reply":"SYNTHETIC_OK"}'
+        prompt_tokens = 14
+        completion_tokens = 4
+        total_tokens = 18
+        latency_ms = 25.0
+
+    class _FakeAdapter:
+        def invoke(self, req):
+            captured["messages"] = [m.content for m in req.messages]
+            return _FakeResp()
+
+    with patch.object(
+        LocalCredentialStore,
+        "presence_inventory",
+        return_value=_make_inventory(agy=False, gemini=True, openrouter=False, ollama=False),
+    ), patch.object(svc.free_registry, "get", return_value=_FakeAdapter()):
+        out = svc._read_only_chat_ai_responder(
+            "[PUBLIC_SYNTHETIC] Explain binary search complexity cleanly",
+            snapshot={
+                "runner_health": {"state": "RUNNING_SECRET_STATE"},
+                "economy_mode": "SUBSCRIPTION_ALLOWED",
+                "pending_proposals": [{"proposal_id": "PROP-SECRET-99"}],
+            },
+        )
+    assert out["provider"] == "gemini_api"
+    joined = "\n".join(captured["messages"])
+    assert "RUNNING_SECRET_STATE" not in joined
+    assert "PROP-SECRET-99" not in joined
+    assert "pending_proposals" not in joined
+
+
+def test_chat_reserves_durably_before_dispatch_and_holds_unknown_usage(tmp_path: Path):
+    from core.council.economy import QuotaExhaustedPauseError
+
+    (tmp_path / "config").mkdir(parents=True)
+    svc = ControlRoomService(workspace_root=tmp_path)
+
+    # Mock Antigravity returning SUCCESS with zero/missing usage tokens -> must HOLD unknown usage!
+    with patch.object(
+        LocalCredentialStore,
+        "presence_inventory",
+        return_value=_make_inventory(agy=True, gemini=False, openrouter=False, ollama=False),
+    ), patch.object(
+        AntigravityAdapter,
+        "execute_prompt",
+        return_value=AntigravityResult(
+            status="SUCCESS",
+            exit_code=0,
+            duration_seconds=0.3,
+            response='{"response_type":"chat_reply","reply":"OK_NO_USAGE"}',
+            usage={},  # missing usage -> usage_source="unknown"
+            model="gemini-4-hydrogen-medium",
+        ),
+    ):
+        r1 = svc._read_only_chat_ai_responder(
+            "Explain backoff retry logic",
+            snapshot={"runner_health": {"state": "IDLE"}, "economy_mode": "SUBSCRIPTION_ALLOWED", "pending_proposals": []},
+        )
+
+    assert r1["usage_source"] == "unknown"
+    assert r1["unknown_usage_hold"] is True
+    assert r1["tokens_used"] == r1["reserved_tokens"] and r1["tokens_used"] > 0
+
+    q_file = tmp_path / "data" / "council" / "chat_antigravity_quota_state.json"
+    assert q_file.is_file()
+    q_data = json.loads(q_file.read_text(encoding="utf-8"))
+    assert q_data["provider_remaining_requests"] == 0
+    assert q_data["mission_tokens_used"] == r1["reserved_tokens"]
+
+    # Second dispatch must fail closed BEFORE calling AntigravityAdapter
+    with patch.object(
+        LocalCredentialStore,
+        "presence_inventory",
+        return_value=_make_inventory(agy=True, gemini=False, openrouter=False, ollama=False),
+    ), patch.object(AntigravityAdapter, "execute_prompt", side_effect=AssertionError("Must not dispatch under hold!")):
+        with pytest.raises(QuotaExhaustedPauseError, match="uncertain-usage hold"):
+            svc._read_only_chat_ai_responder(
+                "Another query",
+                snapshot={"runner_health": {"state": "IDLE"}, "economy_mode": "SUBSCRIPTION_ALLOWED", "pending_proposals": []},
+            )
+
+
+def test_codex_worker_command_guard_and_durable_dispatch_receipt(tmp_path: Path):
+    from core.paths import PRODUCTION_ROOT
+    from core.self_dev.worker_registry import RecoveryClassification
+    from core.self_dev.worker_shim import _parse_codex_jsonl_output
+
+    (tmp_path / "config").mkdir(parents=True)
+    coord = MiloCoordinator(workspace_root=str(tmp_path))
+
+    # 1. Production workspace blocked
+    with pytest.raises(PermissionError, match="READ-ONLY production"):
+        coord.build_codex_worker_command(
+            prompt="Hi",
+            workspace=PRODUCTION_ROOT,
+            output_last_message_path=tmp_path / "out.txt",
+            cli_path="codex.exe",
+        )
+
+    # 2. Scoped sandbox command excludes any bypass flags
+    with patch("core.security.local_credential_store.probe_codex_subscription_status", return_value={
+        "cli_installed": True, "cli_path": "codex.exe", "auth_mode": "chatgpt", "plan_type": "free",
+        "api_key_present": False, "session_valid": True, "configured_model": "gpt-6-luna", "eligible": True, "block_reason": "",
+    }):
+        cmd, model = coord.build_codex_worker_command(
+            prompt="Inspect module",
+            workspace=tmp_path,
+            output_last_message_path=tmp_path / "last.txt",
+            execution_policy="READ_ONLY",
+        )
+    assert model == "gpt-6-luna"
+    assert "--sandbox" in cmd and cmd[cmd.index("--sandbox") + 1] == "read-only"
+    assert "--dangerously-bypass-approvals-and-sandbox" not in cmd
+    assert "--approve-for-me" not in cmd
+
+    # 3. Parse Codex JSONL events cleanly
+    last_file = tmp_path / "codex_last.txt"
+    last_file.write_text("SYNTHETIC_CODEX_OK", encoding="utf-8")
+    jsonl = "\n".join([
+        json.dumps({"type": "thread.started", "thread_id": "th-1"}),
+        json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": "SYNTHETIC_CODEX_OK"}}),
+        json.dumps({"type": "turn.completed", "usage": {"input_tokens": 110, "cached_input_tokens": 20, "output_tokens": 15}}),
+    ])
+    msg, usage, err = _parse_codex_jsonl_output(jsonl, last_file)
+    assert msg == "SYNTHETIC_CODEX_OK"
+    assert err is None
+    assert usage["total_tokens"] == 125
+    assert usage["usage_source"] == "cli_reported"
+
+    # 4. Scoped durable worker pipeline with simulated deterministic worker script matching codex receipt
+    synthetic_worker = tmp_path / "fake_codex_worker.py"
+    synthetic_worker.write_text(
+        "import json; print(json.dumps({'status':'SUCCESS','response':'SYNTH_WORK_OK','usage':{'input_tokens':10,'output_tokens':5}}))",
+        encoding="utf-8",
+    )
+    with patch.object(
+        coord,
+        "build_codex_worker_command",
+        return_value=([sys.executable, "-B", str(synthetic_worker)], "gpt-6-luna"),
+    ):
+        task_rec, job_rec = coord.dispatch_durable_worker(
+            task_id="CODEX-DURABLE-1",
+            milestone_id="MS-CODEX-TEST",
+            subtask_id="ST-1",
+            prompt="Run synthetic check",
+            worker_type="codex_cli",
+            worker_workspace=tmp_path,
+            execution_policy="READ_ONLY",
+            timeout=15.0,
+        )
+        assert job_rec.worker_type == "codex_cli"
+        assert task_rec.metadata.get("reserved_provider") == "codex"
+
+        collected_task, collected_job, cls = coord.collect_durable_worker("CODEX-DURABLE-1", max_wait_seconds=10.0)
+    assert cls in (RecoveryClassification.CASE_A_VALID_RECEIPT, RecoveryClassification.CASE_B_FAILED_RECEIPT)

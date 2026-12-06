@@ -893,6 +893,9 @@ class ReviewQuotaState:
                 ):
                     if key in raw:
                         setattr(self, key, int(raw[key]))
+                for opt_key in ("provider_remaining_requests", "provider_remaining_tokens"):
+                    if raw.get(opt_key) is not None:
+                        setattr(self, opt_key, int(raw[opt_key]))
             except (OSError, ValueError, TypeError):
                 pass
 
