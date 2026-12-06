@@ -22,10 +22,19 @@ logger = logging.getLogger("milo.control_room.chat")
 
 from ..antigravity import sanitize_text
 from ..council.economy import EconomyMode, QuotaExhaustedPauseError
+from ..economy.context_compactor import ContextCompactor
 from ..paths import assert_dev_path_contained, is_production_root
 from ..security.local_credential_store import detect_secret_in_text
 from ..self_dev.gate import cross_process_file_lock
 from ..self_dev.goal_intake import GoalValidationError, resolve_allowed_goal
+
+
+_SIMPLE_GREETING_RE = re.compile(
+    r"^(hi|hello|hey|yo|good morning|good evening|good afternoon|good night|thanks|thank you|ok|okay|got it|cool|how are you|who are you|what is your name)(\s+milo)?[!.,?\s]*$"
+)
+_PROVIDER_QUOTA_QUERY_RE = re.compile(
+    r"\b(which provider|eligible provider|provider status|which model|what model|quota status|check quota)\b"
+)
 
 
 ALLOWED_AI_TOOL_INTENTS = frozenset({
@@ -474,8 +483,8 @@ class MiloChatService:
                 {"milestone_id": sdata.get("milestone_id")},
             )
 
-        # 6. Deterministic status / doing / health / quota queries & short greetings
-        is_short_greeting = bool(re.match(r"^(hi|hello|hey|yo|good morning|good evening|good afternoon)[!.,\s]*$", lower))
+        # 6. Deterministic status / doing / health / quota / greeting queries (0 tokens)
+        is_short_greeting = bool(_SIMPLE_GREETING_RE.match(lower))
         is_open_ended_ai_query = bool(
             allow_ai
             and not is_short_greeting
@@ -484,6 +493,27 @@ class MiloChatService:
                 lower,
             )
         )
+        if not is_open_ended_ai_query and _PROVIDER_QUOTA_QUERY_RE.search(lower):
+            try:
+                from ..security.local_credential_store import LocalCredentialStore
+                inv = LocalCredentialStore(self.ws).presence_inventory(probe_runtime=True)
+                provs = inv.get("providers") or {}
+                elig = [p.get("display_name") or k for k, p in provs.items() if p.get("eligible")]
+                held = [
+                    f"{p.get('display_name') or k} ({p.get('block_reason') or 'held'})"
+                    for k, p in provs.items()
+                    if p.get("credential_present") and not p.get("eligible")
+                ]
+                return (
+                    f"**Provider & Quota Status (`{snapshot.get('economy_mode', 'UNKNOWN')}`):**\n"
+                    f"- **Eligible providers:** {', '.join(elig) if elig else 'None'}\n"
+                    f"- **Held providers:** {'; '.join(held) if held else 'None'}",
+                    "deterministic_provider_status",
+                    0,
+                    {"eligible_providers": elig, "held_providers": held},
+                )
+            except Exception:
+                pass
         if not is_open_ended_ai_query and (
             is_short_greeting
             or re.search(
@@ -530,7 +560,9 @@ class MiloChatService:
                     {"supported": True, "quota_blocked": True},
                 )
             try:
-                ai_res = self._ai_responder(cleaned, snapshot)
+                ai_snapshot = dict(snapshot)
+                ai_snapshot["bounded_history"] = self._get_bounded_history_snippet()
+                ai_res = self._ai_responder(cleaned, ai_snapshot)
                 raw_text = str(ai_res.get("raw_reply") or ai_res.get("text") or ai_res.get("reply") or "")
                 tokens = int(ai_res.get("tokens_used", 0))
                 ai_meta = dict(ai_res.get("metadata") or {})
@@ -580,6 +612,26 @@ class MiloChatService:
             0,
             {"supported": False},
         )
+
+    def _get_bounded_history_snippet(self, *, max_turns: int = 2, max_chars: int = 420) -> str:
+        """Return compact recent non-secret conversation turns via ContextCompactor."""
+        try:
+            recent_msgs = self.list_messages(limit=max_turns * 2 + 1)
+        except Exception:
+            return ""
+        # Exclude the just-appended current user prompt (last item) and format prior turns tightly
+        prior = recent_msgs[:-1] if recent_msgs and recent_msgs[-1].get("mode") == "user_input" else recent_msgs
+        prior = prior[-(max_turns * 2):]
+        if not prior:
+            return ""
+        compactor = ContextCompactor()
+        lines: List[str] = []
+        for m in prior:
+            role = "U" if m.get("role") == "founder" else "M"
+            txt = compactor.compact_prompt(sanitize_text(str(m.get("content") or "")), max_chars=160)
+            if txt and not detect_secret_in_text(txt):
+                lines.append(f"{role}: {txt}")
+        return compactor.compact_prompt("\n".join(lines), max_chars=max_chars)
 
     def _parse_operator_briefing_intent(self, cleaned: str) -> Optional[Dict[str, str]]:
         """Extract designated inspect folder and output markdown path from natural language."""

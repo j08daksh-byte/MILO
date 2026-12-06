@@ -37,6 +37,7 @@ from ..council.router import ModelRouter
 from ..council.telemetry import UsageLedger
 from ..economy.provider_quota_telemetry import ProviderConfig as TelemetryProviderConfig
 from ..economy.provider_quota_telemetry import ProviderQuotaTelemetry, QuotaWindowConfig
+from ..economy.context_compactor import ContextCompactor
 from ..economy.quota_recovery_controller import QuotaRecoveryController
 from ..paths import PRODUCTION_ROOT, assert_dev_path_contained, is_production_root
 from ..router.capability_router import CapabilityRouter, DataClassification
@@ -70,6 +71,9 @@ _SECRET_FILENAME_RE = re.compile(
     r"(?i)(\.env|token|secret|password|credential|private|api[_-]?key|\.key$|\.pem$|\.pfx$|^profile\.json$)"
 )
 _INLINE_SECRET_RE = re.compile(r"(?i)(bearer\s+[a-z0-9._-]+|sk-[a-z0-9]{10,}|token[\"':=\s]+[a-z0-9._-]{12,})")
+_TOOL_INTENT_HINT_RE = re.compile(
+    r"(?i)\b(discover|find|search|scan|inspect|briefing|report|organize|copy|move|pipeline|approve|approval|milestone|queue|file|files|folder|dir|directory)\b"
+)
 
 
 def _sanitize_public_text(text: Any, limit: int = 600) -> str:
@@ -276,6 +280,103 @@ class ControlRoomService:
             state_path=q_path,
         )
 
+    @classmethod
+    def build_compact_chat_prompt(
+        cls,
+        *,
+        prompt: str,
+        snapshot: Dict[str, Any],
+        provider: str,
+        model_id: str,
+        classification_value: str,
+        include_tool_schema: Optional[bool] = None,
+    ) -> Dict[str, Any]:
+        """Build privacy-bounded, ContextCompactor-reduced prompt payload with input metrics."""
+        compactor = ContextCompactor()
+        safe_prompt = _sanitize_public_text(prompt, limit=1200)
+        is_public = provider in ("gemini_api", "openrouter", "cerebras")
+
+        # Legacy uncompacted template baseline (retained solely for measurable comparison)
+        legacy_sys = (
+            "You are MILO running in stateless PUBLIC_SYNTHETIC read-only mode. "
+            "Respond concisely with JSON: {\"response_type\":\"chat_reply\",\"reply\":\"<answer>\"}."
+            if is_public
+            else (
+                "You are MILO running in strict READ-ONLY Control Room advisory & typed-intent mode. "
+                "Never propose shell commands, bypassing approvals, credentials/secrets, or touching E:\\MILO production.\n"
+                "If the user is asking a normal question or planning request, respond with JSON:\n"
+                '{"response_type":"chat_reply","reply":"<concise helpful answer>"}\n'
+                "If the user wants to run a safe local workspace discovery, briefing, pipeline, or file-organize preview, respond ONLY with JSON matching one allowlisted intent:\n"
+                '{"response_type":"tool_intent","intent_name":"discover_files|write_briefing|operator_pipeline|organize_files|mission_briefing|status_snapshot|pending_approvals","parameters":{...},"explanation":"<1 sentence>"}\n'
+                "Allowed parameters: discover_files{search_dir,query}, write_briefing{inspect_dir,output_path}, "
+                "operator_pipeline{search_dir,query,output_path}, organize_files{src_dir,dst_dir}, mission_briefing{force}, status_snapshot{}, pending_approvals{}.\n"
+                "Allowed read dirs: core, tests, scripts, docs, data/briefings, data/site_builds. Allowed write dirs: data/... (never core/, config/, or E:\\MILO)."
+            )
+        )
+        legacy_ctx = (
+            f"Context: explicit PUBLIC_SYNTHETIC query only.\n\nPrompt: {safe_prompt}"
+            if is_public
+            else (
+                f"Runtime snapshot: runner_state={(snapshot.get('runner_health') or {}).get('state')}, "
+                f"economy_mode={snapshot.get('economy_mode')}, "
+                f"pending_proposals={len(snapshot.get('pending_proposals') or [])}, "
+                f"route={provider}:{model_id} ({classification_value}).\n\n"
+                f"Founder prompt: {safe_prompt}"
+            )
+        )
+        legacy_serialized = f"{legacy_sys}\n\n{legacy_ctx}"
+
+        if is_public:
+            sys_part = 'MILO PUBLIC_SYNTHETIC read-only. Reply JSON: {"response_type":"chat_reply","reply":"<concise>"}'
+            ctx_part = f"Q: {compactor.compact_prompt(safe_prompt, max_chars=900)}"
+            tool_attached = False
+        else:
+            tool_attached = (
+                bool(_TOOL_INTENT_HINT_RE.search(safe_prompt))
+                if include_tool_schema is None
+                else bool(include_tool_schema)
+            )
+            if tool_attached:
+                sys_part = (
+                    "MILO READ-ONLY advisory+tool-intent. No shell/E:\\MILO/secrets. "
+                    'JSON chat: {"response_type":"chat_reply","reply":"<answer>"} OR '
+                    'intent(discover_files|write_briefing|operator_pipeline|organize_files|mission_briefing|status_snapshot|pending_approvals): '
+                    '{"response_type":"tool_intent","intent_name":"...","parameters":{},"explanation":"..."}'
+                )
+            else:
+                sys_part = 'MILO READ-ONLY advisory. No shell/E:\\MILO/secrets. Reply JSON: {"response_type":"chat_reply","reply":"<concise answer>"}'
+            bounded_hist = _sanitize_public_text(snapshot.get("bounded_history") or "", limit=420)
+            hist_line = f"\nRecent:\n{compactor.compact_prompt(bounded_hist, max_chars=360)}" if bounded_hist else ""
+            compact_q = compactor.compact_prompt(safe_prompt, max_chars=900)
+            state_line = (
+                f"State: {(snapshot.get('runner_health') or {}).get('state')}/{snapshot.get('economy_mode')}, "
+                f"pending={len(snapshot.get('pending_proposals') or [])}, route={provider}:{model_id}"
+            )
+            ctx_part = f"{state_line}{hist_line}\nQ: {compact_q}"
+
+        serialized_prompt = compactor.compact_prompt(f"{sys_part}\n{ctx_part}", max_chars=1800)
+        serialized_bytes = len(serialized_prompt.encode("utf-8"))
+        legacy_bytes = len(legacy_serialized.encode("utf-8"))
+        est_after = compactor.estimate_tokens(serialized_prompt)
+        est_before = compactor.estimate_tokens(legacy_serialized)
+
+        return {
+            "system_part": sys_part,
+            "user_part": ctx_part,
+            "serialized_prompt": serialized_prompt,
+            "serialized_bytes": serialized_bytes,
+            "estimated_input_tokens": est_after,
+            "legacy_serialized_bytes": legacy_bytes,
+            "legacy_estimated_input_tokens": est_before,
+            "bytes_saved": max(0, legacy_bytes - serialized_bytes),
+            "tool_schema_attached": tool_attached,
+            "is_public_synthetic": is_public,
+            "usage_accounting_note": (
+                "estimated_input_tokens measures MILO's serialized prompt payload only; "
+                "CLI harness total (e.g. agy/codex wrapper instructions) is billed separately."
+            ),
+        }
+
     def _read_only_chat_ai_responder(
         self,
         prompt: str,
@@ -322,37 +423,24 @@ class ControlRoomService:
 
         provider = decision.selected_provider
         model_id = decision.selected_model
-        is_public_training_route = provider in ("gemini_api", "openrouter", "cerebras")
-
-        # Never leak internal workspace snapshots or pending proposals onto external public/training routes
-        if is_public_training_route:
-            system_prompt = (
-                "You are MILO running in stateless PUBLIC_SYNTHETIC read-only mode. "
-                "Respond concisely with JSON: {\"response_type\":\"chat_reply\",\"reply\":\"<answer>\"}."
-            )
-            user_context = f"Context: explicit PUBLIC_SYNTHETIC query only.\n\nPrompt: {prompt}"
-        else:
-            system_prompt = (
-                "You are MILO running in strict READ-ONLY Control Room advisory & typed-intent mode. "
-                "Never propose shell commands, bypassing approvals, credentials/secrets, or touching E:\\MILO production.\n"
-                "If the user is asking a normal question or planning request, respond with JSON:\n"
-                '{"response_type":"chat_reply","reply":"<concise helpful answer>"}\n'
-                "If the user wants to run a safe local workspace discovery, briefing, pipeline, or file-organize preview, respond ONLY with JSON matching one allowlisted intent:\n"
-                '{"response_type":"tool_intent","intent_name":"discover_files|write_briefing|operator_pipeline|organize_files|mission_briefing|status_snapshot|pending_approvals","parameters":{...},"explanation":"<1 sentence>"}\n'
-                "Allowed parameters: discover_files{search_dir,query}, write_briefing{inspect_dir,output_path}, "
-                "operator_pipeline{search_dir,query,output_path}, organize_files{src_dir,dst_dir}, mission_briefing{force}, status_snapshot{}, pending_approvals{}.\n"
-                "Allowed read dirs: core, tests, scripts, docs, data/briefings, data/site_builds. Allowed write dirs: data/... (never core/, config/, or E:\\MILO)."
-            )
-            user_context = (
-                f"Runtime snapshot: runner_state={(snapshot.get('runner_health') or {}).get('state')}, "
-                f"economy_mode={snapshot.get('economy_mode')}, "
-                f"pending_proposals={len(snapshot.get('pending_proposals') or [])}, "
-                f"route={provider}:{model_id} ({decision.data_classification.value}).\n\n"
-                f"Founder prompt: {prompt}"
-            )
+        prompt_pkg = self.build_compact_chat_prompt(
+            prompt=prompt,
+            snapshot=snapshot,
+            provider=provider,
+            model_id=model_id,
+            classification_value=decision.data_classification.value,
+        )
+        serialized_prompt = prompt_pkg["serialized_prompt"]
+        system_part = prompt_pkg["system_part"]
+        user_part = prompt_pkg["user_part"]
+        prompt_metrics = {
+            k: v
+            for k, v in prompt_pkg.items()
+            if k not in ("serialized_prompt", "system_part", "user_part")
+        }
 
         # Durable pre-dispatch reservation BEFORE any live invocation
-        estimated_tokens = max(600, min(4000, len(prompt) * 2 + 500))
+        estimated_tokens = max(250, min(3000, int(prompt_pkg["estimated_input_tokens"]) + 400))
         qstate = self._get_chat_quota_state(provider)
         if not qstate.reserve(estimated_tokens):
             self.provider_telemetry.trigger_cooldown(
@@ -380,7 +468,7 @@ class ControlRoomService:
             if provider == "antigravity":
                 adapter = AntigravityAdapter(default_workspace=str(self.ws))
                 res = adapter.execute_prompt(
-                    prompt=f"{system_prompt}\n\n{user_context}",
+                    prompt=serialized_prompt,
                     model=model_id,
                     effort=decision.selected_effort if decision.selected_effort not in ("none", "local") else None,
                     execution_policy="DOCUMENTATION_ONLY",
@@ -411,7 +499,7 @@ class ControlRoomService:
                 os.close(fd)
                 try:
                     cmd, _ = coord.build_codex_worker_command(
-                        prompt=f"{system_prompt}\n\n{user_context}",
+                        prompt=serialized_prompt,
                         workspace=self.ws,
                         output_last_message_path=last_msg_tmp,
                         execution_policy="READ_ONLY",
@@ -450,8 +538,8 @@ class ControlRoomService:
                 adapter_obj = self.free_registry.get(provider)
                 req = AdapterRequest(
                     messages=[
-                        ChatMessage(role="system", content=system_prompt),
-                        ChatMessage(role="user", content=user_context),
+                        ChatMessage(role="system", content=system_part),
+                        ChatMessage(role="user", content=user_part),
                     ],
                     model=model_id,
                     temperature=0.2,
@@ -560,6 +648,7 @@ class ControlRoomService:
                 "unknown_usage_hold": unknown_usage_hold,
                 "reserved_tokens": estimated_tokens,
                 "latency_ms": latency_ms,
+                "prompt_metrics": prompt_metrics,
                 "route_decision": decision.to_dict(),
             },
         }
