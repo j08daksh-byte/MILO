@@ -152,3 +152,15 @@ flowchart TD
 
 This Master Project Bible is the supreme source of truth for the MILO project. Any subagent, council deliberation, or autonomous worker must consult this document before initiating architectural, operational, or developmental tasks.
 
+
+---
+
+## 7. Founder Usability & Personal Companion Experience Mandate (Permanent Roadmap Requirement)
+
+Recorded per CTO Priority Override (2026-12-08): MILO must prioritize the founder's day-to-day experience as a **personal AI companion**, not a raw engineering dashboard:
+
+1. **Natural Multilingual Conversation**: Support natural English, Hindi, and Hinglish conversation (e.g., `"hello kase ho"`, `"yaad dilana ..."`), contextual follow-ups, warm companion tone, and intelligent intent recognition without rigid CLI prefixes.
+2. **Seamless Quota-Safe AI Integration**: Route conversational reasoning through existing eligible free providers (`CapabilityRouter`, `GroqFreeAdapter`, `ReviewQuotaState`) respecting privacy, authorization, quota, and `$0.00` marginal-spend controls.
+3. **Chat-First Minimalist Interface**: Land directly in a clean, readable, responsive **Companion Chat** view with simple access to **Overview, Tasks, Approvals, Memory, Activity**, and move technical diagnostics, supervisor controls, and raw logs into **Advanced Settings**.
+4. **One-Click Local Launch & Frictionless Auth**: Provide one-click local launch (`scripts/Launch_MILO.cmd` / `launch_milo_control_room.py`) with automatic `/?bootstrap={token}` `HttpOnly SameSite=Strict` cookie exchange — no routine manual token copying.
+5. **Human-Friendly Status & Zero Misleading Copy**: Use clear companion language in primary views while preserving exact backend audit/telemetry semantics in Advanced Settings.

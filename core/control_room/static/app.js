@@ -1,19 +1,19 @@
 (() => {
   "use strict";
 
-  const VIEW_ORDER = ["home", "chat", "missions", "approvals", "notifications", "system", "workspaces"];
+  const VIEW_ORDER = ["chat", "home", "missions", "approvals", "workspaces", "notifications", "system"];
   const VIEW_LABELS = {
-    home: "Home",
     chat: "Companion Chat",
-    missions: "Missions",
+    home: "Overview",
+    missions: "Tasks & Reminders",
     approvals: "Approvals",
-    notifications: "Inbox",
-    system: "System",
-    workspaces: "Memory & Workspaces",
+    workspaces: "Memory",
+    notifications: "Activity",
+    system: "Advanced Settings",
   };
 
   const state = {
-    activeView: "home",
+    activeView: "chat",
     csrfToken: "",
     sidebarCollapsed: false,
     focusMode: false,
@@ -1276,7 +1276,7 @@
     titleGroup.appendChild(el("h1", "section-heading", "Companion Chat"));
     head.appendChild(titleGroup);
     head.appendChild(
-      el("span", "tag", "Deterministic by default (0 tok) · AI opt-in obeys quota")
+      el("span", "tag", "Personal Companion · Private & Local")
     );
     wrap.appendChild(head);
 
@@ -1291,7 +1291,7 @@
         el(
           "p",
           "muted-copy",
-          "Your persistent companion thread starts here. Ask what MILO is running, why a gate is paused, or stage an allowlisted goal."
+          "Hey Daksh — I'm MILO, your personal companion. Chat naturally in English or Hinglish, set reminders, check tasks, or review business updates."
         )
       );
       wrap.appendChild(empty);
@@ -1300,12 +1300,12 @@
     wrap.appendChild(
       buildComposerCard(
         [
-          ["What is MILO doing?", "What is MILO's current status?"],
-          ["Show recent results", "Show recent task results"],
-          ["Why is M4 gated?", "Why is M4 gated?"],
-          ["Propose get_stats goal", "Add a get_stats helper method to MemoryIndex"],
+          ["Hello, kaise ho?", "Hello kase ho"],
+          ["My reminders", "Show my reminders"],
+          ["Business snapshot", "Show my business snapshot"],
+          ["Pending approvals", "Explain pending approvals"],
         ],
-        "Message MILO..."
+        "Message MILO in English or Hinglish..."
       )
     );
     pane.appendChild(wrap);
@@ -2549,7 +2549,7 @@
   }
 
   async function switchView(view) {
-    if (!VIEW_LABELS[view]) view = "home";
+    if (!VIEW_LABELS[view]) view = "chat";
     state.activeView = view;
     if (window.location.hash !== `#${view}`) {
       history.replaceState(null, "", `#${view}`);

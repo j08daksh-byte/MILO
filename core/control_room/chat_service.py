@@ -30,7 +30,20 @@ from ..self_dev.goal_intake import GoalValidationError, resolve_allowed_goal
 
 
 _SIMPLE_GREETING_RE = re.compile(
-    r"^(hi|hello|hey|yo|good morning|good evening|good afternoon|good night|thanks|thank you|ok|okay|got it|cool|how are you|who are you|what is your name)(\s+milo)?[!.,?\s]*$"
+    r"^(?:(?:hi|hello|hey|yo|namaste|namaskar|salaam|good\s+(?:morning|evening|afternoon|night)|"
+    r"thanks|thank\s+you|shukriya|dhanyawad|ok|okay|got\s+it|cool|bye|"
+    r"how\s+are\s+you|who\s+are\s+you|what\s+is\s+your\s+name|"
+    r"(?:(?:hi|hello|hey|milo)\s+)?(?:kase|kaise|kaisi)\s+ho|"
+    r"(?:kya\s+(?:haal(?:\s+hai)?|kar\s+rahe\s+ho|chal\s+raha\s+hai|scene\s+hai))|"
+    r"sab\s+theek(?:\s+hai)?|theek\s+ho|aur\s+batao)"
+    r"(?:\s+milo|\s+bhai|\s+yaar)?)[!.,?\s]*$"
+)
+_HINGLISH_GREETING_MARKERS = (
+    "kase", "kaise", "kaisi", "kya haal", "theek", "namaste", "namaskar",
+    "salaam", "shukriya", "dhanyawad", "kar rahe", "chal raha", "scene", "aur batao",
+)
+_FOLLOWUP_RE = re.compile(
+    r"^(?:aur\s+batao|tell\s+me\s+more|more\s+details|details|what\s+about\s+that|aage\s+batao|next|uske\s+baare\s+mein)[!.,?\s]*$"
 )
 _PROVIDER_QUOTA_QUERY_RE = re.compile(
     r"\b(which provider|eligible provider|provider status|which model|what model|quota status|check quota)\b"
@@ -211,7 +224,7 @@ class MiloChatService:
         # Read-only executive review, before broad venture/goal routing.
         if re.fullmatch(
             r"(?:(?:show|give)(?:\s+me)?(?:\s+(?:my|the))?\s+(?:business|executive|ceo)\s+"
-            r"(?:status|briefing|review)|(?:business|ceo)\s+(?:status|briefing)\s+(?:dikhao|batao)|/business)[.?!]*",
+            r"(?:status|briefing|review|snapshot)|business\s+snapshot|(?:business|ceo)\s+(?:status|briefing)\s+(?:dikhao|batao)|/business)[.?!]*",
             lower,
         ):
             from ..business.executive_snapshot import build_executive_snapshot, format_executive_snapshot
@@ -219,6 +232,56 @@ class MiloChatService:
             return format_executive_snapshot(report), "deterministic_business_snapshot", 0, {
                 "source_states": report["source_states"], "counts": report["counts"],
             }
+
+        # Natural-language reminders (English & Hinglish) via ReminderManager
+        m_rem_add = re.match(
+            r"^(?:please\s+)?(?:remind\s+me\s+(?:to|about)\s+|yaad\s+dilana\s+|reminder\s+(?:add|set|create)[:\s]+)(.+)$",
+            cleaned,
+            re.IGNORECASE,
+        )
+        if m_rem_add:
+            from ..assistant import ReminderManager
+
+            rem_title = sanitize_text(" ".join(m_rem_add.group(1).strip().split()))[:160]
+            if not rem_title:
+                return ("Sure — what should I remind you about?", "deterministic_reminder_help", 0, {})
+            rm = ReminderManager(self.ws, self.ws / "data" / "assistant" / "reminders.json")
+            rem_id = f"rem_{uuid.uuid4().hex[:8]}"
+            item = rm.add_reminder(
+                reminder_id=rem_id,
+                title=rem_title,
+                target_deadline=datetime.now(timezone.utc).isoformat(),
+                objective_id="companion_chat",
+            )
+            is_hinglish = "yaad" in lower
+            reply = (
+                f"Done Daksh — yaad rakh liya: **{rem_title}** (`{item.reminder_id}`)."
+                if is_hinglish
+                else f"Done, Daksh — I've saved your reminder: **{rem_title}** (`{item.reminder_id}`)."
+            )
+            return (reply, "deterministic_reminder_created", 0, {"reminder": item.to_dict()})
+
+        if re.search(r"\b(reminders?|yaad\s+rakhna)\b", lower) and any(
+            k in lower for k in ("show", "list", "my", "mere", "dikhao", "batao", "check", "what", "kya")
+        ):
+            from ..assistant import ReminderManager
+
+            rm = ReminderManager(self.ws, self.ws / "data" / "assistant" / "reminders.json")
+            active = rm.update_all_severities()
+            if not active:
+                return (
+                    "You don't have any active reminders right now. Say *\"remind me to ...\"* or *\"yaad dilana ...\"* anytime!",
+                    "deterministic_reminders_list",
+                    0,
+                    {"count": 0, "reminders": []},
+                )
+            lines = [f"- **{r.title}** (`{r.reminder_id}`)" for r in active[:8]]
+            return (
+                f"Here are your **{len(active)} active reminder(s)**:\n\n" + "\n".join(lines),
+                "deterministic_reminders_list",
+                0,
+                {"count": len(active), "reminders": [r.to_dict() for r in active[:8]]},
+            )
 
         # Executive intelligence evaluation + autonomous queue (authenticated founder confirmation + allow_ai required)
         m_exec_wf = re.match(
@@ -747,8 +810,35 @@ class MiloChatService:
                 {"pending_proposals_count": len(pending_props), "actionable_proposals_count": len(act_props)},
             )
 
-        # 5. Deterministic summary / recent tasks / results queries
-        if any(k in lower for k in ("summary", "task", "milestone", "recent", "result", "progress", "history", "accomplish")):
+        # Contextual follow-up handling (references previous assistant turn)
+        if _FOLLOWUP_RE.match(lower) and not (allow_ai and self._ai_responder is not None):
+            prior_msgs = self.list_messages(limit=6)
+            last_milo = next((m for m in reversed(prior_msgs) if m.get("role") == "milo"), None)
+            if last_milo:
+                prev_mode = str(last_milo.get("mode") or "")
+                if "reminder" in prev_mode:
+                    from ..assistant import ReminderManager
+                    rm = ReminderManager(self.ws, self.ws / "data" / "assistant" / "reminders.json")
+                    active = rm.update_all_severities()
+                    return (
+                        f"You currently have **{len(active)} active reminder(s)**. Say *\"remind me to <task>\"* to add another.",
+                        "deterministic_contextual_followup",
+                        0,
+                        {"followup_mode": prev_mode},
+                    )
+                if "business" in prev_mode:
+                    from ..business.executive_snapshot import build_executive_snapshot, format_executive_snapshot
+                    report = build_executive_snapshot(self.ws)
+                    return format_executive_snapshot(report), "deterministic_contextual_followup", 0, {"followup_mode": prev_mode}
+                return (
+                    "Here's where things stand right now: you can open **Tasks & Reminders**, **Approvals**, or ask me to set a reminder or check business status.",
+                    "deterministic_contextual_followup",
+                    0,
+                    {"followup_mode": prev_mode},
+                )
+
+        # 5. Deterministic summary / recent tasks / results queries (English + Hinglish)
+        if any(k in lower for k in ("summary", "task", "milestone", "recent", "result", "progress", "history", "accomplish", "kaam", "kya pending", "aaj ka plan")):
             sdata = self._get_summary(None)
             comp = ", ".join(sdata.get("completed_autonomously") or ["none recorded"])
             blk = ", ".join(sdata.get("remains_blocked") or ["none"])
@@ -767,11 +857,40 @@ class MiloChatService:
                 {"milestone_id": sdata.get("milestone_id")},
             )
 
-        # 6. Deterministic status / doing / health / quota / greeting queries (0 tokens)
+        # 6. Deterministic status / doing / health / quota / friendly greeting queries (0 tokens)
         is_short_greeting = bool(_SIMPLE_GREETING_RE.match(lower))
+        if is_short_greeting:
+            act_props = [p for p in pending_props if "DEMO" not in str(p.get("proposal_id") or "").upper()]
+            is_hinglish = any(m in lower for m in _HINGLISH_GREETING_MARKERS)
+            is_thanks = any(w in lower for w in ("thanks", "thank you", "shukriya", "dhanyawad"))
+            if is_thanks:
+                reply = (
+                    "Koi baat nahi, Daksh! Jab bhi zaroorat ho bataiye — main yahin hoon."
+                    if is_hinglish
+                    else "Anytime, Daksh! Just let me know whenever you need a hand."
+                )
+            else:
+                pending_note = (
+                    f" Abhi **{len(act_props)} approval(s)** review ke liye ready hain. "
+                    if (is_hinglish and act_props)
+                    else f" You have **{len(act_props)} item(s)** waiting for your review. "
+                    if act_props
+                    else " "
+                )
+                reply = (
+                    f"Hey Daksh! Main bilkul theek hoon, shukriya puchne ke liye.{pending_note}Aaj kis cheez pe kaam karein — reminders, tasks, business, ya kuch aur?"
+                    if is_hinglish
+                    else f"Hey Daksh! I'm doing great and ready to help.{pending_note}What would you like to work on today — reminders, tasks, business, or a quick question?"
+                )
+            return (
+                reply,
+                "deterministic_greeting",
+                0,
+                {"greeting_language": "hinglish" if is_hinglish else "en", "pending_approvals": len(act_props)},
+            )
+
         is_open_ended_ai_query = bool(
             allow_ai
-            and not is_short_greeting
             and re.search(
                 r"\b(explain|plan|compare|suggest|recommend|strategy|roadmap|analyze|analyse|write|design|prioritize|why does|how does)\b",
                 lower,
@@ -887,14 +1006,14 @@ class MiloChatService:
             except Exception as ex:
                 return (f"Read-only AI reply unavailable right now: {ex}", "ai_error", 0, {})
 
-        # 7. Honest explanation when request is outside supported deterministic/chat capabilities
+        # 7. Friendly personal-companion fallback when request is outside deterministic intents and AI is off
         return (
-            "That request is outside MILO Control Room V1's supported deterministic actions (or AI chat toggle is off). "
-            "Try asking: 'What is MILO doing?', 'Summarize recent tasks', 'Explain pending approvals', "
-            "or propose the allowlisted goal: \"Add a safe statistics method to MILO's memory index.\"",
-            "unsupported_capability",
+            "I'm right here, Daksh. Local companion mode is active (`allow_ai=False`), so I can help immediately with "
+            "reminders (*'remind me to ...'* / *'yaad dilana ...'*), your tasks, business snapshots, or pending approvals — "
+            "or toggle **AI Reasoning** on in the chat bar for open-ended conversation.",
+            "companion_guidance",
             0,
-            {"supported": False},
+            {"supported": True, "ai_enabled": False},
         )
 
     def _get_bounded_history_snippet(self, *, max_turns: int = 2, max_chars: int = 420) -> str:
