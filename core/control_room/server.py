@@ -603,5 +603,179 @@ def create_app(
         except Exception as exc:
             raise _map_domain_error(exc)
 
+    @app.get("/api/portal/state")
+    def api_portal_state():
+        from ..business.client_project_manager import ClientProjectManager
+
+        cm = ClientProjectManager(service.ws)
+        clients = [c.to_dict() for c in cm._clients.values()]
+        projects = [p.to_dict() for p in cm._projects.values()]
+        return {
+            "metrics": {
+                "total_clients": len(clients),
+                "total_projects": len(projects),
+                "scoped_projects": sum(1 for p in projects if p.get("status") == "SCOPED"),
+                "in_progress_projects": sum(1 for p in projects if p.get("status") == "IN_PROGRESS"),
+                "completed_projects": sum(1 for p in projects if p.get("status") == "COMPLETED"),
+            },
+            "clients": clients,
+            "projects": projects,
+        }
+
+    @app.post("/api/portal/intake")
+    def api_portal_intake(payload: Dict[str, Any]):
+        import uuid
+        from ..business.client_project_manager import ClientProjectManager
+
+        client_name = str(payload.get("client_name") or "").strip()
+        company_name = str(payload.get("company_name") or "").strip()
+        contact_email = str(payload.get("contact_email") or "").strip()
+        project_title = str(payload.get("project_title") or "").strip()
+        notes = str(payload.get("notes") or "").strip()
+        raw_budget = payload.get("budget_usd")
+        budget_usd: Optional[float] = None
+        if raw_budget not in (None, ""):
+            try:
+                budget_usd = float(raw_budget)
+                if budget_usd <= 0:
+                    raise ValueError("budget_usd must be positive")
+            except Exception:
+                raise HTTPException(status_code=422, detail="Invalid budget_usd")
+
+        if not client_name or not company_name or not project_title:
+            raise HTTPException(status_code=422, detail="client_name, company_name, and project_title are required")
+        if "@" not in contact_email or "." not in contact_email.split("@")[-1]:
+            raise HTTPException(status_code=422, detail="Valid contact_email is required")
+
+        cm = ClientProjectManager(service.ws)
+        cid = f"CLI-{uuid.uuid4().hex[:8].upper()}"
+        pid = f"PROJ-{uuid.uuid4().hex[:8].upper()}"
+        client = cm.register_client(
+            client_id=cid,
+            name=client_name,
+            company_name=company_name,
+            industry="general",
+            contact_email=contact_email,
+        )
+        proj = cm.extract_requirements_and_plan_project(
+            project_id=pid,
+            client_id=cid,
+            project_title=project_title,
+            raw_founder_notes=notes or project_title,
+            budget_usd=budget_usd,
+        )
+        return {"client": client.to_dict(), "project": proj.to_dict()}
+
+    @app.post("/api/portal/projects/{project_id}/status")
+    def api_portal_project_status(project_id: str, payload: Dict[str, Any]):
+        from ..business.client_project_manager import ClientProjectManager
+
+        new_status = str(payload.get("status") or "").strip().upper()
+        if new_status not in ("SCOPED", "IN_PROGRESS", "COMPLETED"):
+            raise HTTPException(status_code=422, detail="Invalid status; use SCOPED, IN_PROGRESS, or COMPLETED")
+        cm = ClientProjectManager(service.ws)
+        proj = cm._projects.get(project_id)
+        if proj is None:
+            raise HTTPException(status_code=404, detail="Project not found")
+        proj.status = new_status
+        cm.save()
+        return {"project_id": project_id, "status": proj.status}
+
+    from fastapi.responses import HTMLResponse
+
+    @app.get("/portal.js")
+    def portal_js():
+        js = """const tok = new URLSearchParams(window.location.search).get('token') || '';
+const hdrs = {'Content-Type': 'application/json', 'X-MILO-Token': tok};
+async function loadState() {
+  const r = await fetch('/api/portal/state', {headers: hdrs});
+  const d = await r.json();
+  document.getElementById('m-clients').textContent = String(d.metrics.total_clients);
+  document.getElementById('m-projects').textContent = String(d.metrics.total_projects);
+  document.getElementById('m-progress').textContent = String(d.metrics.in_progress_projects);
+  document.getElementById('m-completed').textContent = String(d.metrics.completed_projects);
+  const list = document.getElementById('projects-list');
+  list.textContent = '';
+  for (const p of d.projects) {
+    const div = document.createElement('div');
+    div.className = 'proj';
+    const title = document.createElement('strong');
+    title.textContent = p.title + ' (' + p.project_id + ') — ';
+    const st = document.createElement('span');
+    st.textContent = p.status;
+    st.className = 'proj-status';
+    const btn = document.createElement('button');
+    btn.textContent = 'Mark IN_PROGRESS';
+    btn.onclick = async () => {
+      await fetch('/api/portal/projects/' + encodeURIComponent(p.project_id) + '/status', {
+        method: 'POST', headers: hdrs, body: JSON.stringify({status: 'IN_PROGRESS'})
+      });
+      await loadState();
+    };
+    div.appendChild(title);
+    div.appendChild(st);
+    div.appendChild(btn);
+    list.appendChild(div);
+  }
+}
+document.getElementById('intake-form').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  document.getElementById('form-error').textContent = '';
+  const body = {
+    client_name: document.getElementById('client_name').value,
+    company_name: document.getElementById('company_name').value,
+    contact_email: document.getElementById('contact_email').value,
+    project_title: document.getElementById('project_title').value,
+    notes: document.getElementById('notes').value,
+  };
+  const r = await fetch('/api/portal/intake', {method: 'POST', headers: hdrs, body: JSON.stringify(body)});
+  if (!r.ok) {
+    const err = await r.json();
+    document.getElementById('form-error').textContent = err.detail || 'Validation error';
+    return;
+  }
+  e.target.reset();
+  await loadState();
+});
+loadState();"""
+        return Response(content=js, media_type="application/javascript")
+
+    @app.get("/portal", response_class=HTMLResponse)
+    def portal_page():
+        return HTMLResponse(
+            """<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MILO Client Intake & Project Tracking Portal</title>
+</head>
+<body>
+<h1>MILO Client Intake &amp; Project Tracking Portal</h1>
+<div>
+  <div>Total Clients: <strong id="m-clients">0</strong></div>
+  <div>Total Projects: <strong id="m-projects">0</strong></div>
+  <div>In Progress: <strong id="m-progress">0</strong></div>
+  <div>Completed: <strong id="m-completed">0</strong></div>
+</div>
+<div>
+  <h2>New Client Intake</h2>
+  <form id="intake-form">
+    <label>Client Name <input id="client_name" required></label>
+    <label>Company <input id="company_name" required></label>
+    <label>Email <input id="contact_email" type="email" required></label>
+    <label>Project Title <input id="project_title" required></label>
+    <label>Notes <textarea id="notes"></textarea></label>
+    <button type="submit" id="submit-btn">Submit Intake</button>
+    <div id="form-error"></div>
+  </form>
+</div>
+<h2>Tracked Projects</h2>
+<div id="projects-list"></div>
+<script src="/portal.js"></script>
+</body>
+</html>"""
+        )
+
     return app
 

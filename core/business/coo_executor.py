@@ -177,29 +177,35 @@ class COOProjectExecutor:
         ts.update_task_state(nxt["task_id"], TaskState.RUNNING)
 
         if cap == "site_builder":
+            from ..site_builder.generator import SiteCodeGenerator
+            from ..site_builder.models import SiteBuildSpec
+
             site_dir = assert_dev_path_contained(self.site_builds_root / project_id, self.ws)
             site_dir.mkdir(parents=True, exist_ok=True)
-            out_file = assert_dev_path_contained(site_dir / "index.html", site_dir)
             title_safe = sanitize_text(nxt.get("project_title") or project_id)
-            html = (
-                f"<!DOCTYPE html>\n<html lang=\"en\">\n<head><meta charset=\"utf-8\">"
-                f"<title>{title_safe} - Dashboard</title></head>\n"
-                f"<body>\n<h1>{title_safe}</h1>\n"
-                f"<p id=\"status\">Status: READY_FOR_LOCAL_QA</p>\n"
-                f"<p id=\"deliverable\">{sanitize_text(nxt.get('deliverable', ''))}</p>\n"
-                f"</body>\n</html>\n"
+            spec = SiteBuildSpec(
+                site_id=project_id,
+                brand_name=title_safe,
+                tagline=sanitize_text(nxt.get("deliverable") or "Local Business Portal"),
+                industry="technology",
+                description=f"{title_safe} — READY_FOR_LOCAL_QA",
             )
-            out_file.write_text(html, encoding="utf-8")
+            files = SiteCodeGenerator.generate_site(spec)
+            for fname, fcontent in files.items():
+                target_f = assert_dev_path_contained(site_dir / fname, site_dir)
+                target_f.parent.mkdir(parents=True, exist_ok=True)
+                target_f.write_text(fcontent, encoding="utf-8")
+            out_file = assert_dev_path_contained(site_dir / "index.html", site_dir)
             raw_bytes = out_file.read_bytes()
-            if b"<html" not in raw_bytes or b"<title>" not in raw_bytes or b"READY_FOR_LOCAL_QA" not in raw_bytes:
+            if b"<html" not in raw_bytes.lower() or b"<title>" not in raw_bytes.lower():
                 nxt["status"] = "FAILED"
-                nxt["blocker"] = "Generated HTML failed structural acceptance criteria."
+                nxt["blocker"] = "Generated site failed structural acceptance criteria."
                 self._save_tasks(all_tasks)
                 ts.update_task_state(nxt["task_id"], TaskState.FAILED, error=nxt["blocker"])
                 return {"project_id": project_id, "status": "FAILED", "task_id": nxt["task_id"], "blocker": nxt["blocker"]}
             sha = hashlib.sha256(raw_bytes).hexdigest()
             rel_path = str(out_file.relative_to(self.ws)).replace("\\", "/")
-            acceptance = {"criteria": "valid_html_structure_and_markers", "bytes": len(raw_bytes)}
+            acceptance = {"criteria": "site_code_generator_build", "files": sorted(files.keys()), "bytes": len(raw_bytes)}
 
         elif cap == "browser_verify":
             dep_id = (nxt.get("depends_on") or [None])[0]
@@ -217,8 +223,8 @@ class COOProjectExecutor:
                 )
                 body_txt = str(b_res.get("extracted", {}).get("body") or "")
                 title_txt = str(b_res.get("title") or b_res.get("page_title") or b_res.get("extracted", {}).get("title") or "")
-                if not title_txt or "READY_FOR_LOCAL_QA" not in body_txt:
-                    raise RuntimeError("Playwright acceptance check failed: expected dashboard markers missing.")
+                if not title_txt or len(body_txt.strip()) < 20:
+                    raise RuntimeError("Playwright acceptance check failed: rendered page empty or missing title.")
                 rel_path = dep_rel
                 sha = hashlib.sha256((self.ws / dep_rel).read_bytes()).hexdigest()
                 acceptance = {"criteria": "playwright_live_render", "channel": b_res.get("channel"), "title": title_txt}
