@@ -704,11 +704,14 @@ class IntelligenceCouncilCoordinator:
         sanitized_summary: str,
         complex_decision: bool = False,
         founder_authorized: bool = False,
-        payload_classification: str = "synthetic_non_sensitive",
+        payload_classification: Optional[str] = None,
         transport: Optional[Any] = None,
         environ: Optional[Dict[str, str]] = None,
     ) -> Dict[str, Any]:
-        """Selective, privacy-safe, reservation-backed Groq GPT-OSS-120B executive reasoning."""
+        """Selective, privacy-safe, atomic-reservation-backed Groq GPT-OSS-120B executive reasoning."""
+        import os
+        import tempfile
+        from ..self_dev.gate import cross_process_file_lock
         from ..security.local_credential_store import detect_secret_in_text
         from .free_provider_adapters import (
             AdapterRequest,
@@ -735,86 +738,135 @@ class IntelligenceCouncilCoordinator:
         quota_path = ws_root / "data" / "council" / "groq_quota_state.json"
         res_path = ws_root / "data" / "council" / "groq_usage_reservations.json"
         res_path.parent.mkdir(parents=True, exist_ok=True)
+        lock_path = res_path.parent / ".groq_reservations.lock"
 
-        reservations: Dict[str, Any] = {}
-        if res_path.exists():
+        def _atomic_write(p: Path, payload: Dict[str, Any]) -> None:
+            fd, tmp = tempfile.mkstemp(dir=p.parent, prefix=".gres_", suffix=".tmp")
             try:
-                loaded = json.loads(res_path.read_text(encoding="utf-8"))
-                if isinstance(loaded, dict):
-                    reservations = loaded
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    json.dump(payload, fh, indent=2)
+                    fh.flush()
+                    os.fsync(fh.fileno())
+                os.replace(tmp, p)
             except Exception:
-                reservations = {}
-        if reservations.get(objective_id, {}).get("status") == "UNCERTAIN_SPEND_HELD":
-            return {"objective_id": objective_id, "status": "BLOCKED_UNCERTAIN_HOLD_EXISTS", "model": None, "cost_usd": 0.0}
+                if os.path.exists(tmp):
+                    try:
+                        os.unlink(tmp)
+                    except OSError:
+                        pass
+                raise
 
-        adapter = GroqFreeAdapter(
-            GroqFreeAdapter.default_config(default_model="openai/gpt-oss-120b"),
-            transport=transport,
-            environ=environ,
-        )
-        reviewer = QuotaAwareIndependentReviewer(
-            adapter,
-            quota_state=ReviewQuotaState(state_path=quota_path),
-            billing_verified=False,
-            policy_path=policy_path,
-            max_retries=0,
-        )
-        if not reviewer.billing_verified:
-            return {
-                "objective_id": objective_id,
-                "status": "BLOCKED_BILLING_VERIFICATION",
-                "model": None,
-                "cost_usd": 0.0,
-                "error": reviewer.billing_block_reason,
-            }
+        with cross_process_file_lock(lock_path):
+            reservations: Dict[str, Any] = {}
+            if res_path.exists():
+                try:
+                    loaded = json.loads(res_path.read_text(encoding="utf-8"))
+                    if not isinstance(loaded, dict):
+                        raise ValueError("groq_usage_reservations.json is not a JSON object")
+                    reservations = loaded
+                except Exception as exc:
+                    return {
+                        "objective_id": objective_id,
+                        "status": "BLOCKED_CORRUPT_ACCOUNTING",
+                        "model": None,
+                        "cost_usd": 0.0,
+                        "error": str(exc),
+                    }
+            if reservations.get(objective_id, {}).get("status") == "UNCERTAIN_SPEND_HELD":
+                return {"objective_id": objective_id, "status": "BLOCKED_UNCERTAIN_HOLD_EXISTS", "model": None, "cost_usd": 0.0}
 
-        reservations[objective_id] = {
-            "status": "RESERVED",
-            "model": "openai/gpt-oss-120b",
-            "reserved_at": datetime.now(timezone.utc).isoformat(),
-        }
-        res_path.write_text(json.dumps(reservations, indent=2), encoding="utf-8")
+            if quota_path.exists():
+                try:
+                    q_loaded = json.loads(quota_path.read_text(encoding="utf-8"))
+                    if not isinstance(q_loaded, dict):
+                        raise ValueError("groq_quota_state.json is not a JSON object")
+                except Exception as exc:
+                    return {
+                        "objective_id": objective_id,
+                        "status": "BLOCKED_CORRUPT_ACCOUNTING",
+                        "model": None,
+                        "cost_usd": 0.0,
+                        "error": str(exc),
+                    }
 
-        try:
-            req = AdapterRequest(
-                messages=[
-                    ChatMessage(role="system", content="You are MILO's executive council. Compare alternatives, challenge assumptions, identify risks, and give a concise recommendation."),
-                    ChatMessage(role="user", content=sanitized_summary),
-                ],
-                model="openai/gpt-oss-120b",
-                max_tokens=500,
-                temperature=0.2,
-                estimated_cost_usd=0.0,
+            adapter = GroqFreeAdapter(
+                GroqFreeAdapter.default_config(default_model="openai/gpt-oss-120b"),
+                transport=transport,
+                environ=environ,
             )
-            resp = adapter.invoke(req)
-            reservations.pop(objective_id, None)
-            res_path.write_text(json.dumps(reservations, indent=2), encoding="utf-8")
-            return {
-                "objective_id": objective_id,
-                "status": "COMPLETED",
-                "model": resp.model,
-                "total_tokens": resp.total_tokens,
-                "cost_usd": resp.cost_usd,
-                "reasoning": resp.content,
-            }
-        except (TimeoutError, ProviderRequestError) as exc:
-            reservations[objective_id]["status"] = "UNCERTAIN_SPEND_HELD"
-            reservations[objective_id]["error"] = str(exc)
-            res_path.write_text(json.dumps(reservations, indent=2), encoding="utf-8")
-            return {
-                "objective_id": objective_id,
-                "status": "UNCERTAIN_SPEND_HELD",
+            quota_state = ReviewQuotaState(state_path=quota_path)
+            reviewer = QuotaAwareIndependentReviewer(
+                adapter,
+                quota_state=quota_state,
+                billing_verified=False,
+                policy_path=policy_path,
+                max_retries=0,
+            )
+            if not reviewer.billing_verified:
+                return {
+                    "objective_id": objective_id,
+                    "status": "BLOCKED_BILLING_VERIFICATION",
+                    "model": None,
+                    "cost_usd": 0.0,
+                    "error": reviewer.billing_block_reason,
+                }
+            if hasattr(quota_state, "can_invoke") and not quota_state.can_invoke(estimated_tokens=600)[0]:
+                return {
+                    "objective_id": objective_id,
+                    "status": "BLOCKED_QUOTA_EXHAUSTED",
+                    "model": None,
+                    "cost_usd": 0.0,
+                }
+
+            reservations[objective_id] = {
+                "status": "RESERVED",
                 "model": "openai/gpt-oss-120b",
-                "cost_usd": 0.0,
-                "error": str(exc),
+                "reserved_at": datetime.now(timezone.utc).isoformat(),
             }
-        except (BillingVerificationError, ProviderAdapterError) as exc:
-            reservations.pop(objective_id, None)
-            res_path.write_text(json.dumps(reservations, indent=2), encoding="utf-8")
-            return {
-                "objective_id": objective_id,
-                "status": "BLOCKED_PROVIDER",
-                "model": None,
-                "cost_usd": 0.0,
-                "error": str(exc),
-            }
+            _atomic_write(res_path, reservations)
+
+            try:
+                req = AdapterRequest(
+                    messages=[
+                        ChatMessage(role="system", content="You are MILO's executive council. Compare alternatives, challenge assumptions, identify risks, and give a concise recommendation."),
+                        ChatMessage(role="user", content=sanitized_summary),
+                    ],
+                    model="openai/gpt-oss-120b",
+                    max_tokens=500,
+                    temperature=0.2,
+                    estimated_cost_usd=0.0,
+                )
+                resp = adapter.invoke(req)
+                if hasattr(quota_state, "record_usage"):
+                    quota_state.record_usage(resp.total_tokens)
+                reservations.pop(objective_id, None)
+                _atomic_write(res_path, reservations)
+                return {
+                    "objective_id": objective_id,
+                    "status": "COMPLETED",
+                    "model": resp.model,
+                    "total_tokens": resp.total_tokens,
+                    "cost_usd": resp.cost_usd,
+                    "reasoning": resp.content,
+                }
+            except (TimeoutError, ProviderRequestError) as exc:
+                reservations[objective_id]["status"] = "UNCERTAIN_SPEND_HELD"
+                reservations[objective_id]["error"] = str(exc)
+                _atomic_write(res_path, reservations)
+                return {
+                    "objective_id": objective_id,
+                    "status": "UNCERTAIN_SPEND_HELD",
+                    "model": "openai/gpt-oss-120b",
+                    "cost_usd": 0.0,
+                    "error": str(exc),
+                }
+            except (BillingVerificationError, ProviderAdapterError) as exc:
+                reservations.pop(objective_id, None)
+                _atomic_write(res_path, reservations)
+                return {
+                    "objective_id": objective_id,
+                    "status": "BLOCKED_PROVIDER",
+                    "model": None,
+                    "cost_usd": 0.0,
+                    "error": str(exc),
+                }

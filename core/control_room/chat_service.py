@@ -220,6 +220,43 @@ class MiloChatService:
                 "source_states": report["source_states"], "counts": report["counts"],
             }
 
+        # Executive intelligence evaluation (explicit privacy classification + founder confirmation required)
+        m_exec_eval = re.match(
+            r"^\s*executive\s+evaluate(?:\s+\[(synthetic|sanitized)\])?[:\s]+(.+)$",
+            cleaned,
+            re.IGNORECASE,
+        )
+        if m_exec_eval:
+            from ..intelligence.coordinator import AutonomousIntelligenceCoordinator
+
+            cls_tag = (m_exec_eval.group(1) or "").lower()
+            p_class = (
+                "synthetic_non_sensitive"
+                if cls_tag == "synthetic"
+                else ("sanitized_architecture_summary" if cls_tag == "sanitized" else None)
+            )
+            if not confirm_goal_submit:
+                return (
+                    "Founder confirmation required (`confirm_goal_submit=True`) for executive Groq evaluation.",
+                    "deterministic_ceo_input_required",
+                    0,
+                    {"evaluated": False, "confirmation_required": True},
+                )
+            res = AutonomousIntelligenceCoordinator(workspace_root=self.ws).evaluate_executive_opportunity(
+                m_exec_eval.group(2).strip(),
+                confirm_save=False,
+                complex_decision=True,
+                founder_authorized=True,
+                payload_classification=p_class,
+            )
+            mr = res.get("model_reasoning") or {}
+            return (
+                f"**Executive Evaluation (`{mr.get('status')}`):**\n{mr.get('reasoning') or mr.get('error') or 'Deterministic baseline only.'}",
+                "deterministic_executive_evaluation",
+                int(mr.get("total_tokens") or 0),
+                res,
+            )
+
         # Bounded autonomous business execution workflow -> enqueue for persistent supervisor when founder-approved
         m_auto = re.match(r"^\s*autonomous\s+business\s+workflow[:\s]+(.+)$", cleaned, re.IGNORECASE)
         if m_auto:

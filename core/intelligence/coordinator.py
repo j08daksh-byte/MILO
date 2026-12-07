@@ -279,7 +279,7 @@ class AutonomousIntelligenceCoordinator:
         confirm_save: bool = False,
         complex_decision: bool = False,
         founder_authorized: bool = False,
-        payload_classification: str = "synthetic_non_sensitive",
+        payload_classification: Optional[str] = None,
         transport: Optional[Any] = None,
         environ: Optional[Dict[str, str]] = None,
     ) -> Dict[str, Any]:
