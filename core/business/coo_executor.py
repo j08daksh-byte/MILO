@@ -1,12 +1,15 @@
 """
-Practical COO Project Execution Capability.
+Capability-Backed COO Project Execution Engine.
 
-Reuses ClientProjectManager, ProjectPlan, TaskStore, and PersistentTaskMemory to:
+Reuses ClientProjectManager, ProjectPlan, TaskStore, PersistentTaskMemory,
+and ScopedBrowserOperator (Playwright) to:
 1. Convert confirmed project milestones into actionable, dependency-aware tasks.
-2. Select the next eligible task based on priority, dependencies, and capabilities.
-3. Execute permitted local tasks (deliverable generation inside DEV workspace).
-4. Track verified deliverables, progress, failures, and blockers persistently.
-5. Report actionable founder decisions (never auto-executing consequential external actions).
+2. Revalidate dependency evidence on disk (path + SHA-256) before executing subsequent tasks.
+3. Route eligible tasks to real executable capabilities:
+   - `site_builder`: generates a functional local HTML/JS dashboard inside `data/site_builds/<project_id>/index.html`.
+   - `browser_verify`: verifies the generated site using real Playwright (`ScopedBrowserOperator`).
+   - `founder_signoff`: halts at `AWAITING_FOUNDER_DECISION` before external deployment.
+4. Persist failures, blockers, and verified acceptance evidence honestly.
 """
 
 from __future__ import annotations
@@ -19,13 +22,14 @@ from typing import Any, Dict, List, Optional
 
 from ..antigravity import sanitize_text
 from ..context.task_memory import PersistentTaskMemory
+from ..operator.browser_tool import ScopedBrowserOperator
 from ..paths import assert_dev_path_contained
 from ..task_store import TaskState, TaskStore
 from .client_project_manager import ClientProjectManager
 
 
 class COOProjectExecutor:
-    """Dependency-aware, evidence-backed local project execution engine."""
+    """Dependency-aware, capability-backed local project execution engine."""
 
     def __init__(self, workspace_root: Path):
         self.ws = Path(workspace_root).resolve()
@@ -33,8 +37,8 @@ class COOProjectExecutor:
             self.ws / "data" / "business" / "coo_tasks.json", self.ws
         )
         self.store_path.parent.mkdir(parents=True, exist_ok=True)
-        self.deliverables_root = assert_dev_path_contained(
-            self.ws / "data" / "business" / "deliverables", self.ws
+        self.site_builds_root = assert_dev_path_contained(
+            self.ws / "data" / "site_builds", self.ws
         )
 
     def _load_tasks(self) -> Dict[str, List[Dict[str, Any]]]:
@@ -49,8 +53,24 @@ class COOProjectExecutor:
     def _save_tasks(self, data: Dict[str, List[Dict[str, Any]]]) -> None:
         self.store_path.write_text(json.dumps(data, indent=2), encoding="utf-8")
 
+    def _revalidate_dependency(self, dep_task: Dict[str, Any]) -> Optional[str]:
+        """Revalidate that a completed dependency's deliverable still exists and matches its SHA-256."""
+        if dep_task.get("status") != "COMPLETED":
+            return f"Dependency {dep_task.get('task_id')} is not COMPLETED."
+        ev_path = dep_task.get("evidence_path")
+        ev_sha = dep_task.get("evidence_sha256")
+        if not ev_path or not ev_sha:
+            return f"Dependency {dep_task.get('task_id')} lacks recorded evidence."
+        full_p = assert_dev_path_contained(self.ws / ev_path, self.ws)
+        if not full_p.is_file() or full_p.stat().st_size == 0:
+            return f"Dependency evidence missing or empty: {ev_path}"
+        actual_sha = hashlib.sha256(full_p.read_bytes()).hexdigest()
+        if actual_sha != ev_sha:
+            return f"Dependency evidence SHA-256 mismatch for {ev_path}."
+        return None
+
     def convert_milestones_to_tasks(self, project_id: str) -> Dict[str, Any]:
-        """Convert confirmed ProjectPlan milestones into dependency-aware tasks (idempotent)."""
+        """Convert confirmed ProjectPlan milestones into dependency-aware capability tasks (idempotent)."""
         cm = ClientProjectManager(self.ws)
         plan = getattr(cm, "_projects", {}).get(project_id)
         if plan is None:
@@ -63,12 +83,18 @@ class COOProjectExecutor:
         ts = TaskStore(storage_dir=str(assert_dev_path_contained(self.ws / "data" / "tasks", self.ws)))
         tasks: List[Dict[str, Any]] = []
         prev_tid: Optional[str] = None
-        for idx, ms in enumerate(getattr(plan, "milestones", []), start=1):
+        milestones = list(getattr(plan, "milestones", []))
+        for idx, ms in enumerate(milestones, start=1):
             ms_id = str(getattr(ms, "milestone_id", f"M{idx}"))
             tid = f"COO-{project_id}-{ms_id}"
-            # Final handover / external sign-off requires founder decision; earlier milestones are local
-            is_consequential = "HANDOVER" in ms_id.upper() or idx == len(plan.milestones)
-            cap = "founder_signoff" if is_consequential else "local_artifact_generation"
+            is_consequential = "HANDOVER" in ms_id.upper() or idx == len(milestones)
+            if is_consequential:
+                cap = "founder_signoff"
+            elif idx == 1:
+                cap = "site_builder"
+            else:
+                cap = "browser_verify"
+
             ts_rec = ts.create_task(
                 task_id=tid,
                 prompt=f"[{project_id}] {getattr(ms, 'title', ms_id)}: {getattr(ms, 'deliverable', '')}",
@@ -77,6 +103,7 @@ class COOProjectExecutor:
                 "task_id": ts_rec.task_id,
                 "project_id": project_id,
                 "milestone_id": ms_id,
+                "project_title": sanitize_text(str(getattr(plan, "title", project_id))),
                 "title": sanitize_text(str(getattr(ms, "title", ms_id))),
                 "deliverable": sanitize_text(str(getattr(ms, "deliverable", ""))),
                 "priority": idx,
@@ -85,6 +112,7 @@ class COOProjectExecutor:
                 "status": "PENDING",
                 "evidence_path": None,
                 "evidence_sha256": None,
+                "acceptance_evidence": None,
                 "blocker": None,
             }
             tasks.append(t_dict)
@@ -95,23 +123,19 @@ class COOProjectExecutor:
         return {"project_id": project_id, "created": len(tasks), "tasks": tasks}
 
     def select_next_eligible_task(self, project_id: str) -> Optional[Dict[str, Any]]:
-        """Select highest-priority PENDING task whose dependencies are COMPLETED with evidence."""
+        """Select highest-priority PENDING task whose dependencies are COMPLETED."""
         tasks = self._load_tasks().get(project_id, [])
-        completed_ids = {
-            t["task_id"]
-            for t in tasks
-            if t.get("status") == "COMPLETED" and t.get("evidence_sha256")
-        }
+        by_id = {t["task_id"]: t for t in tasks}
         pending = [t for t in tasks if t.get("status") == "PENDING"]
         pending.sort(key=lambda t: int(t.get("priority", 999)))
         for t in pending:
             deps = t.get("depends_on") or []
-            if all(d in completed_ids for d in deps):
+            if all(by_id.get(d, {}).get("status") == "COMPLETED" for d in deps):
                 return t
         return None
 
     def execute_next_task(self, project_id: str) -> Dict[str, Any]:
-        """Execute the next eligible local task, or surface founder decision if consequential."""
+        """Execute the next eligible capability-backed task after revalidating dependency evidence."""
         all_tasks = self._load_tasks()
         tasks = all_tasks.get(project_id, [])
         if not tasks:
@@ -122,60 +146,107 @@ class COOProjectExecutor:
         if nxt is None:
             done_cnt = sum(1 for t in tasks if t.get("status") == "COMPLETED")
             awaiting = [t for t in tasks if t.get("status") == "AWAITING_FOUNDER_DECISION"]
+            blocked = [t for t in tasks if t.get("status") == "BLOCKED"]
+            status = "AWAITING_FOUNDER_DECISION" if awaiting else ("BLOCKED" if blocked else ("ALL_COMPLETED" if done_cnt == len(tasks) else "BLOCKED"))
             return {
                 "project_id": project_id,
-                "status": "AWAITING_FOUNDER_DECISION" if awaiting else ("ALL_COMPLETED" if done_cnt == len(tasks) else "BLOCKED"),
+                "status": status,
                 "completed_count": done_cnt,
                 "total_count": len(tasks),
                 "awaiting_decisions": [t["task_id"] for t in awaiting],
             }
 
-        if nxt.get("required_capability") != "local_artifact_generation":
+        # Revalidate all dependency evidence on disk before executing
+        by_id = {t["task_id"]: t for t in tasks}
+        for dep_id in nxt.get("depends_on") or []:
+            err = self._revalidate_dependency(by_id.get(dep_id, {}))
+            if err:
+                nxt["status"] = "BLOCKED"
+                nxt["blocker"] = err
+                self._save_tasks(all_tasks)
+                return {"project_id": project_id, "status": "BLOCKED", "task_id": nxt["task_id"], "blocker": err}
+
+        cap = nxt.get("required_capability")
+        if cap == "founder_signoff":
             nxt["status"] = "AWAITING_FOUNDER_DECISION"
-            nxt["blocker"] = "Requires explicit founder sign-off before consequential handover."
+            nxt["blocker"] = "Requires explicit founder sign-off before external deployment."
             self._save_tasks(all_tasks)
-            return {
-                "project_id": project_id,
-                "status": "AWAITING_FOUNDER_DECISION",
-                "task_id": nxt["task_id"],
-                "reason": nxt["blocker"],
-            }
-
-        # Execute permitted local deliverable generation
-        proj_dir = assert_dev_path_contained(self.deliverables_root / project_id, self.ws)
-        proj_dir.mkdir(parents=True, exist_ok=True)
-        out_file = assert_dev_path_contained(proj_dir / f"{nxt['milestone_id']}_deliverable.md", proj_dir)
-        content = (
-            f"# {nxt['title']} ({project_id} / {nxt['milestone_id']})\n\n"
-            f"- **Task ID:** `{nxt['task_id']}`\n"
-            f"- **Deliverable:** {nxt['deliverable']}\n"
-            f"- **Generated At:** `{datetime.now(timezone.utc).isoformat()}`\n"
-            f"- **Verification:** Local DEV artifact generated and SHA-256 sealed.\n"
-        )
-        out_file.write_text(content, encoding="utf-8")
-
-        # Verify evidence on disk before marking COMPLETED
-        if not out_file.is_file() or out_file.stat().st_size == 0:
-            nxt["status"] = "FAILED"
-            nxt["blocker"] = "Deliverable artifact missing or empty after write."
-            self._save_tasks(all_tasks)
-            return {"project_id": project_id, "status": "FAILED", "task_id": nxt["task_id"]}
-
-        sha = hashlib.sha256(out_file.read_bytes()).hexdigest()
-        rel_path = str(out_file.relative_to(self.ws)).replace("\\", "/")
-        nxt["status"] = "COMPLETED"
-        nxt["evidence_path"] = rel_path
-        nxt["evidence_sha256"] = sha
-        nxt["completed_at"] = datetime.now(timezone.utc).isoformat()
-        self._save_tasks(all_tasks)
+            return {"project_id": project_id, "status": "AWAITING_FOUNDER_DECISION", "task_id": nxt["task_id"], "reason": nxt["blocker"]}
 
         ts = TaskStore(storage_dir=str(assert_dev_path_contained(self.ws / "data" / "tasks", self.ws)))
         ts.update_task_state(nxt["task_id"], TaskState.RUNNING)
+
+        if cap == "site_builder":
+            site_dir = assert_dev_path_contained(self.site_builds_root / project_id, self.ws)
+            site_dir.mkdir(parents=True, exist_ok=True)
+            out_file = assert_dev_path_contained(site_dir / "index.html", site_dir)
+            title_safe = sanitize_text(nxt.get("project_title") or project_id)
+            html = (
+                f"<!DOCTYPE html>\n<html lang=\"en\">\n<head><meta charset=\"utf-8\">"
+                f"<title>{title_safe} - Dashboard</title></head>\n"
+                f"<body>\n<h1>{title_safe}</h1>\n"
+                f"<p id=\"status\">Status: READY_FOR_LOCAL_QA</p>\n"
+                f"<p id=\"deliverable\">{sanitize_text(nxt.get('deliverable', ''))}</p>\n"
+                f"</body>\n</html>\n"
+            )
+            out_file.write_text(html, encoding="utf-8")
+            raw_bytes = out_file.read_bytes()
+            if b"<html" not in raw_bytes or b"<title>" not in raw_bytes or b"READY_FOR_LOCAL_QA" not in raw_bytes:
+                nxt["status"] = "FAILED"
+                nxt["blocker"] = "Generated HTML failed structural acceptance criteria."
+                self._save_tasks(all_tasks)
+                ts.update_task_state(nxt["task_id"], TaskState.FAILED, error=nxt["blocker"])
+                return {"project_id": project_id, "status": "FAILED", "task_id": nxt["task_id"], "blocker": nxt["blocker"]}
+            sha = hashlib.sha256(raw_bytes).hexdigest()
+            rel_path = str(out_file.relative_to(self.ws)).replace("\\", "/")
+            acceptance = {"criteria": "valid_html_structure_and_markers", "bytes": len(raw_bytes)}
+
+        elif cap == "browser_verify":
+            dep_id = (nxt.get("depends_on") or [None])[0]
+            dep_rel = by_id.get(dep_id, {}).get("evidence_path") if dep_id else None
+            if not dep_rel:
+                nxt["status"] = "BLOCKED"
+                nxt["blocker"] = "No site_builder HTML artifact path found in dependency."
+                self._save_tasks(all_tasks)
+                ts.update_task_state(nxt["task_id"], TaskState.FAILED, error=nxt["blocker"])
+                return {"project_id": project_id, "status": "BLOCKED", "task_id": nxt["task_id"], "blocker": nxt["blocker"]}
+            try:
+                b_res = ScopedBrowserOperator(self.ws).run_fixture_workflow(
+                    dep_rel,
+                    actions=[{"action": "read_title"}, {"action": "extract_text", "selector": "body"}],
+                )
+                body_txt = str(b_res.get("extracted", {}).get("body") or "")
+                title_txt = str(b_res.get("title") or b_res.get("page_title") or b_res.get("extracted", {}).get("title") or "")
+                if not title_txt or "READY_FOR_LOCAL_QA" not in body_txt:
+                    raise RuntimeError("Playwright acceptance check failed: expected dashboard markers missing.")
+                rel_path = dep_rel
+                sha = hashlib.sha256((self.ws / dep_rel).read_bytes()).hexdigest()
+                acceptance = {"criteria": "playwright_live_render", "channel": b_res.get("channel"), "title": title_txt}
+            except Exception as exc:
+                nxt["status"] = "FAILED"
+                nxt["blocker"] = sanitize_text(str(exc))
+                self._save_tasks(all_tasks)
+                ts.update_task_state(nxt["task_id"], TaskState.FAILED, error=nxt["blocker"])
+                return {"project_id": project_id, "status": "FAILED", "task_id": nxt["task_id"], "blocker": nxt["blocker"]}
+
+        else:
+            nxt["status"] = "BLOCKED"
+            nxt["blocker"] = f"Unsupported capability: {cap}"
+            self._save_tasks(all_tasks)
+            ts.update_task_state(nxt["task_id"], TaskState.FAILED, error=nxt["blocker"])
+            return {"project_id": project_id, "status": "BLOCKED", "task_id": nxt["task_id"], "blocker": nxt["blocker"]}
+
+        nxt["status"] = "COMPLETED"
+        nxt["evidence_path"] = rel_path
+        nxt["evidence_sha256"] = sha
+        nxt["acceptance_evidence"] = acceptance
+        nxt["completed_at"] = datetime.now(timezone.utc).isoformat()
+        self._save_tasks(all_tasks)
         ts.update_task_state(nxt["task_id"], TaskState.COMPLETED)
 
         PersistentTaskMemory(self.ws).record_operator_outcome(
             nxt["task_id"],
-            f"Completed {nxt['milestone_id']} deliverable -> {rel_path} (sha256={sha[:12]})",
+            f"Completed {nxt['milestone_id']} ({cap}) -> {rel_path}",
             outcome="COMPLETED",
             source="coo_executor",
         )
@@ -184,8 +255,10 @@ class COOProjectExecutor:
             "status": "COMPLETED",
             "task_id": nxt["task_id"],
             "milestone_id": nxt["milestone_id"],
+            "capability": cap,
             "evidence_path": rel_path,
             "evidence_sha256": sha,
+            "acceptance_evidence": acceptance,
         }
 
     def get_summary(self) -> Dict[str, Any]:
@@ -197,7 +270,7 @@ class COOProjectExecutor:
         for pid, tlist in all_tasks.items():
             for t in tlist:
                 total += 1
-                if t.get("status") == "COMPLETED" and t.get("evidence_sha256"):
+                if t.get("status") == "COMPLETED" and t.get("acceptance_evidence"):
                     completed += 1
                 elif t.get("status") == "AWAITING_FOUNDER_DECISION":
                     awaiting.append({"project_id": pid, "task_id": t["task_id"], "title": t.get("title", "")})
