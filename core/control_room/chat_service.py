@@ -220,6 +220,15 @@ class MiloChatService:
                 "source_states": report["source_states"], "counts": report["counts"],
             }
 
+        # Read-only / preview-first AI CEO business workflow planner.
+        m_ceo = re.match(
+            r"^\s*(?:plan\s+business\s+idea|ceo\s+plan|draft\s+client\s+proposal)[:\s]+(.+)$",
+            cleaned,
+            re.IGNORECASE,
+        )
+        if m_ceo:
+            return self._execute_ceo_business_workflow(m_ceo.group(1).strip(), confirm_save=confirm_goal_submit)
+
         # Read-only integrated daily priorities and reminders (UDEV3 + Q3 Hinglish/English paraphrases).
         # Match the whole request so other operator and mutation intents remain unchanged.
         if re.fullmatch(
@@ -1747,6 +1756,62 @@ class MiloChatService:
             "deterministic_task_organizer",
             0,
             plan,
+        )
+
+    def _execute_ceo_business_workflow(
+        self, requirement_text: str, *, confirm_save: bool = False
+    ) -> tuple[str, str, int, Dict[str, Any]]:
+        """Convert a business idea or client requirement into a structured CEO plan (0 tokens)."""
+        from ..business.ceo_planner import plan_ceo_business_workflow
+
+        try:
+            res = plan_ceo_business_workflow(self.ws, requirement_text, confirm_save=confirm_save)
+        except PermissionError as exc:
+            return f"Blocked: {sanitize_text(str(exc))}", "safety_refusal", 0, {"persisted": False}
+        except ValueError as exc:
+            return f"Clarification needed: {sanitize_text(str(exc))}", "deterministic_ceo_input_required", 0, {"persisted": False}
+
+        if confirm_save and res.get("persisted"):
+            try:
+                from ..context.task_memory import PersistentTaskMemory
+
+                PersistentTaskMemory(self.ws).record_operator_outcome(
+                    res["proposal_id"],
+                    f"CEO plan & draft quotation for {res['client_company']} (${res['quotation']['total_contract_value_usd']:,.2f} est.)",
+                    outcome="DRAFTED",
+                    source="ceo_workflow",
+                )
+            except Exception:
+                pass
+
+        lines = [
+            f"**AI CEO Business Plan (`{res['proposal_id']}`, `{res['approval_status']}`, persisted=`{res['persisted']}`)**",
+            "",
+            "**Verified Facts:**",
+            *[f"- {x}" for x in res["verified_facts"]],
+            "",
+            "**Estimates (Not Verified Revenue):**",
+            *[f"- {x}" for x in res["estimates"]],
+            "",
+            "**Assumptions:**",
+            *[f"- {x}" for x in res["assumptions"]],
+            "",
+            "**Missing Information:**",
+            *([f"- {x}" for x in res["missing_info"]] or ["- None."]),
+            "",
+            "**Execution Plan & Deliverables:**",
+            *[f"- {x}" for x in res["execution_plan"]],
+            *[f"- {x}" for x in res["deliverables"]],
+            "",
+            "**Identified Risks & Next Steps:**",
+            *[f"- Risk: {x}" for x in res["risks"]],
+            *[f"- Next: {x}" for x in res["next_steps"]],
+        ]
+        return (
+            "\n".join(lines),
+            "deterministic_ceo_business_plan" if confirm_save else "deterministic_ceo_business_preview",
+            0,
+            res,
         )
 
     def _execute_integrated_digest(self) -> tuple[str, str, int, Dict[str, Any]]:
