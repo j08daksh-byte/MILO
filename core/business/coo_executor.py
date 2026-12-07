@@ -142,14 +142,19 @@ class COOProjectExecutor:
         tasks = self._load_tasks().get(project_id, [])
         if len(tasks) != len(steps):
             return f"Task count mismatch: queued={len(tasks)} vs authorized={len(steps)}."
+        prev_tid: Optional[str] = None
         for idx, (task, step) in enumerate(zip(tasks, steps), start=1):
+            expected_deps = [prev_tid] if prev_tid else []
             if (
                 task.get("milestone_id") != step.get("milestone_id")
                 or task.get("title") != step.get("title")
                 or task.get("deliverable") != step.get("deliverable")
                 or task.get("required_capability") != step.get("capability")
+                or int(task.get("priority") or 0) != idx
+                or list(task.get("depends_on") or []) != expected_deps
             ):
                 return f"Task mismatch at step {idx} ({task.get('task_id')})."
+            prev_tid = task.get("task_id")
         return None
 
     def select_next_eligible_task(self, project_id: str) -> Optional[Dict[str, Any]]:

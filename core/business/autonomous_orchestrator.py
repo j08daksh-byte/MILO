@@ -80,6 +80,9 @@ def _validate_auth_record(ckpt: Any) -> Optional[str]:
         datetime.fromisoformat(exp_raw).astimezone(timezone.utc)
     except Exception:
         return "Malformed expires_at timestamp."
+    if ckpt.get("plan_source") == "model_generated_validated":
+        if not isinstance(ckpt.get("action_plan"), dict) or not ckpt.get("action_plan_sha256"):
+            return "Model-generated workflow missing bound action_plan or hash."
     if ckpt.get("action_plan") is not None or ckpt.get("action_plan_sha256"):
         ap = ckpt.get("action_plan")
         expected_sha = ckpt.get("action_plan_sha256")
@@ -88,6 +91,15 @@ def _validate_auth_record(ckpt: Any) -> Optional[str]:
         actual_sha = hashlib.sha256(json.dumps(ap["steps"], sort_keys=True).encode("utf-8")).hexdigest()
         if actual_sha != expected_sha:
             return "Action plan authorization hash mismatch."
+        allow_unsup = any(s.get("capability") == "unsupported_capability" for s in ap["steps"] if isinstance(s, dict))
+        try:
+            validate_structured_action_plan(
+                ap,
+                allow_unsupported_for_gate=allow_unsup,
+                require_founder_boundary=(ckpt.get("plan_source") == "model_generated_validated"),
+            )
+        except ValueError as exc:
+            return f"Invalid bound action plan: {exc}"
     return None
 
 
@@ -169,7 +181,10 @@ def enqueue_authorized_business_workflow(
     pid = plan["project_id"]
     ckpt_p = _checkpoint_path(ws, pid)
     if ckpt_p.exists():
-        return json.loads(ckpt_p.read_text(encoding="utf-8"))
+        existing = json.loads(ckpt_p.read_text(encoding="utf-8"))
+        if validated_plan is not None and existing.get("action_plan_sha256") != validated_plan["plan_sha256"]:
+            raise ValueError(f"Existing workflow '{pid}' has a different authorized action_plan_sha256.")
+        return existing
 
     if validated_plan is not None:
         cm = ClientProjectManager(ws)
@@ -188,7 +203,12 @@ def enqueue_authorized_business_workflow(
             cm.save()
         capability_overrides = {step["milestone_id"]: step["capability"] for step in validated_plan["steps"]}
 
-    COOProjectExecutor(ws).convert_milestones_to_tasks(pid, capability_overrides=capability_overrides)
+    ex = COOProjectExecutor(ws)
+    ex.convert_milestones_to_tasks(pid, capability_overrides=capability_overrides)
+    if validated_plan is not None:
+        mismatch_err = ex.verify_tasks_match_action_plan(pid, validated_plan)
+        if mismatch_err:
+            raise ValueError(f"Queued tasks do not match authorized structured action plan: {mismatch_err}")
     now = datetime.now(timezone.utc)
     ckpt: Dict[str, Any] = {
         "project_id": pid,

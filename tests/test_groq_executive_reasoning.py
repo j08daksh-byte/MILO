@@ -626,3 +626,25 @@ def test_reconciliation_plan_hash_binding_founder_boundary_and_chat_workflow(tmp
     tick_authorized_business_workflows(tmp_path, max_steps_per_tick=5, target_project_id=manual_ckpt["project_id"])
     manual_sum = (tmp_path / "data" / "business" / "autonomous_workflows" / f"{manual_ckpt['project_id']}_summary.md").read_text(encoding="utf-8")
     assert "Plan Source:** `manual_or_deterministic` (`autonomous_intelligence_verified=False`)" in manual_sum
+
+    # 6. Dependency-order tampering & model provenance without bound plan both fail closed
+    tasks_data = json.loads(tasks_file.read_text(encoding="utf-8"))
+    tasks_data[manual_ckpt["project_id"]][1]["depends_on"] = []
+    tasks_file.write_text(json.dumps(tasks_data), encoding="utf-8")
+    from core.business.coo_executor import COOProjectExecutor
+
+    dep_err = COOProjectExecutor(tmp_path).verify_tasks_match_action_plan(
+        manual_ckpt["project_id"],
+        manual_ckpt["action_plan"],
+    )
+    assert dep_err and "Task mismatch at step 2" in dep_err
+
+    from core.business.autonomous_orchestrator import _validate_auth_record
+
+    bad_prov_err = _validate_auth_record({
+        "authorized": True,
+        "max_steps": 3,
+        "expires_at": "2099-01-01T00:00:00+00:00",
+        "plan_source": "model_generated_validated",
+    })
+    assert bad_prov_err and "missing bound action_plan" in bad_prov_err
