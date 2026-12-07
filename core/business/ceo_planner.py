@@ -215,3 +215,33 @@ def plan_ceo_business_workflow(
         "risks": risks,
         "next_steps": next_steps,
     }
+
+
+def evaluate_opportunity_with_council(
+    workspace_root: Path,
+    requirement_text: str,
+    *,
+    confirm_save: bool = False,
+    complex_decision: bool = False,
+    founder_authorized: bool = False,
+    payload_classification: str = "synthetic_non_sensitive",
+    transport: Optional[Any] = None,
+    environ: Optional[Dict[str, str]] = None,
+) -> Dict[str, Any]:
+    """Run deterministic CEO planning and selectively invoke Groq executive reasoning for complex decisions."""
+    from ..council.intelligence_council import IntelligenceCouncilCoordinator
+
+    ws = Path(workspace_root).resolve()
+    base = plan_ceo_business_workflow(ws, requirement_text, confirm_save=confirm_save)
+    council = IntelligenceCouncilCoordinator(workspace_root=ws)
+    model_res = council.run_executive_opportunity_reasoning(
+        objective_id=base["proposal_id"],
+        sanitized_summary=sanitize_text(requirement_text),
+        complex_decision=complex_decision,
+        founder_authorized=founder_authorized,
+        payload_classification=payload_classification,
+        transport=transport,
+        environ=environ,
+    )
+    base["model_reasoning"] = model_res
+    return base

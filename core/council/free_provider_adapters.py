@@ -1042,6 +1042,8 @@ class QuotaAwareIndependentReviewer:
             return False, "ZDR and no-training controls must be enabled."
         if not ctrl.get("no_automatic_paid_fallback") or not ctrl.get("no_subscription_upgrade"):
             return False, "No automatic paid fallback and no subscription upgrade must be enforced."
+        if ctrl.get("no_billing_method_attached") and not ctrl.get("payment_method_verified_absent"):
+            return False, "Payment method absence is required by policy but unverified."
 
         required_evid = (
             "free_plan_verified",

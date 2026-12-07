@@ -271,3 +271,28 @@ class AutonomousIntelligenceCoordinator:
 
         else:
             return {"status": "executed", "capability": cap}
+
+    def evaluate_executive_opportunity(
+        self,
+        requirement_text: str,
+        *,
+        confirm_save: bool = False,
+        complex_decision: bool = False,
+        founder_authorized: bool = False,
+        payload_classification: str = "synthetic_non_sensitive",
+        transport: Optional[Any] = None,
+        environ: Optional[Dict[str, str]] = None,
+    ) -> Dict[str, Any]:
+        """Connect executive opportunity evaluation to selective Groq GPT-OSS-120B reasoning."""
+        from ..business.ceo_planner import evaluate_opportunity_with_council
+
+        return evaluate_opportunity_with_council(
+            self.workspace_root,
+            requirement_text,
+            confirm_save=confirm_save,
+            complex_decision=complex_decision,
+            founder_authorized=founder_authorized,
+            payload_classification=payload_classification,
+            transport=transport,
+            environ=environ,
+        )

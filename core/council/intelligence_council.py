@@ -696,3 +696,125 @@ class IntelligenceCouncilCoordinator:
                 "error": str(exc),
                 "cost_usd": 0.0,
             }
+
+    def run_executive_opportunity_reasoning(
+        self,
+        *,
+        objective_id: str,
+        sanitized_summary: str,
+        complex_decision: bool = False,
+        founder_authorized: bool = False,
+        payload_classification: str = "synthetic_non_sensitive",
+        transport: Optional[Any] = None,
+        environ: Optional[Dict[str, str]] = None,
+    ) -> Dict[str, Any]:
+        """Selective, privacy-safe, reservation-backed Groq GPT-OSS-120B executive reasoning."""
+        from ..security.local_credential_store import detect_secret_in_text
+        from .free_provider_adapters import (
+            AdapterRequest,
+            BillingVerificationError,
+            ChatMessage,
+            GroqFreeAdapter,
+            ProviderAdapterError,
+            ProviderRequestError,
+            QuotaAwareIndependentReviewer,
+            ReviewQuotaState,
+        )
+
+        if not complex_decision:
+            return {"objective_id": objective_id, "status": "SKIPPED_ROUTINE_DETERMINISTIC", "model": None, "cost_usd": 0.0}
+        if payload_classification not in ("synthetic_non_sensitive", "sanitized_architecture_summary"):
+            return {"objective_id": objective_id, "status": "BLOCKED_PRIVACY_CLASSIFICATION", "model": None, "cost_usd": 0.0}
+        if detect_secret_in_text(sanitized_summary):
+            return {"objective_id": objective_id, "status": "BLOCKED_SECRET_DETECTED", "model": None, "cost_usd": 0.0}
+        if not founder_authorized:
+            return {"objective_id": objective_id, "status": "BLOCKED_FOUNDER_AUTHORIZATION", "model": None, "cost_usd": 0.0}
+
+        ws_root = Path(getattr(self, "workspace_root", None) or getattr(self, "ws", None) or ACTIVE_WORKSPACE_ROOT)
+        policy_path = ws_root / "config" / "groq_free_tier_policy.json"
+        quota_path = ws_root / "data" / "council" / "groq_quota_state.json"
+        res_path = ws_root / "data" / "council" / "groq_usage_reservations.json"
+        res_path.parent.mkdir(parents=True, exist_ok=True)
+
+        reservations: Dict[str, Any] = {}
+        if res_path.exists():
+            try:
+                loaded = json.loads(res_path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    reservations = loaded
+            except Exception:
+                reservations = {}
+        if reservations.get(objective_id, {}).get("status") == "UNCERTAIN_SPEND_HELD":
+            return {"objective_id": objective_id, "status": "BLOCKED_UNCERTAIN_HOLD_EXISTS", "model": None, "cost_usd": 0.0}
+
+        adapter = GroqFreeAdapter(
+            GroqFreeAdapter.default_config(default_model="openai/gpt-oss-120b"),
+            transport=transport,
+            environ=environ,
+        )
+        reviewer = QuotaAwareIndependentReviewer(
+            adapter,
+            quota_state=ReviewQuotaState(state_path=quota_path),
+            billing_verified=False,
+            policy_path=policy_path,
+            max_retries=0,
+        )
+        if not reviewer.billing_verified:
+            return {
+                "objective_id": objective_id,
+                "status": "BLOCKED_BILLING_VERIFICATION",
+                "model": None,
+                "cost_usd": 0.0,
+                "error": reviewer.billing_block_reason,
+            }
+
+        reservations[objective_id] = {
+            "status": "RESERVED",
+            "model": "openai/gpt-oss-120b",
+            "reserved_at": datetime.now(timezone.utc).isoformat(),
+        }
+        res_path.write_text(json.dumps(reservations, indent=2), encoding="utf-8")
+
+        try:
+            req = AdapterRequest(
+                messages=[
+                    ChatMessage(role="system", content="You are MILO's executive council. Compare alternatives, challenge assumptions, identify risks, and give a concise recommendation."),
+                    ChatMessage(role="user", content=sanitized_summary),
+                ],
+                model="openai/gpt-oss-120b",
+                max_tokens=500,
+                temperature=0.2,
+                estimated_cost_usd=0.0,
+            )
+            resp = adapter.invoke(req)
+            reservations.pop(objective_id, None)
+            res_path.write_text(json.dumps(reservations, indent=2), encoding="utf-8")
+            return {
+                "objective_id": objective_id,
+                "status": "COMPLETED",
+                "model": resp.model,
+                "total_tokens": resp.total_tokens,
+                "cost_usd": resp.cost_usd,
+                "reasoning": resp.content,
+            }
+        except (TimeoutError, ProviderRequestError) as exc:
+            reservations[objective_id]["status"] = "UNCERTAIN_SPEND_HELD"
+            reservations[objective_id]["error"] = str(exc)
+            res_path.write_text(json.dumps(reservations, indent=2), encoding="utf-8")
+            return {
+                "objective_id": objective_id,
+                "status": "UNCERTAIN_SPEND_HELD",
+                "model": "openai/gpt-oss-120b",
+                "cost_usd": 0.0,
+                "error": str(exc),
+            }
+        except (BillingVerificationError, ProviderAdapterError) as exc:
+            reservations.pop(objective_id, None)
+            res_path.write_text(json.dumps(reservations, indent=2), encoding="utf-8")
+            return {
+                "objective_id": objective_id,
+                "status": "BLOCKED_PROVIDER",
+                "model": None,
+                "cost_usd": 0.0,
+                "error": str(exc),
+            }
