@@ -220,18 +220,25 @@ class MiloChatService:
                 "source_states": report["source_states"], "counts": report["counts"],
             }
 
-        # Bounded autonomous business execution workflow (CEO -> COO -> Playwright -> Founder Review)
+        # Bounded autonomous business execution workflow -> enqueue for persistent supervisor when founder-approved
         m_auto = re.match(r"^\s*autonomous\s+business\s+workflow[:\s]+(.+)$", cleaned, re.IGNORECASE)
         if m_auto:
-            from ..business.autonomous_orchestrator import run_autonomous_business_workflow
+            from ..business.autonomous_orchestrator import enqueue_authorized_business_workflow
 
-            try:
-                res = run_autonomous_business_workflow(self.ws, m_auto.group(1).strip())
+            if not confirm_goal_submit:
                 return (
-                    f"**Autonomous Business Workflow (`{res['project_id']}`):** `{res['status']}` (`{res['stage']}`)",
-                    "deterministic_autonomous_business",
+                    "Founder confirmation required (`confirm_goal_submit=True`) to enqueue autonomous business workflow.",
+                    "deterministic_ceo_input_required",
                     0,
-                    res,
+                    {"queued": False, "confirmation_required": True},
+                )
+            try:
+                ckpt = enqueue_authorized_business_workflow(self.ws, m_auto.group(1).strip())
+                return (
+                    f"**Autonomous Business Workflow Queued (`{ckpt['project_id']}`):** `{ckpt['status']}` (resident supervisor will execute).",
+                    "deterministic_autonomous_business_queued",
+                    0,
+                    ckpt,
                 )
             except PermissionError as exc:
                 return f"Blocked: {sanitize_text(str(exc))}", "safety_refusal", 0, {"status": "BLOCKED"}

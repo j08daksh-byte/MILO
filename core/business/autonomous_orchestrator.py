@@ -18,9 +18,9 @@ from __future__ import annotations
 import json
 import os
 import tempfile
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 from ..paths import assert_dev_path_contained
 from ..self_dev.gate import cross_process_file_lock
@@ -29,7 +29,7 @@ from .coo_executor import COOProjectExecutor
 from .executive_snapshot import build_executive_snapshot
 
 TERMINAL_WORKFLOW_STATUSES = frozenset(
-    {"AWAITING_FOUNDER_DECISION", "BLOCKED", "FAILED", "ALL_COMPLETED", "NO_TASKS"}
+    {"AWAITING_FOUNDER_DECISION", "BLOCKED", "FAILED", "ALL_COMPLETED", "NO_TASKS", "CANCELLED"}
 )
 
 
@@ -69,6 +69,7 @@ def enqueue_authorized_business_workflow(
     requirement_text: str,
     *,
     max_steps: int = 10,
+    ttl_seconds: int = 7200,
 ) -> Dict[str, Any]:
     """Plan, convert milestones, and atomically enqueue an authorized business workflow."""
     ws = Path(workspace_root).resolve()
@@ -79,18 +80,35 @@ def enqueue_authorized_business_workflow(
         return json.loads(ckpt_p.read_text(encoding="utf-8"))
 
     COOProjectExecutor(ws).convert_milestones_to_tasks(pid)
+    now = datetime.now(timezone.utc)
     ckpt: Dict[str, Any] = {
         "project_id": pid,
         "proposal_id": plan["proposal_id"],
         "authorized": True,
+        "cancelled": False,
+        "expires_at": (now + timedelta(seconds=int(ttl_seconds))).isoformat(),
         "max_steps": int(max_steps),
         "steps_executed_count": 0,
         "owner_pid": None,
         "stage": "EXECUTION",
         "steps_executed": [],
         "status": "QUEUED",
-        "started_at": datetime.now(timezone.utc).isoformat(),
+        "started_at": now.isoformat(),
     }
+    _save_checkpoint(ws, ckpt)
+    return ckpt
+
+
+def cancel_autonomous_business_workflow(workspace_root: Path, project_id: str) -> Dict[str, Any]:
+    """Cancel a queued or running workflow so it cannot resume."""
+    ws = Path(workspace_root).resolve()
+    ckpt_p = _checkpoint_path(ws, project_id)
+    if not ckpt_p.exists():
+        raise ValueError(f"No autonomous workflow checkpoint found for '{project_id}'.")
+    ckpt = json.loads(ckpt_p.read_text(encoding="utf-8"))
+    ckpt["cancelled"] = True
+    ckpt["status"] = "CANCELLED"
+    ckpt["stage"] = "CANCELLED"
     _save_checkpoint(ws, ckpt)
     return ckpt
 
@@ -99,6 +117,7 @@ def tick_authorized_business_workflows(
     workspace_root: Path,
     *,
     max_steps_per_tick: int = 1,
+    target_project_id: Optional[str] = None,
 ) -> List[Dict[str, Any]]:
     """Single-owner supervisor tick: advance non-terminal authorized workflows by <= max_steps_per_tick."""
     ws = Path(workspace_root).resolve()
@@ -108,15 +127,25 @@ def tick_authorized_business_workflows(
 
     lock_path = assert_dev_path_contained(wf_dir / ".supervisor.lock", ws)
     outcomes: List[Dict[str, Any]] = []
+    now_utc = datetime.now(timezone.utc)
     with cross_process_file_lock(lock_path):
         for cf in sorted(wf_dir.glob("*.json")):
+            if target_project_id and cf.stem != target_project_id:
+                continue
             try:
                 ckpt = json.loads(cf.read_text(encoding="utf-8"))
             except Exception:
                 continue
-            if not isinstance(ckpt, dict) or not ckpt.get("authorized"):
+            if not isinstance(ckpt, dict) or not ckpt.get("authorized") or ckpt.get("cancelled"):
                 continue
             if ckpt.get("status") in TERMINAL_WORKFLOW_STATUSES:
+                continue
+            exp_raw = ckpt.get("expires_at")
+            if exp_raw and now_utc >= datetime.fromisoformat(str(exp_raw)).astimezone(timezone.utc):
+                ckpt["status"] = "BLOCKED"
+                ckpt["stage"] = "EXPIRED"
+                _save_checkpoint(ws, ckpt)
+                outcomes.append({"project_id": cf.stem, "status": "BLOCKED", "reason": "expired"})
                 continue
 
             pid = str(ckpt.get("project_id") or cf.stem)
@@ -172,7 +201,7 @@ def resume_autonomous_business_workflow(
         raise ValueError(f"No autonomous workflow checkpoint found for '{project_id}'.")
     ckpt = json.loads(ckpt_p.read_text(encoding="utf-8"))
     if ckpt.get("status") not in TERMINAL_WORKFLOW_STATUSES:
-        tick_authorized_business_workflows(ws, max_steps_per_tick=max_steps)
+        tick_authorized_business_workflows(ws, max_steps_per_tick=max_steps, target_project_id=project_id)
         ckpt = json.loads(ckpt_p.read_text(encoding="utf-8"))
 
     snap = build_executive_snapshot(ws)
