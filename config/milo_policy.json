@@ -2,6 +2,7 @@
   "$schema": "http://json-schema.org/draft-07/schema#",
   "version": "1.0.0",
   "policy_name": "MILO_OPERATIONAL_POLICY",
+  "personal_timezone": "Asia/Kolkata",
   "workspace": {
     "workspace_root": "E:\\MILO\\dev_workspaces\\dev_M2_6",
     "allowed_roots": [

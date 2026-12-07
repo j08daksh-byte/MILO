@@ -208,31 +208,48 @@ class MiloChatService:
                 {"supported": False},
             )
 
-        # Read-only integrated daily priorities and reminders (UDEV3).
+        # Read-only integrated daily priorities and reminders (UDEV3 + Q3 Hinglish/English paraphrases).
         # Match the whole request so other operator and mutation intents remain unchanged.
         if re.fullmatch(
             r"(?:(?:show|give|list)(?:\s+me)?(?:\s+(?:my|the))?\s+"
             r"(?:integrated\s+briefing\s+digest|(?:daily\s+)?priorities\s+and\s+reminders)"
             r"|what\s+are\s+my\s+(?:daily\s+)?priorities\s+and\s+reminders"
+            r"|aaj\s+(?:ke|ki)\s+(?:priorities\s+aur\s+reminders|briefing)(?:\s+(?:dikhao|batao))?"
+            r"|mere\s+(?:tasks|priorities)\s+aur\s+reminders\s+(?:dikhao|batao)"
+            r"|daily\s+digest\s+(?:dikhao|batao)"
             r"|/digest)[.?!]*",
             lower,
         ):
             return self._execute_integrated_digest()
 
-        # Explicit, local personal workflows. Do not fall through to venture execution
-        # when a reminder's time is ambiguous or invalid.
-        if re.match(r"^remind me to(?:\s|$)", lower):
+        # Explicit, local personal workflows (English + Hinglish). Do not fall through to venture execution
+        # when a reminder's time, date, or requested action is ambiguous or invalid.
+        if re.match(r"^(?:remind me to|yaad dilana|mujhe\b.*\byaad\s+dil(?:a|ana|a\s+dena)|.+\bka\s+reminder\b)(?:\s|$)", lower):
             return self._execute_timed_reminder(cleaned)
-        m_due_task = re.fullmatch(r"add personal task[:\s]+(.+)\s+due\s+(.+)", cleaned, re.IGNORECASE)
+        m_due_task = re.fullmatch(
+            r"(?:add\s+personal\s+task|personal\s+task\s+add\s+karo|naya\s+personal\s+task)[:\s]+(.+?)\s+(?:due|tak)\s+(.+)",
+            cleaned,
+            re.IGNORECASE,
+        )
         if m_due_task:
             return self._execute_dated_personal_task(m_due_task.group(1), m_due_task.group(2))
         m_task_status = re.fullmatch(
-            r"(complete|reopen)\s+personal\s+task\s+([A-Za-z0-9_-]{1,100})[.!]?",
+            r"(?:(complete|reopen)\s+personal\s+task\s+([A-Za-z0-9_-]{1,100})"
+            r"|personal\s+task\s+([A-Za-z0-9_-]{1,100})\s+(complete|reopen)\s+karo)[.!]?",
             cleaned,
             re.IGNORECASE,
         )
         if m_task_status:
-            return self._execute_personal_task_status(m_task_status.group(1).lower(), m_task_status.group(2))
+            action = (m_task_status.group(1) or m_task_status.group(4)).lower()
+            oid = m_task_status.group(2) or m_task_status.group(3)
+            return self._execute_personal_task_status(action, oid)
+        if re.fullmatch(r"(?:complete|reopen)\s+personal\s+task[.?!]*", lower):
+            return (
+                "Clarification needed: specify which personal task ID to update, e.g. `complete personal task TASK-123`.",
+                "deterministic_personal_input_required",
+                0,
+                {"updated": False, "clarification_required": True},
+            )
 
         # 1a. Multi-step consolidated operator workflow: discover -> analyze -> create local output
         pipe_intent = self._parse_operator_pipeline_intent(cleaned)
@@ -264,13 +281,17 @@ class MiloChatService:
         if m_uia:
             return self._execute_scoped_notepad_uia(m_uia.group(1).strip("`\"'."))
 
-        # 1f. Personal task organizer intent (Q8 + UDEV2 paraphrase)
+        # 1f. Personal task organizer intent (Q8 + UDEV2/Q3 paraphrase)
         if re.search(
-            r"\b(?:(?:prioritize|show|list)\s+(?:my\s+)?personal\s+tasks|what\s+are\s+my\s+top\s+priorities|show\s+my\s+priorities)\b",
+            r"\b(?:(?:prioritize|show|list)\s+(?:my\s+)?personal\s+tasks|what\s+are\s+my\s+top\s+priorities|show\s+my\s+priorities|mere\s+personal\s+tasks\s+(?:dikhao|batao))\b",
             lower,
         ):
             return self._execute_personal_task_plan()
-        m_add_task = re.match(r"^\s*add\s+personal\s+task[:\s]+(.+)$", cleaned, re.IGNORECASE)
+        m_add_task = re.match(
+            r"^\s*(?:add\s+personal\s+task|personal\s+task\s+add\s+karo|naya\s+personal\s+task)[:\s]+(.+)$",
+            cleaned,
+            re.IGNORECASE,
+        )
         if m_add_task:
             return self._execute_add_personal_task(m_add_task.group(1).strip())
 
@@ -1631,6 +1652,106 @@ class MiloChatService:
             raise ValueError("Use an ISO date and time with timezone, e.g. 2026-12-08T09:00+05:30.")
         return datetime.fromisoformat(value.replace("Z", "+00:00")).astimezone(timezone.utc)
 
+    def _get_configured_timezone(self) -> Optional[Any]:
+        """Load explicitly configured personal timezone from config/milo_policy.json."""
+        from datetime import timedelta
+        from zoneinfo import ZoneInfo
+
+        cfg_path = self.ws / "config" / "milo_policy.json"
+        if not cfg_path.exists():
+            return None
+        try:
+            cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+        except Exception:
+            return None
+        tz_val = str(cfg.get("personal_timezone") or cfg.get("timezone") or "").strip()
+        if not tz_val:
+            return None
+        m_off = re.fullmatch(r"([+-])(\d{2}):(\d{2})", tz_val)
+        if m_off:
+            sign = 1 if m_off.group(1) == "+" else -1
+            return timezone(sign * timedelta(hours=int(m_off.group(2)), minutes=int(m_off.group(3))))
+        try:
+            return ZoneInfo(tz_val)
+        except Exception:
+            return None
+
+    def _parse_natural_deadline(self, value: str, *, now: Optional[datetime] = None) -> datetime:
+        """Parse explicit ISO deadline OR relative English/Hinglish date with explicit time in configured timezone."""
+        from datetime import date, time as dt_time, timedelta
+
+        raw = value.strip()
+        try:
+            return self._parse_explicit_deadline(raw)
+        except ValueError:
+            pass
+
+        tz = self._get_configured_timezone()
+        if tz is None:
+            raise ValueError("No configured personal_timezone; provide an ISO timestamp with timezone.")
+
+        now_local = (now or datetime.now(timezone.utc)).astimezone(tz)
+        low = re.sub(r"\s+", " ", raw.lower()).strip()
+
+        # 1. Resolve date token
+        target_date: Optional[date] = None
+        rest = low
+        for tok, delta_days in (
+            ("day after tomorrow", 2),
+            ("parso", 2),
+            ("tomorrow", 1),
+            ("kal", 1),
+            ("today", 0),
+            ("aaj", 0),
+        ):
+            m_d = re.match(rf"^(?:{re.escape(tok)})\b(.*)$", low)
+            if m_d:
+                target_date = now_local.date() + timedelta(days=delta_days)
+                rest = m_d.group(1).strip()
+                break
+        if target_date is None:
+            m_iso_d = re.match(r"^(\d{4}-\d{2}-\d{2})\b(.*)$", low)
+            if m_iso_d:
+                target_date = date.fromisoformat(m_iso_d.group(1))
+                rest = m_iso_d.group(2).strip()
+        if target_date is None:
+            raise ValueError("Missing or ambiguous date (use today/aaj, tomorrow/kal, parso, or YYYY-MM-DD).")
+
+        # 2. Strip optional prepositions around time
+        rest = re.sub(r"^(?:at|ko|par|pe)\s+", "", rest).strip()
+        if not rest:
+            raise ValueError("Missing explicit time; clarify e.g. 'tomorrow 09:00' or 'kal subah 9 baje'.")
+
+        # 3. Parse explicit time with unambiguous period
+        period: Optional[str] = None
+        if re.search(r"\b(?:subah|morning)\b", rest):
+            period = "am"
+        elif re.search(r"\b(?:dopahar|afternoon|shaam|evening|raat|night)\b", rest):
+            period = "pm"
+        rest_clean = re.sub(r"\b(?:subah|morning|dopahar|afternoon|shaam|evening|raat|night|baje)\b", "", rest).strip()
+        m_t = re.fullmatch(r"(\d{1,2})(?::(\d{2}))?\s*(am|pm)?", rest_clean)
+        if not m_t:
+            raise ValueError("Ambiguous time format.")
+        hour = int(m_t.group(1))
+        minute = int(m_t.group(2) or 0)
+        ampm = m_t.group(3) or period
+        if minute > 59 or hour > 23:
+            raise ValueError("Invalid hour/minute.")
+
+        if ampm is None:
+            # 24h explicit HH:MM with minute or hour >= 13 is unambiguous; bare '9' or '9:00' without am/pm is ambiguous
+            if m_t.group(2) is None or (1 <= hour <= 12):
+                raise ValueError("Ambiguous AM/PM; specify am/pm, subah/shaam, or 24-hour HH:MM >= 13:00.")
+        else:
+            if hour < 1 or hour > 12:
+                raise ValueError("12-hour clock hour must be 1–12.")
+            if ampm == "am":
+                hour = 0 if hour == 12 else hour
+            else:
+                hour = 12 if hour == 12 else hour + 12
+
+        return datetime.combine(target_date, dt_time(hour=hour, minute=minute), tzinfo=tz).astimezone(timezone.utc)
+
     def _personal_workflow_lock(self) -> Path:
         return assert_dev_path_contained(self.ws / "data" / "personal_assistant" / ".chat_workflow.lock", self.ws)
 
@@ -1643,7 +1764,7 @@ class MiloChatService:
         try:
             if not title or len(title) > 240:
                 raise ValueError("Task title must contain 1–240 characters.")
-            when = self._parse_explicit_deadline(deadline)
+            when = self._parse_natural_deadline(deadline)
         except ValueError:
             return (
                 "No task saved. Use: add personal task <title> due 2026-12-08T09:00+05:30.",
@@ -1696,14 +1817,22 @@ class MiloChatService:
         import hashlib
         from ..assistant.reminder_manager import ReminderManager
 
-        match = re.fullmatch(r"remind me to\s+(.+)\s+at\s+(\S+)", cleaned, re.IGNORECASE)
+        match = (
+            re.fullmatch(r"remind me to\s+(.+?)\s+(?:at|on)\s+(.+)", cleaned, re.IGNORECASE)
+            or re.fullmatch(r"yaad dilana\s+(.+?)\s+(?:at|ko|par)\s+(.+)", cleaned, re.IGNORECASE)
+            or re.fullmatch(r"mujhe\s+(.+?)\s+(?:ko|par)\s+(.+?)\s+yaad\s+dil(?:a|ana|a\s+dena)", cleaned, re.IGNORECASE)
+            or re.fullmatch(r"(.+?)\s+ka\s+reminder\s+(.+?)\s+(?:ko|par)\s+lagao", cleaned, re.IGNORECASE)
+        )
         try:
             if not match:
                 raise ValueError("Explicit reminder time required.")
-            title = match.group(1).strip()
+            if re.match(r"^mujhe\s+", cleaned, re.IGNORECASE):
+                when_raw, title = match.group(1).strip(), match.group(2).strip()
+            else:
+                title, when_raw = match.group(1).strip(), match.group(2).strip()
             if not title or len(title) > 240:
                 raise ValueError("Invalid reminder title.")
-            when = self._parse_explicit_deadline(match.group(2))
+            when = self._parse_natural_deadline(when_raw)
             if when <= datetime.now(timezone.utc):
                 raise ValueError("Reminder time must be in the future.")
         except ValueError:
