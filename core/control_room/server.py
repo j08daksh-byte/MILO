@@ -266,6 +266,10 @@ def create_app(
     def healthz() -> Dict[str, str]:
         return {"status": "ok", "service": "milo-control-room"}
 
+    @app.get("/favicon.ico")
+    def favicon():
+        return FileResponse(str(STATIC_DIR / "favicon.svg"), media_type="image/svg+xml")
+
     @app.get("/")
     def index(bootstrap: Optional[str] = Query(default=None)):
         if bootstrap is not None:

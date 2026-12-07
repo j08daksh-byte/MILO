@@ -2011,3 +2011,17 @@ body.focus-mode .focus-hide {
   object-fit: contain;
   transition: opacity 160ms ease;
 }
+
+@media (max-width: 768px) {
+  .nav-list {
+    overflow-x: auto;
+    flex-wrap: nowrap;
+    scrollbar-width: none;
+  }
+  .nav-list::-webkit-scrollbar {
+    display: none;
+  }
+  .nav-item {
+    flex-shrink: 0;
+  }
+}

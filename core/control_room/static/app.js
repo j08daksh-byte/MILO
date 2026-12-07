@@ -496,7 +496,7 @@
       if (m.role !== "founder" && m.mode) {
         const det = el("details", "disclosure");
         const meta = m.metadata || {};
-        const isAi = m.mode === "ai_read_only" || String(m.mode).startsWith("ai_tool_intent") || Boolean(meta.provider);
+        const isAi = m.mode === "ai_read_only" || String(m.mode).startsWith("ai_tool_intent") || Boolean(meta.provider) || Number(m.tokens_used || 0) > 0;
         const routeInfo = isAi && meta.provider && meta.model ? ` · ${meta.provider}:${meta.model}` : "";
         det.appendChild(
           el("summary", "", `${isAi ? "AI reply" : "Local"}${routeInfo} · ${m.tokens_used || 0} tok`)
@@ -1297,7 +1297,9 @@
       const listEl = el("div", "thread-list full-height");
       listEl.appendChild(buildConversationNodes(state.chatMessages, 80));
       wrap.appendChild(listEl);
-      listEl.scrollTop = listEl.scrollHeight;
+      requestAnimationFrame(() => {
+        listEl.scrollTop = listEl.scrollHeight;
+      });
     } else {
       const empty = el("div", "editorial-section");
       empty.appendChild(
