@@ -195,6 +195,29 @@ def create_app(
     app.state.session_token = token
     app.state.csrf_token = csrf_expected
 
+    from ..assistant.reminder_manager import ReminderManager
+    from ..assistant.scheduler import ScheduledReminderDeliveryWorker
+
+    reminder_worker = ScheduledReminderDeliveryWorker(
+        ReminderManager(service.ws),
+        interval_seconds=15.0,
+    )
+    app.state.reminder_worker = reminder_worker
+
+    @app.on_event("startup")
+    def _start_reminder_worker() -> None:
+        if os.environ.get("MILO_DISABLE_BACKGROUND_REMINDER_WORKER") == "1":
+            return
+        try:
+            reminder_worker.tick()
+        except Exception:
+            pass
+        reminder_worker.start()
+
+    @app.on_event("shutdown")
+    def _stop_reminder_worker() -> None:
+        reminder_worker.stop()
+
     @app.middleware("http")
     async def security_middleware(request: Request, call_next):
         host_hdr = request.headers.get("host", "")

@@ -118,31 +118,87 @@ class ReminderManager:
     def deliver_due_reminders(self, now: Optional[datetime] = None) -> List[Dict[str, Any]]:
         """
         Check for urgent/overdue reminders that have not yet been notified,
-        durably record delivery into reminder_delivery_history.jsonl, and mark notified=True.
+        durably record delivery into reminder_delivery_history.jsonl and Control Room
+        notification_inbox.jsonl (silent, local-only), and mark notified=True.
         Prevents duplicate deliveries across supervisor restarts.
         """
+        self.load()
         self.update_all_severities(now=now)
         delivered: List[Dict[str, Any]] = []
         delivery_file = self.store_file.parent / "reminder_delivery_history.jsonl"
         delivery_file.parent.mkdir(parents=True, exist_ok=True)
 
+        already_delivered_ids: set[str] = set()
+        if delivery_file.exists():
+            for line in delivery_file.read_text(encoding="utf-8", errors="replace").splitlines():
+                if not line.strip():
+                    continue
+                try:
+                    rec = json.loads(line)
+                    if rec.get("reminder_id"):
+                        already_delivered_ids.add(str(rec["reminder_id"]))
+                except Exception:
+                    continue
+
+        from core.self_dev.attention import (
+            AttentionCategory,
+            AttentionSeverity,
+            FounderAttentionItem,
+            LocalNotificationAdapter,
+        )
+
+        adapter = LocalNotificationAdapter(
+            inbox_path=str(self.workspace_root / "data" / "attention" / "notification_inbox.jsonl"),
+            enable_windows_toast=False,
+            enable_audio_beeps=False,
+            workspace_root=self.workspace_root,
+        )
+        now_dt = now or datetime.now(timezone.utc)
+        now_iso = now_dt.isoformat()
+
         for item in self._reminders.values():
+            if item.reminder_id in already_delivered_ids:
+                if not item.notified:
+                    item.notified = True
+                continue
             if item.severity in (ReminderSeverity.CRITICAL, ReminderSeverity.OVERDUE) and not item.notified:
                 rec = {
-                    "delivery_id": f"DELIV-{item.reminder_id}-{datetime.now(timezone.utc).strftime('%Y%m%d%H%M%S')}",
+                    "delivery_id": f"DELIV-{item.reminder_id}-{now_dt.strftime('%Y%m%d%H%M%S')}",
                     "reminder_id": item.reminder_id,
                     "title": item.title,
                     "severity": item.severity.value,
                     "target_deadline": item.target_deadline,
-                    "delivered_at": datetime.now(timezone.utc).isoformat(),
+                    "delivered_at": now_iso,
                     "channel": "control_room_inbox",
                 }
                 with open(delivery_file, "a", encoding="utf-8") as f:
                     f.write(json.dumps(rec) + "\n")
+                already_delivered_ids.add(item.reminder_id)
+
+                att_sev = (
+                    AttentionSeverity.WARNING
+                    if item.severity == ReminderSeverity.OVERDUE
+                    else AttentionSeverity.INFO
+                )
+                att_item = FounderAttentionItem(
+                    item_id=f"REM-{item.reminder_id}",
+                    dedup_key=f"reminder:{item.reminder_id}",
+                    category=AttentionCategory.MISSION_BRIEFING,
+                    milestone_id=item.objective_id or "PERSONAL_REMINDER",
+                    subtask_id=item.reminder_id,
+                    severity=att_sev,
+                    reason=f"Personal reminder ({item.severity.value}): {item.title}",
+                    required_action=f"Deadline: {item.target_deadline}",
+                    evidence_path=str(self.store_file),
+                    created_at=now_iso,
+                    updated_at=now_iso,
+                )
+                adapter.notify(att_item)
+
                 item.notified = True
                 delivered.append(rec)
 
-        if delivered:
+        if delivered or any(r.notified for r in self._reminders.values()):
             self.save()
 
         return delivered

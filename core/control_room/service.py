@@ -1548,9 +1548,20 @@ class ControlRoomService:
         unresolved_count = sum(
             1 for a in alerts if a["source"] == "attention_queue" and a["resolution_state"] != ResolutionState.RESOLVED.value
         )
+        personal_reminders: List[Dict[str, Any]] = []
+        try:
+            from ..assistant.reminder_manager import ReminderManager
+
+            rem_mgr = ReminderManager(self.ws)
+            for r in sorted(rem_mgr._reminders.values(), key=lambda x: str(x.target_deadline)):
+                personal_reminders.append(r.to_dict())
+        except Exception:
+            personal_reminders = []
+
         return {
             "alerts": alerts,
             "grouped_alerts": grouped_alerts,
+            "personal_reminders": personal_reminders,
             "unread_count": unread_count,
             "unresolved_count": unresolved_count,
             "preferences": prefs,
