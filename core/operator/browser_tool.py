@@ -124,6 +124,15 @@ class ScopedBrowserOperator:
                     elif kind == "click":
                         page.locator(sel).first.click(timeout=5000)
                         action_results.append({"action": kind, "selector": sel, "clicked": True})
+                    elif kind == "screenshot":
+                        out_rel = str(step.get("path") or "").strip()
+                        if not out_rel:
+                            raise ValueError("Screenshot action requires workspace-relative 'path'.")
+                        shot_p = assert_dev_path_contained(self.ws / out_rel, self.ws)
+                        shot_p.parent.mkdir(parents=True, exist_ok=True)
+                        page.screenshot(path=str(shot_p), full_page=True)
+                        extracted["screenshot"] = str(shot_p.relative_to(self.ws)).replace("\\", "/")
+                        action_results.append({"action": kind, "path": extracted["screenshot"]})
                     else:
                         raise ValueError(f"Unsupported allowlisted browser action '{kind}'.")
 

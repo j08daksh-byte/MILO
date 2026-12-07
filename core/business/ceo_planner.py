@@ -354,3 +354,203 @@ def evaluate_opportunity_with_council(
             except ValueError as exc:
                 base["action_plan_error"] = str(exc)
     return base
+
+
+def execute_ceo_economic_workflow(
+    workspace_root: Path,
+    requirement_text: str,
+    *,
+    founder_approved_prototype: bool = True,
+) -> Dict[str, Any]:
+    """End-to-end AI CEO economic execution workflow reusing CEO, CFO, COO, marketing, intelligence, and PM modules.
+
+    Produces a founder-reviewable decision package (JSON + Markdown) with strict separation
+    of verified evidence vs. estimates/assumptions, zero fabricated revenue/traction,
+    local prototype delivery + Playwright browser verification, and mandatory founder approval gates.
+    """
+    import os
+    import tempfile
+    from datetime import datetime, timezone
+    from ..intelligence.coordinator import AutonomousIntelligenceCoordinator
+    from ..paths import assert_dev_path_contained
+    from .coo_executor import COOProjectExecutor
+
+    ws = Path(workspace_root).resolve()
+    coord = AutonomousIntelligenceCoordinator(ws)
+    ctx_pack = coord.memory.build_grounded_context_pack(query=requirement_text, max_tokens_budget=400, max_items=3)
+    learnings = coord.learning_store.query_verified_learnings(query=requirement_text, limit=3)
+
+    # 1. CEO Planning, Proposal Draft (PENDING_FOUNDER_APPROVAL), Client/Project Plan, Marketing Draft
+    ceo_plan = plan_ceo_business_workflow(ws, requirement_text, confirm_save=True)
+    prop_id = ceo_plan["proposal_id"]
+    proj_id = ceo_plan["project_id"]
+
+    # 2. Service Selection & CFO Unit Economics (Free-First $0.00 baseline; estimates explicitly labeled)
+    q = ceo_plan["quotation"]
+    budget = q.get("total_contract_value_usd")
+    pricing_model = q.get("model", "fixed_fee")
+    lower_req = requirement_text.lower()
+    if any(k in lower_req for k in ("portal", "site", "website", "dashboard", "showcase", "lead")):
+        selected_service = "local_lead_portal_and_showcase"
+        est_hours = 16.0 if pricing_model == "fixed_fee" else 12.0
+    else:
+        selected_service = "advisory_and_automation_blueprint"
+        est_hours = 10.0
+
+    cfo_economics = {
+        "marginal_software_ai_cost_usd": 0.0,
+        "free_first_compliant": True,
+        "confirmed_revenue_usd": 0.0,  # Never fabricate revenue from a draft quotation
+        "estimated_quote_usd": budget,
+        "estimated_delivery_hours": est_hours,
+        "estimated_effective_hourly_usd": round(budget / est_hours, 2) if (budget is not None and est_hours > 0) else None,
+        "estimated_gross_margin_pct": 100.0 if (budget is not None and budget > 0) else None,
+        "status_label": "ESTIMATE_AND_ASSUMPTION_ONLY_NOT_CONFIRMED_REVENUE",
+    }
+
+    # 3. COO Local Prototype Delivery & Browser Quality Verification (no external deployment)
+    coo = COOProjectExecutor(ws)
+    steps_executed: List[Dict[str, Any]] = []
+    prototype_files: List[Path] = []
+    browser_evidence: Dict[str, Any] = {}
+    if founder_approved_prototype:
+        cm = ClientProjectManager(ws)
+        proj = getattr(cm, "_projects", {}).get(proj_id)
+        if proj is not None:
+            from .models import MilestonePlanItem
+            now_date = datetime.now(timezone.utc).date().isoformat()
+            proj.milestones = [
+                MilestonePlanItem("M1", "Build local prototype", now_date, ceo_plan["deliverables"][0]),
+                MilestonePlanItem("M2", "Browser quality verification", now_date, "Playwright live render verification"),
+                MilestonePlanItem("M3", "Founder commercial approval", now_date, "Explicit founder sign-off before outreach/deploy"),
+            ]
+            cm.save()
+        coo.convert_milestones_to_tasks(
+            proj_id,
+            capability_overrides={"M1": "site_builder", "M2": "browser_verify", "M3": "founder_signoff"},
+        )
+        for _ in range(4):
+            step_res = coo.execute_next_task(proj_id)
+            steps_executed.append(step_res)
+            if step_res.get("capability") == "site_builder" and step_res.get("status") == "COMPLETED":
+                site_dir = assert_dev_path_contained(ws / "data" / "site_builds" / proj_id, ws)
+                for fn in (step_res.get("acceptance_evidence") or {}).get("files", []):
+                    prototype_files.append(assert_dev_path_contained(site_dir / fn, ws))
+            if step_res.get("capability") == "browser_verify" and step_res.get("status") == "COMPLETED":
+                browser_evidence = step_res.get("acceptance_evidence") or {}
+            if step_res.get("status") in ("AWAITING_FOUNDER_DECISION", "BLOCKED", "FAILED", "ALL_COMPLETED"):
+                break
+
+    # 4. Intelligence Self-Review on Generated Local Prototype (with real Chrome screenshot)
+    screenshots_map: Optional[Dict[str, Path]] = None
+    if prototype_files:
+        from ..operator.browser_tool import ScopedBrowserOperator
+
+        shot_rel = f"data/site_builds/{proj_id}/preview.png"
+        try:
+            ScopedBrowserOperator(ws).run_fixture_workflow(
+                f"data/site_builds/{proj_id}/index.html",
+                actions=[{"action": "screenshot", "path": shot_rel}],
+                headless=True,
+            )
+            shot_p = assert_dev_path_contained(ws / shot_rel, ws)
+            if shot_p.is_file():
+                screenshots_map = {"desktop": shot_p}
+        except Exception:
+            screenshots_map = None
+
+    scorecard = coord.self_reviewer.review_deliverable(
+        objective_id=proj_id,
+        raw_objective=requirement_text,
+        deliverable_package={"proposal_id": prop_id, "selected_service": selected_service},
+        generated_files=prototype_files,
+        screenshots=screenshots_map,
+    )
+
+    # 5. Strictly Separated Verified Evidence vs. Assumptions/Estimates
+    verified_evidence = list(ceo_plan["verified_facts"])
+    verified_evidence.append(f"Actual marginal AI/software spend: $0.00 (Free-First invariant).")
+    verified_evidence.append(f"Proposal {prop_id} saved locally with status {ceo_plan['approval_status']} (no external send).")
+    if prototype_files:
+        verified_evidence.append(f"Local prototype generated: {len(prototype_files)} file(s) in data/site_builds/{proj_id}/.")
+    if browser_evidence:
+        verified_evidence.append(f"Browser verification passed ({browser_evidence.get('criteria')} via {browser_evidence.get('channel')}).")
+    verified_evidence.append(f"Self-review verdict: {scorecard.verdict} (uncertainty={scorecard.uncertainty_score}).")
+
+    package_dir = assert_dev_path_contained(ws / "data" / "business" / "executive_packages", ws)
+    package_dir.mkdir(parents=True, exist_ok=True)
+    pkg_json_path = assert_dev_path_contained(package_dir / f"{prop_id}_package.json", ws)
+    pkg_md_path = assert_dev_path_contained(package_dir / f"{prop_id}_package.md", ws)
+
+    package_data: Dict[str, Any] = {
+        "proposal_id": prop_id,
+        "project_id": proj_id,
+        "client_id": ceo_plan["client_id"],
+        "client_company": ceo_plan["client_company"],
+        "approval_status": ceo_plan["approval_status"],
+        "selected_service": selected_service,
+        "cfo_unit_economics": cfo_economics,
+        "verified_evidence": verified_evidence,
+        "estimates": ceo_plan["estimates"],
+        "assumptions": ceo_plan["assumptions"],
+        "missing_info": ceo_plan["missing_info"],
+        "risks": ceo_plan["risks"],
+        "context_retrieval": {
+            "items_count": ctx_pack.get("items_count", 0),
+            "verified_learnings_count": len(learnings),
+        },
+        "prototype_files": [str(p.relative_to(ws)).replace("\\", "/") for p in prototype_files],
+        "browser_verification": browser_evidence,
+        "self_review": scorecard.to_dict(),
+        "external_actions_taken": [],
+        "generated_at": datetime.now(timezone.utc).isoformat(),
+    }
+
+    def _atomic_write(path: Path, text: str) -> None:
+        fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".pkg_", suffix=".tmp")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(text)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp, path)
+        except Exception:
+            if os.path.exists(tmp):
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+            raise
+
+    _atomic_write(pkg_json_path, json.dumps(package_data, indent=2))
+    md_lines = [
+        f"# Founder Executive Business Package (`{prop_id}`)",
+        f"- **Client / Project:** `{ceo_plan['client_company']}` (`{proj_id}`)",
+        f"- **Selected Service:** `{selected_service}`",
+        f"- **Approval Gate:** `{ceo_plan['approval_status']}` (No external outreach, deployment, or spend executed)",
+        "",
+        "## 1. Verified Evidence (Observed Local Facts Only)",
+        *[f"- {ev}" for ev in verified_evidence],
+        "",
+        "## 2. CFO Cost & Profitability Estimates (Assumptions Only — Not Confirmed Revenue)",
+        f"- **Actual Marginal Spend:** `$0.00`",
+        f"- **Confirmed Revenue:** `$0.00`",
+        f"- **Draft Quotation Estimate:** `{budget if budget is not None else 'UNKNOWN'}` (`{pricing_model}`)",
+        f"- **Estimated Delivery Effort:** `{est_hours}` hrs (effective rate estimate: `{cfo_economics['estimated_effective_hourly_usd']}` USD/hr)",
+        "",
+        "## 3. Assumptions, Missing Info & Commercial Risks",
+        *[f"- **Estimate:** {e}" for e in ceo_plan["estimates"]],
+        *[f"- **Assumption:** {a}" for a in ceo_plan["assumptions"]],
+        *[f"- **Missing Info:** {m}" for m in ceo_plan["missing_info"]],
+        *[f"- **Risk:** {r}" for r in ceo_plan["risks"]],
+        "",
+        "## 4. Next Action Required from Founder",
+        "- Review prototype files and quotation locally; approve explicitly before any client outreach or deployment.",
+    ]
+    _atomic_write(pkg_md_path, "\n".join(md_lines) + "\n")
+
+    return {
+        **package_data,
+        "package_json_path": str(pkg_json_path.relative_to(ws)).replace("\\", "/"),
+        "package_md_path": str(pkg_md_path.relative_to(ws)).replace("\\", "/"),
+    }
