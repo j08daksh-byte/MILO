@@ -241,6 +241,10 @@ class MiloChatService:
         if m_mem:
             return self._execute_task_memory_query(m_mem.group(1).strip("`\"'.?!"))
 
+        # 1h. Self-development backlog selection (Q10)
+        if re.search(r"\b(?:select|prioritize|rank)\s+(?:self[-\s]?dev|development)\s+backlog\b", lower):
+            return self._execute_self_dev_backlog_selection()
+
         # 2a. Deterministic website builder / autonomous dev loop query
         if re.search(r"\b(build website|generate website|fashion website|aurelia website|site preview|autonomous dev loop|nova horology)\b", lower):
             from ..site_builder.orchestrator import SiteBuilderOrchestrator
@@ -1448,4 +1452,22 @@ class MiloChatService:
             "deterministic_task_memory",
             0,
             ans,
+        )
+
+    def _execute_self_dev_backlog_selection(self) -> tuple[str, str, int, Dict[str, Any]]:
+        """Rank concrete unmet self-dev tasks without AI calls, dispatch, or promotion (Q10)."""
+        from ..self_dev.backlog_selector import SelfDevBacklogSelector
+        res = SelfDevBacklogSelector(self.ws).select_backlog(max_ready_tasks=2)
+        ready_lines = [
+            f"- `{t['task_id']}` (score={t['rank_score']}, scope={', '.join(t['allowed_target_files'])}, status={t['dispatch_status']})"
+            for t in res.get("ready_task_definitions", [])
+        ] or ["- None eligible."]
+        blocked_lines = [f"- `{b['id']}`: {b['reason']}" for b in res.get("blocked_items", [])]
+        return (
+            "**Self-Development Backlog Selection (`0` AI calls, not dispatched, no promotion):**\n"
+            "**Ready Task Definitions (Top 2):**\n" + "\n".join(ready_lines)
+            + "\n\n**Blocked Items:**\n" + "\n".join(blocked_lines),
+            "deterministic_self_dev_backlog",
+            0,
+            res,
         )
