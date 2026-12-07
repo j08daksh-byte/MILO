@@ -3099,12 +3099,56 @@ class GitHubInboxManager:
                 if k not in final_state.get("processed_tasks", {}):
                     final_state.setdefault("processed_tasks", {})[k] = v
         self.save_state(final_state)
+
+        campaign_finalization = None
+        if executed_tasks:
+            auth_path = self.ws / "config" / "remote_pilot_authorization.json"
+            if auth_path.exists():
+                try:
+                    auth_cfg = json.loads(auth_path.read_text(encoding="utf-8"))
+                    auth_id = str(auth_cfg.get("authorization_id") or "").strip()
+                    scoped_map = auth_cfg.get("scoped_tasks") or {}
+                    if auth_id and isinstance(scoped_map, dict) and scoped_map:
+                        from core.economy.quota_recovery_controller import QuotaRecoveryController
+                        qrc = QuotaRecoveryController(storage_path=str(self.quota_recovery_path))
+                        recoverable = any(
+                            c.status.value in ("checkpointed", "cooling_down", "ready_to_resume")
+                            for c in qrc.list_checkpoints()
+                        )
+                        if not recoverable:
+                            proc = final_state.get("processed_tasks") or {}
+                            all_scoped_done = all(tid in proc for tid in scoped_map.keys())
+                            terminal_blocked = [
+                                r for r in executed_tasks
+                                if str(r.get("status") or "").upper() in ("FAILED", "BLOCKED", "RECOVERY_REQUIRED")
+                            ]
+                            if all_scoped_done or terminal_blocked:
+                                b_reason = (
+                                    f"Scoped campaign '{auth_id}' halted with terminal status: "
+                                    + ", ".join(f"{r.get('task_id')}={r.get('status')}" for r in terminal_blocked)
+                                    if terminal_blocked
+                                    else None
+                                )
+                                campaign_finalization = self.finalize_campaign_notification(
+                                    campaign_id=auth_id,
+                                    summary_report={
+                                        "authorization_id": auth_id,
+                                        "executed": executed_tasks,
+                                        "errors": errors,
+                                    },
+                                    blocked_reason=b_reason,
+                                    force_sound=False,
+                                )
+                except Exception as fin_err:
+                    logger.warning(f"Automatic campaign finalization skipped: {fin_err}")
+
         return {
             "status": "OK",
             "polled_at": now_iso,
             "executed_count": len(executed_tasks),
             "executed": executed_tasks,
             "errors": errors,
+            "campaign_finalization": campaign_finalization,
         }
 
     def finalize_campaign_notification(

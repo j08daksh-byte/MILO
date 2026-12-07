@@ -412,6 +412,8 @@ def _build_bounded_prompt(
     proposal_ref: str,
     targets_json: str,
     workspace_root: Optional[Path] = None,
+    *,
+    include_source_context: bool = True,
 ) -> str:
     """Build deterministic bounded prompt for STEP-2-PROPOSE."""
     if template.goal_key == "memory_mission_clarity":
@@ -494,7 +496,7 @@ def _build_bounded_prompt(
                 f'"baseline_sha256": "__ABSENT__", "content": "<complete_file_content>"}}'
             )
     diffs_template = ",\n".join(diff_entries)
-    source_ctx = _build_target_source_context(workspace_root, template)
+    source_ctx = _build_target_source_context(workspace_root, template) if include_source_context else ""
     source_block = f"\n\nApproved Target Source & Baseline Digests:\n{source_ctx}\n" if source_ctx else "\n"
     return (
         "STRICT READ-ONLY CODE PROPOSAL (NO FILE WRITES, NO TOOL CALLS).\n"
@@ -634,7 +636,13 @@ def build_dev_goal_milestone(
     step_script = str(_self_dev_step_script(ws))
     targets_json = json.dumps(list(template.allowed_target_files))
     proposal_ref = f"PROP-{ms_id}"
-    bounded_prompt = _build_bounded_prompt(template, proposal_ref, targets_json, workspace_root=ws)
+    bounded_prompt = _build_bounded_prompt(
+        template,
+        proposal_ref,
+        targets_json,
+        workspace_root=ws,
+        include_source_context=(scoped_template is None),
+    )
     prompt_hash = hashlib.sha256(bounded_prompt.encode("utf-8")).hexdigest()
     candidate_digest = _active_candidate_digest(ws)
 
@@ -789,6 +797,7 @@ def build_dev_goal_milestone(
             timeout=template.worker_timeout_seconds,
             max_retries=template.max_retries,
             include_memory=False,
+            target_files=list(template.allowed_target_files),
             consequential=False,
         )
         step3_cmd = [

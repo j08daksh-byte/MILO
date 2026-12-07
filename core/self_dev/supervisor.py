@@ -803,6 +803,11 @@ class AutonomousDevSupervisor:
                             model=subtask.model,
                             execution_policy=subtask.execution_policy,
                             effort=subtask.effort,
+                            load_scoped_source_for_targets=(
+                                subtask.subtask_id == "STEP-2-PROPOSE"
+                                and bool(subtask.target_files)
+                                and "\n\nApproved Target Source & Baseline Digests:\n" not in prompt_text
+                            ),
                         )
                         if durable_job.state in (WorkerJobState.DISPATCHING, WorkerJobState.RUNNING):
                             subtask.state = MilestoneState.WAITING_FOR_WORKER

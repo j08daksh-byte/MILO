@@ -1001,17 +1001,32 @@ class MiloCoordinator:
         # Only AFTER full trusted-prompt validation passes, optionally append independently
         # loaded & SHA-256 hash-bound read-only source for exact workspace-contained target_paths.
         if load_scoped_source_for_targets and target_paths:
-            blocks: List[str] = []
-            for p_str in target_paths:
-                norm_p = str(p_str).replace("\\", "/").strip()
-                resolved_p = (self.workspace_root / norm_p).resolve()
-                if resolved_p.is_relative_to(self.workspace_root) and resolved_p.is_file():
-                    raw_bytes = resolved_p.read_bytes()
-                    digest = hashlib.sha256(raw_bytes).hexdigest()
-                    snippet = raw_bytes.decode("utf-8", errors="replace")[:4000]
-                    blocks.append(f"Target `{norm_p}`: existing_file=true, baseline_sha256={digest}\n```python\n{snippet}\n```")
-            if blocks:
-                prompt = prompt + "\n\nApproved Target Source & Baseline Digests:\n" + "\n".join(blocks) + "\n"
+            from types import SimpleNamespace
+            from core.self_dev.goal_intake import _build_target_source_context
+
+            ctx = _build_target_source_context(
+                self.workspace_root,
+                SimpleNamespace(
+                    allowed_target_files=tuple(target_paths),
+                    goal_key="scoped_dispatch",
+                    title="Scoped Dispatch",
+                    description=prompt[:300],
+                ),
+            )
+            if ctx:
+                prompt = prompt + f"\n\nApproved Target Source & Baseline Digests:\n{ctx}\n"
+            else:
+                blocks: List[str] = []
+                for p_str in target_paths:
+                    norm_p = str(p_str).replace("\\", "/").strip()
+                    resolved_p = (self.workspace_root / norm_p).resolve()
+                    if resolved_p.is_relative_to(self.workspace_root) and resolved_p.is_file():
+                        raw_bytes = resolved_p.read_bytes()
+                        digest = hashlib.sha256(raw_bytes).hexdigest()
+                        snippet = raw_bytes.decode("utf-8", errors="replace")[:4000]
+                        blocks.append(f"Target `{norm_p}`: existing_file=true, baseline_sha256={digest}\n```python\n{snippet}\n```")
+                if blocks:
+                    prompt = prompt + "\n\nApproved Target Source & Baseline Digests:\n" + "\n".join(blocks) + "\n"
 
         existing_job = self.worker_job_registry.get_job(task_id)
         existing_task = self.task_store.get_task(task_id)
