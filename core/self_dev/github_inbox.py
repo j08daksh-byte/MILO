@@ -1414,8 +1414,17 @@ def build_remote_diagnostic_receipt(
 
     runs_dir = ws / "data" / "self_dev_runs"
     target_dir = None
-    if safe_ms and (runs_dir / safe_ms).exists():
-        target_dir = runs_dir / safe_ms
+    if safe_ms:
+        if (runs_dir / safe_ms).exists():
+            target_dir = runs_dir / safe_ms
+        else:
+            return (
+                f"### MILO Remote Diagnostic (`NOT_FOUND`)\n"
+                f"- **Generated:** `{now_utc}`\n"
+                f"- **Requested Milestone:** `{safe_ms}`\n"
+                f"- **Status:** `NOT_FOUND`\n"
+                f"- **Detail:** Requested run directory `{safe_ms}` does not exist in `data/self_dev_runs/`; refusing unrelated fallback."
+            )
     elif runs_dir.exists():
         dirs = sorted(
             [d for d in runs_dir.iterdir() if d.is_dir()],
@@ -3077,20 +3086,77 @@ class GitHubInboxManager:
                 except Exception as ex_err:
                     if task.task_type in ("coding_task", "dev_goal"):
                         halt_remaining_coding = True
-                    err_msg = f"Task {task.task_id} execution failed: {ex_err}"
+                    clean_err = sanitize_text(str(ex_err))[:400]
+                    err_msg = f"Task {task.task_id} execution failed: {clean_err}"
                     logger.error(err_msg)
                     errors.append(err_msg)
-                    # Preserve mid-flight NONCE_CONSUMED_DISPATCHING state if already persisted
+
                     mid_state = self.load_state()
                     mid_entry = mid_state.get("processed_tasks", {}).get(task.task_id)
+                    was_nonce_consumed = (
+                        isinstance(mid_entry, dict)
+                        and mid_entry.get("status") == "NONCE_CONSUMED_DISPATCHING"
+                    )
+                    is_known_pre_dispatch = (
+                        not was_nonce_consumed
+                        and isinstance(ex_err, (PermissionError, BatchAuthorizationRejection))
+                    )
+                    terminal_status = (
+                        "INTERRUPTED_AFTER_NONCE_CONSUMPTION"
+                        if was_nonce_consumed
+                        else ("PRE_DISPATCH_REJECTED" if is_known_pre_dispatch else "RECOVERY_REQUIRED")
+                    )
                     if isinstance(mid_entry, dict) and mid_entry.get("status") in ("NONCE_CONSUMED_DISPATCHING", "DISPATCHING"):
-                        mid_entry["status"] = ("INTERRUPTED_AFTER_NONCE_CONSUMPTION"
-                                               if mid_entry["status"] == "NONCE_CONSUMED_DISPATCHING"
-                                               else "RECOVERY_REQUIRED")
-                        mid_entry["error"] = "Interrupted dispatch; reconcile durable execution evidence before retry"
+                        mid_entry["status"] = terminal_status
+                        mid_entry["error"] = (
+                            clean_err
+                            if is_known_pre_dispatch
+                            else "Interrupted dispatch; reconcile durable execution evidence before retry"
+                        )
                         state = mid_state
                         state["last_polled_at"] = now_iso
                         self.save_state(state)
+
+                    # Durably queue and publish sanitized failure receipt so remote dispatches never vanish silently
+                    receipt_tag = f"{RECEIPT_TAG_PREFIX} {task.task_id} -->"
+                    fail_body = (
+                        f"{receipt_tag}\n"
+                        f"### MILO Task {terminal_status}\n"
+                        f"- **Task ID:** `{task.task_id}`\n"
+                        f"- **Status:** `{terminal_status}`\n"
+                        f"- **Reason:** `{clean_err}`\n"
+                        f"- **Model Invocation:** `{'AMBIGUOUS_NONCE_CONSUMED' if was_nonce_consumed else 'NONE_PRE_DISPATCH'}`"
+                    )
+                    safe_tid = re.sub(r"[^A-Za-z0-9._-]+", "_", str(task.task_id))
+                    pending_file = self._pending_receipts_dir() / f"{safe_tid}.json"
+                    pending_file.parent.mkdir(parents=True, exist_ok=True)
+                    pending_file.write_text(
+                        json.dumps({
+                            "task_id": task.task_id,
+                            "issue_number": task.issue_number,
+                            "status": terminal_status,
+                            "body": fail_body,
+                        }, indent=2),
+                        encoding="utf-8",
+                    )
+                    posted_comment_id = None
+                    posted_url = None
+                    try:
+                        c_res = self.client.post_comment(self.repo, task.issue_number, fail_body)
+                        posted_comment_id = c_res.get("id")
+                        posted_url = c_res.get("html_url")
+                        pending_file.unlink(missing_ok=True)
+                    except Exception as post_err:
+                        logger.warning(f"Failed posting {terminal_status} receipt for {task.task_id}; preserved in durable outbox: {post_err}")
+                    executed_tasks.append({
+                        "task_id": task.task_id,
+                        "task_type": task.task_type,
+                        "status": terminal_status,
+                        "error": clean_err,
+                        "comment_id": posted_comment_id,
+                        "html_url": posted_url,
+                        "receipt_post_pending": posted_comment_id is None,
+                    })
 
         final_state = self.load_state()
         final_state["last_polled_at"] = now_iso
@@ -3117,12 +3183,36 @@ class GitHubInboxManager:
                         )
                         if not recoverable:
                             proc = final_state.get("processed_tasks") or {}
-                            all_scoped_done = all(tid in proc for tid in scoped_map.keys())
+                            terminal_states = {
+                                "COMPLETED",
+                                "AWAITING_APPROVAL",
+                                "PRE_DISPATCH_REJECTED",
+                                "FAILED",
+                                "BLOCKED",
+                                "RECOVERY_REQUIRED",
+                                "INTERRUPTED_AFTER_NONCE_CONSUMPTION",
+                            }
+                            all_scoped_done = all(
+                                isinstance(proc.get(tid), dict)
+                                and str(proc[tid].get("status") or "").upper() in terminal_states
+                                for tid in scoped_map.keys()
+                            )
+                            has_scoped_exec = any(
+                                r.get("task_id") in scoped_map
+                                or r.get("task_type") in ("coding_task", "dev_goal")
+                                for r in executed_tasks
+                            )
                             terminal_blocked = [
                                 r for r in executed_tasks
-                                if str(r.get("status") or "").upper() in ("FAILED", "BLOCKED", "RECOVERY_REQUIRED")
+                                if str(r.get("status") or "").upper() in (
+                                    "FAILED",
+                                    "BLOCKED",
+                                    "RECOVERY_REQUIRED",
+                                    "PRE_DISPATCH_REJECTED",
+                                    "INTERRUPTED_AFTER_NONCE_CONSUMPTION",
+                                )
                             ]
-                            if all_scoped_done or terminal_blocked:
+                            if has_scoped_exec and (all_scoped_done or terminal_blocked):
                                 b_reason = (
                                     f"Scoped campaign '{auth_id}' halted with terminal status: "
                                     + ", ".join(f"{r.get('task_id')}={r.get('status')}" for r in terminal_blocked)
