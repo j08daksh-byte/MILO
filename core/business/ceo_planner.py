@@ -48,7 +48,6 @@ def plan_ceo_business_workflow(
     m_budget = re.search(r"\$\s*([0-9][0-9,]*(?:\.[0-9]{1,2})?)", clean)
     explicit_budget: Optional[float] = float(m_budget.group(1).replace(",", "")) if m_budget else None
     pricing_model = "monthly_retainer" if "retainer" in clean.lower() else "fixed_fee"
-    est_amount = explicit_budget if explicit_budget is not None else 12000.0
 
     # Derive bounded scope & deliverables
     parts = [p.strip(" .;") for p in re.split(r"[;,]|\band\b", clean) if len(p.strip(" .;")) >= 4]
@@ -57,31 +56,26 @@ def plan_ceo_business_workflow(
     if len(deliverables) < 2:
         deliverables.append("Deliverable 2: Acceptance verification & handover documentation")
 
-    # Execution plan phases
     execution_plan = [
         "Phase 1 (Discovery & Scope Lock): Confirm client assets, access, and acceptance criteria.",
         "Phase 2 (Core Build & Integration): Implement deliverables in isolated DEV with automated tests.",
         "Phase 3 (Verification & Handover): Run sandbox acceptance checks and obtain founder/client sign-off.",
     ]
 
-    # Reuse ProposalQuotationEngine for structured quotation & epistemic separation
     slug = hashlib.sha256(clean.encode("utf-8")).hexdigest()[:10].upper()
     prop_id = f"PROP-CEO-{slug}"
     client_id = f"CLI-CEO-{slug[:6]}"
-    prop_engine = ProposalQuotationEngine(ws)
-    draft = prop_engine.draft_proposal(
-        proposal_id=prop_id,
-        client_id=client_id,
-        client_company=client_company,
-        title=clean[:90],
-        scope_items=scope_items,
-        deliverables=deliverables,
-        pricing_model=pricing_model,
-        amount_usd=est_amount,
-        raw_client_inputs=clean,
-    )
+    proj_id = f"PROJ-CEO-{slug[:6]}"
 
-    # Distinct epistemic buckets
+    # Build in-memory quotation structure first (genuinely read-only on preview)
+    quotation: Dict[str, Any] = {
+        "model": pricing_model,
+        "total_contract_value_usd": explicit_budget,
+        "mobilization_deposit_usd": (explicit_budget * 0.40 if pricing_model == "fixed_fee" else explicit_budget) if explicit_budget is not None else None,
+        "completion_balance_usd": (explicit_budget * 0.60 if pricing_model == "fixed_fee" else 0.0) if explicit_budget is not None else None,
+        "currency": "USD",
+    }
+
     verified_facts: List[str] = [
         f"Founder requirement received ({len(clean)} chars).",
         f"Canonical workspace state: {snap['counts'].get('clients', 0)} client(s), {snap.get('pending_review_count', 0)} pending proposal(s).",
@@ -91,17 +85,26 @@ def plan_ceo_business_workflow(
     if explicit_budget is not None:
         verified_facts.append(f"Target budget provided: ${explicit_budget:,.2f} USD ({pricing_model}).")
 
-    estimates: List[str] = [
-        f"Estimated quotation: ${est_amount:,.2f} USD ({pricing_model}, draft only; not confirmed revenue).",
-        f"Estimated delivery horizon: {max(2, len(deliverables))} week(s) across 3 phases (estimate).",
-    ]
+    estimates: List[str] = []
+    if explicit_budget is not None:
+        estimates.append(f"Draft quotation: ${explicit_budget:,.2f} USD ({pricing_model}, draft only; not confirmed revenue).")
+    else:
+        estimates.append("Draft quotation amount: UNKNOWN (no budget specified; no arbitrary figure invented).")
+    estimates.append(f"Estimated delivery horizon: {max(2, len(deliverables))} week(s) across 3 phases (estimate).")
 
-    assumptions = list(getattr(draft, "assumptions", []))
-    missing_info = list(getattr(draft, "missing_information", getattr(draft, "missing_info", [])))
+    assumptions = [
+        "Client provides required API keys, domain access, and design assets within 5 business days.",
+        "Scope changes exceeding 10% of total hours require a separate change order.",
+    ]
+    missing_info: List[str] = []
+    if len(scope_items) < 2:
+        missing_info.append("Detailed functional scope requirements not fully articulated.")
+    if "nda" not in clean.lower() and "agreement" not in clean.lower():
+        missing_info.append("Status of executed bilateral confidentiality agreement unconfirmed.")
     if not has_explicit_client:
         missing_info.append("Client organization/contact name not specified.")
     if explicit_budget is None:
-        missing_info.append("Target budget not specified; placeholder $12,000.00 estimate used.")
+        missing_info.append("Target budget not specified; quotation amount remains unknown.")
     if "deadline" not in clean.lower() and "timeline" not in clean.lower() and "week" not in clean.lower():
         missing_info.append("Target delivery deadline/timeline not specified.")
 
@@ -117,39 +120,94 @@ def plan_ceo_business_workflow(
     ]
 
     persisted = False
+    preserved_existing = False
+    idempotent_reuse = False
+    approval_status = "PREVIEW_ONLY"
+    milestone_count = 0
+
     if confirm_save:
-        # Persist client + proposal + marketing launch stub locally (PENDING_FOUNDER_APPROVAL, no external sends)
-        cm = ClientProjectManager(ws)
-        if cm.get_client(client_id) is None:
-            cm.register_client(
+        prop_engine = ProposalQuotationEngine(ws)
+        existing_prop = prop_engine.get_proposal(prop_id)
+        if existing_prop is not None:
+            existing_status = (
+                existing_prop.approval_status.value
+                if hasattr(existing_prop.approval_status, "value")
+                else str(existing_prop.approval_status)
+            )
+            approval_status = existing_status
+            if existing_status != "PENDING_FOUNDER_APPROVAL":
+                preserved_existing = True
+                persisted = False
+            else:
+                idempotent_reuse = True
+                persisted = True
+        else:
+            draft = prop_engine.draft_proposal(
+                proposal_id=prop_id,
                 client_id=client_id,
-                name=client_company,
-                company_name=client_company,
-                industry="general",
-                contact_email="unconfirmed@local.invalid",
+                client_company=client_company,
+                title=clean[:90],
+                scope_items=scope_items,
+                deliverables=deliverables,
+                pricing_model=pricing_model,
+                amount_usd=explicit_budget if explicit_budget is not None else 0.0,
+                raw_client_inputs=clean,
             )
-        prop_engine.save()
-        mp = MarketingCampaignPlanner(ws)
-        if mp.get_campaign(f"MKT-CEO-{slug[:6]}") is None:
-            mp.plan_campaign(
-                campaign_id=f"MKT-CEO-{slug[:6]}",
-                title=f"Launch Plan: {clean[:60]}",
-                objective=clean[:120],
-                target_persona=client_company,
-                channels=["direct_proposal"],
-                content_blueprints=[],
+            approval_status = (
+                draft.approval_status.value
+                if hasattr(draft.approval_status, "value")
+                else str(draft.approval_status)
             )
-        persisted = True
+            persisted = True
+
+        if persisted:
+            cm = ClientProjectManager(ws)
+            if cm.get_client(client_id) is None:
+                cm.register_client(
+                    client_id=client_id,
+                    name=client_company,
+                    company_name=client_company,
+                    industry="general",
+                    contact_email="unconfirmed@local.invalid",
+                )
+            if proj_id not in getattr(cm, "_projects", {}):
+                proj = cm.extract_requirements_and_plan_project(
+                    project_id=proj_id,
+                    client_id=client_id,
+                    project_title=clean[:90],
+                    raw_founder_notes=clean,
+                    budget_usd=explicit_budget if explicit_budget is not None else 0.0,
+                )
+                milestone_count = len(getattr(proj, "milestones", []))
+            else:
+                milestone_count = len(getattr(cm._projects[proj_id], "milestones", []))
+
+            mp = MarketingCampaignPlanner(ws)
+            if mp.get_campaign(f"MKT-CEO-{slug[:6]}") is None:
+                mp.plan_campaign(
+                    campaign_id=f"MKT-CEO-{slug[:6]}",
+                    title=f"Launch Plan: {clean[:60]}",
+                    objective=clean[:120],
+                    target_persona=client_company,
+                    channels=["direct_proposal"],
+                    content_blueprints=[],
+                    projected_reach=0,
+                    expected_roi_multiplier=0.0,
+                )
 
     return {
         "proposal_id": prop_id,
         "client_id": client_id,
+        "project_id": proj_id,
+        "milestone_count": milestone_count,
         "client_company": client_company,
-        "approval_status": "PENDING_FOUNDER_APPROVAL",
+        "approval_status": approval_status,
         "persisted": persisted,
+        "preserved_existing": preserved_existing,
+        "idempotent_reuse": idempotent_reuse,
         "execution_plan": execution_plan,
         "deliverables": deliverables,
-        "quotation": draft.pricing_structure,
+        "quotation": quotation,
         "verified_facts": verified_facts,
         "estimates": estimates,
         "assumptions": assumptions,

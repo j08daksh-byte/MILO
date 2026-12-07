@@ -1775,9 +1775,11 @@ class MiloChatService:
             try:
                 from ..context.task_memory import PersistentTaskMemory
 
+                val = res["quotation"].get("total_contract_value_usd")
+                amt_str = f"${val:,.2f} est." if val is not None else "budget unspecified"
                 PersistentTaskMemory(self.ws).record_operator_outcome(
                     res["proposal_id"],
-                    f"CEO plan & draft quotation for {res['client_company']} (${res['quotation']['total_contract_value_usd']:,.2f} est.)",
+                    f"CEO plan & draft quotation for {res['client_company']} ({amt_str})",
                     outcome="DRAFTED",
                     source="ceo_workflow",
                 )
