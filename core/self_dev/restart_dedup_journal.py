@@ -24,9 +24,11 @@ class RestartDedupJournal:
             return {}
         try:
             raw = json.loads(self.journal_path.read_text(encoding="utf-8"))
-            return raw if isinstance(raw, dict) else {}
-        except Exception:
-            return {}
+        except Exception as exc:
+            raise ValueError(f"Corrupt RestartDedupJournal JSON at {self.journal_path}") from exc
+        if not isinstance(raw, dict):
+            raise ValueError(f"Invalid RestartDedupJournal structure at {self.journal_path}: expected JSON object")
+        return raw
 
     def _write_unlocked(self, data: Dict[str, Dict[str, Any]]) -> None:
         self.journal_path.parent.mkdir(parents=True, exist_ok=True)

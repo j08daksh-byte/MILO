@@ -472,6 +472,7 @@ def run_bounded_pass(
     max_runtime_seconds: Optional[float] = None,
     apply_below_normal_priority: bool = False,
     clear_stale_stop: bool = False,
+    inbox_only: bool = False,
 ) -> Dict[str, object]:
     """
     Execute bounded (`--once` / `--max-cycles`) or resident (`--resident`) supervision passes
@@ -777,23 +778,24 @@ def run_bounded_pass(
                 except Exception as svc_err:
                     run_logger.warning(f"Error during dependent service reconciliation: {svc_err}")
 
-            # Phase 1b: Resident Unattended Mission Queue (Preauthorized dev goals)
-            try:
-                from core.self_dev.mission_queue import MissionQueueManager
-                mq = MissionQueueManager(workspace_root=ws)
-                mq_res = mq.advance_queue_once(coordinator=coordinator, supervisor=supervisor)
-                if mq_res.get("executed_count", 0) > 0:
-                    any_progressed = True
-                    run_logger.info(
-                        f"Mission Queue executed goal '{mq_res.get('goal_id')}': "
-                        f"status={mq_res.get('status')}, proposal={mq_res.get('proposal_id')}, "
-                        f"sandbox_passed={mq_res.get('sandbox_test_passed')}, "
-                        f"remaining={mq_res.get('remaining_runnable')}"
-                    )
-            except Exception as mq_err:
-                run_logger.warning(f"Error advancing Mission Queue: {mq_err}")
+            # Phase 1b: Resident Unattended Mission Queue (skipped in --inbox-only restricted mode)
+            if not inbox_only:
+                try:
+                    from core.self_dev.mission_queue import MissionQueueManager
+                    mq = MissionQueueManager(workspace_root=ws)
+                    mq_res = mq.advance_queue_once(coordinator=coordinator, supervisor=supervisor)
+                    if mq_res.get("executed_count", 0) > 0:
+                        any_progressed = True
+                        run_logger.info(
+                            f"Mission Queue executed goal '{mq_res.get('goal_id')}': "
+                            f"status={mq_res.get('status')}, proposal={mq_res.get('proposal_id')}, "
+                            f"sandbox_passed={mq_res.get('sandbox_test_passed')}, "
+                            f"remaining={mq_res.get('remaining_runnable')}"
+                        )
+                except Exception as mq_err:
+                    run_logger.warning(f"Error advancing Mission Queue: {mq_err}")
 
-            for mf in manifests:
+            for mf in ([] if inbox_only else manifests):
                 ctrl_inner = read_runner_control(ws)
                 if signal_stop:
                     break
@@ -991,6 +993,11 @@ def main() -> int:
         action="store_true",
         help="Disable cross-process singleton lock (test/debug only)",
     )
+    parser.add_argument(
+        "--inbox-only",
+        action="store_true",
+        help="Restrict resident loop strictly to the shared gated GitHub inbox lane (skip mission_queue and generic manifests)",
+    )
     args = parser.parse_args()
 
     if args.once:
@@ -1013,6 +1020,7 @@ def main() -> int:
         max_runtime_seconds=args.max_runtime,
         apply_below_normal_priority=bool(args.below_normal or is_resident),
         clear_stale_stop=bool(args.clear_stale_stop),
+        inbox_only=bool(args.inbox_only),
     )
     print(summary["attention_summary"])
     print(
