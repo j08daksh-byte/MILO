@@ -90,9 +90,11 @@ class COOProjectExecutor:
         prev_tid: Optional[str] = None
         milestones = list(getattr(plan, "milestones", []))
         for idx, ms in enumerate(milestones, start=1):
-            ms_id = str(getattr(ms, "milestone_id", f"M{idx}"))
+            ms_id = str(ms["milestone_id"] if isinstance(ms, dict) else getattr(ms, "milestone_id", f"M{idx}"))
+            ms_title = str(ms.get("title", ms_id) if isinstance(ms, dict) else getattr(ms, "title", ms_id))
+            ms_deliv = str(ms.get("deliverable", "") if isinstance(ms, dict) else getattr(ms, "deliverable", ""))
             tid = f"COO-{project_id}-{ms_id}"
-            ms_text = f"{ms_id} {getattr(ms, 'title', '')} {getattr(ms, 'deliverable', '')}".lower()
+            ms_text = f"{ms_id} {ms_title} {ms_deliv}".lower()
             plan_text = str(getattr(plan, "title", "")).lower()
             if capability_overrides and ms_id in capability_overrides:
                 cap = str(capability_overrides[ms_id])
@@ -107,15 +109,15 @@ class COOProjectExecutor:
 
             ts_rec = ts.create_task(
                 task_id=tid,
-                prompt=f"[{project_id}] {getattr(ms, 'title', ms_id)}: {getattr(ms, 'deliverable', '')}",
+                prompt=f"[{project_id}] {ms_title}: {ms_deliv}",
             )
             t_dict = {
                 "task_id": ts_rec.task_id,
                 "project_id": project_id,
                 "milestone_id": ms_id,
                 "project_title": sanitize_text(str(getattr(plan, "title", project_id))),
-                "title": sanitize_text(str(getattr(ms, "title", ms_id))),
-                "deliverable": sanitize_text(str(getattr(ms, "deliverable", ""))),
+                "title": sanitize_text(ms_title),
+                "deliverable": sanitize_text(ms_deliv),
                 "priority": idx,
                 "depends_on": [prev_tid] if prev_tid else [],
                 "required_capability": cap,
@@ -131,6 +133,24 @@ class COOProjectExecutor:
         all_tasks[project_id] = tasks
         self._save_tasks(all_tasks)
         return {"project_id": project_id, "created": len(tasks), "tasks": tasks}
+
+    def verify_tasks_match_action_plan(self, project_id: str, action_plan: Dict[str, Any]) -> Optional[str]:
+        """Verify queued COO tasks match the authorized structured action plan 1-for-1."""
+        steps = action_plan.get("steps") if isinstance(action_plan, dict) else None
+        if not isinstance(steps, list) or not steps:
+            return "Authorized action plan has no steps."
+        tasks = self._load_tasks().get(project_id, [])
+        if len(tasks) != len(steps):
+            return f"Task count mismatch: queued={len(tasks)} vs authorized={len(steps)}."
+        for idx, (task, step) in enumerate(zip(tasks, steps), start=1):
+            if (
+                task.get("milestone_id") != step.get("milestone_id")
+                or task.get("title") != step.get("title")
+                or task.get("deliverable") != step.get("deliverable")
+                or task.get("required_capability") != step.get("capability")
+            ):
+                return f"Task mismatch at step {idx} ({task.get('task_id')})."
+        return None
 
     def select_next_eligible_task(self, project_id: str) -> Optional[Dict[str, Any]]:
         """Select highest-priority PENDING task whose dependencies are COMPLETED."""

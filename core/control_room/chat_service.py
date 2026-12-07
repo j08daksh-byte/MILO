@@ -273,6 +273,7 @@ class MiloChatService:
                 self.ws,
                 req_text,
                 structured_action_plan=v_plan,
+                plan_source="model_generated_validated",
                 suppress_external_feedback=True,
             )
             return (

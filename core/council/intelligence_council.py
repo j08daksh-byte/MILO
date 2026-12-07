@@ -839,13 +839,13 @@ class IntelligenceCouncilCoordinator:
                         ChatMessage(
                             role="system",
                             content=(
-                                "You are MILO's executive council. Compare alternatives, challenge assumptions, "
-                                "identify commercial risks, and give a concise recommendation.\n"
-                                "End your response with a ```json block strictly matching this schema:\n"
-                                '{"recommended_option": "string", "summary": "string", "steps": ['
-                                '{"title": "string", "deliverable": "string", '
+                                "You are MILO's executive council. Compare the alternatives, weigh commercial risks "
+                                "and hidden assumptions, and return ONLY a single compact JSON object (no prose, no markdown):\n"
+                                '{"recommended_option": "Option A or Option B", '
+                                '"summary": "concise <=220 char recommendation + key risk/assumption", '
+                                '"steps": [{"title": "<=60 chars", "deliverable": "<=100 chars", '
                                 '"capability": "site_builder|browser_verify|founder_signoff"}]}\n'
-                                "Rules: allowed capabilities are ONLY site_builder, browser_verify, founder_signoff; "
+                                "Rules: 2-4 steps; allowed capabilities are ONLY site_builder, browser_verify, founder_signoff; "
                                 'the final step MUST have capability "founder_signoff"; '
                                 "never include shell commands, scripts, or unsupported actions."
                             ),
@@ -856,6 +856,7 @@ class IntelligenceCouncilCoordinator:
                     max_tokens=1400,
                     temperature=0.2,
                     estimated_cost_usd=0.0,
+                    metadata={"response_format": {"type": "json_object"}},
                 )
                 resp = adapter.invoke(req)
                 headers = resp.raw_response.get("_headers") if isinstance(resp.raw_response, dict) else None

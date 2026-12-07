@@ -583,4 +583,46 @@ def test_reconciliation_plan_hash_binding_founder_boundary_and_chat_workflow(tmp
     )
     assert "Intelligent Autonomous Workflow Queued" in r_wf["assistant_message"]["content"]
     assert r_wf["assistant_message"]["metadata"]["queued"] is True
-    assert r_wf["assistant_message"]["metadata"]["checkpoint"]["action_plan_sha256"]
+    wf_ckpt = r_wf["assistant_message"]["metadata"]["checkpoint"]
+    assert wf_ckpt["action_plan_sha256"]
+    assert wf_ckpt["plan_source"] == "model_generated_validated"
+
+    # 5. Compact raw JSON + response_format payload + TASK_PLAN_MISMATCH + manual provenance distinction
+    from core.council.free_provider_adapters import AdapterRequest, ChatMessage, GroqFreeAdapter
+
+    adapter = GroqFreeAdapter(GroqFreeAdapter.default_config(), environ={"GROQ_API_KEY": "gsk_test"})
+    built = adapter.build_payload(
+        AdapterRequest(
+            messages=[ChatMessage(role="user", content="json")],
+            metadata={"response_format": {"type": "json_object"}},
+        ),
+        "openai/gpt-oss-120b",
+    )
+    assert built["response_format"] == {"type": "json_object"}
+
+    # Tamper queued coo_tasks.json directly without touching checkpoint hash -> TASK_PLAN_MISMATCH
+    tasks_file = tmp_path / "data" / "business" / "coo_tasks.json"
+    tasks_data = json.loads(tasks_file.read_text(encoding="utf-8"))
+    tasks_data[wf_ckpt["project_id"]][0]["required_capability"] = "unsupported_capability"
+    tasks_file.write_text(json.dumps(tasks_data), encoding="utf-8")
+    out_mismatch = tick_authorized_business_workflows(tmp_path, max_steps_per_tick=2, target_project_id=wf_ckpt["project_id"])
+    assert out_mismatch[0]["status"] == "BLOCKED"
+    wf_ckpt_after = json.loads((tmp_path / "data" / "business" / "autonomous_workflows" / f"{wf_ckpt['project_id']}.json").read_text(encoding="utf-8"))
+    assert wf_ckpt_after["stage"] == "TASK_PLAN_MISMATCH"
+
+    # Manual enqueue gets plan_source=manual_or_deterministic and autonomous_intelligence_verified=False
+    manual_ckpt = enqueue_authorized_business_workflow(
+        tmp_path,
+        "client: Manual Co; build portal",
+        structured_action_plan={
+            "steps": [
+                {"title": "Build manual", "deliverable": "Portal", "capability": "site_builder"},
+                {"title": "Verify manual", "deliverable": "Browser check", "capability": "browser_verify"},
+                {"title": "Founder review", "deliverable": "Signoff", "capability": "founder_signoff"},
+            ]
+        },
+    )
+    assert manual_ckpt["plan_source"] == "manual_or_deterministic"
+    tick_authorized_business_workflows(tmp_path, max_steps_per_tick=5, target_project_id=manual_ckpt["project_id"])
+    manual_sum = (tmp_path / "data" / "business" / "autonomous_workflows" / f"{manual_ckpt['project_id']}_summary.md").read_text(encoding="utf-8")
+    assert "Plan Source:** `manual_or_deterministic` (`autonomous_intelligence_verified=False`)" in manual_sum

@@ -105,10 +105,13 @@ def _emit_terminal_feedback(ws: Path, ckpt: Dict[str, Any]) -> Dict[str, Any]:
         if status == "AWAITING_FOUNDER_DECISION"
         else f"Review terminal workflow state `{status}`."
     )
+    plan_source = ckpt.get("plan_source") or "manual_or_deterministic"
+    auto_intel_ok = plan_source == "model_generated_validated" and status == "AWAITING_FOUNDER_DECISION"
     summary_md = "\n".join([
         f"### Autonomous Business Workflow Terminal Summary (`{pid}`)",
         f"- **Status:** `{status}` (`{ckpt.get('stage', '')}`)",
         f"- **Proposal ID:** `{ckpt.get('proposal_id', 'NONE')}`",
+        f"- **Plan Source:** `{plan_source}` (`autonomous_intelligence_verified={auto_intel_ok}`)",
         f"- **Steps Executed:** `{ckpt.get('steps_executed_count', 0)}`",
         f"- **Decision Required:** {decision_req}",
         "- **Verified Deliverables:**",
@@ -145,6 +148,7 @@ def enqueue_authorized_business_workflow(
     requirement_text: str,
     *,
     structured_action_plan: Optional[Dict[str, Any]] = None,
+    plan_source: str = "manual_or_deterministic",
     allow_unsupported_for_gate: bool = False,
     suppress_external_feedback: bool = False,
     max_steps: int = 10,
@@ -202,6 +206,7 @@ def enqueue_authorized_business_workflow(
         "started_at": now.isoformat(),
         "action_plan": validated_plan,
         "action_plan_sha256": validated_plan["plan_sha256"] if validated_plan is not None else None,
+        "plan_source": "model_generated_validated" if (validated_plan is not None and plan_source == "model_generated_validated") else "manual_or_deterministic",
         "suppress_external_feedback": bool(suppress_external_feedback),
     }
     _save_checkpoint(ws, ckpt)
@@ -285,6 +290,14 @@ def tick_authorized_business_workflows(
                     ckpt["stage"] = "BUDGET_EXHAUSTED"
                     _save_checkpoint(ws, ckpt)
                     break
+                if ckpt.get("action_plan") is not None:
+                    mismatch_err = ex.verify_tasks_match_action_plan(pid, ckpt["action_plan"])
+                    if mismatch_err:
+                        ckpt["status"] = "BLOCKED"
+                        ckpt["stage"] = "TASK_PLAN_MISMATCH"
+                        ckpt["error"] = mismatch_err
+                        _save_checkpoint(ws, ckpt)
+                        break
                 res = ex.execute_next_task(pid)
                 st = res.get("status")
                 ckpt["steps_executed"].append(res)
