@@ -923,12 +923,12 @@ class ControlRoomService:
         """Build low-friction single-next-action triage using existing controls and intervention-only alerts (Q11)."""
         inv = self.credential_store.presence_inventory(probe_runtime=False)
         missing_creds: List[Dict[str, str]] = []
-        for pid, entry in (inv.get("providers") or {}).items():
-            if not entry.get("configured"):
-                missing_creds.append({
-                    "provider_id": str(pid),
-                    "reason": str(entry.get("status_label") or "Missing credential or login"),
-                })
+        antigravity_entry = (inv.get("providers") or {}).get("antigravity") or {}
+        if not antigravity_entry.get("credential_present"):
+            missing_creds.append({
+                "provider_id": "antigravity",
+                "reason": str(antigravity_entry.get("block_reason") or "Missing Antigravity CLI login"),
+            })
 
         intervention_alerts = [
             {
