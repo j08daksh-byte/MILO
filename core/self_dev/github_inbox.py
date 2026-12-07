@@ -1167,17 +1167,6 @@ def _reconcile_milestone_budget(
         mark_remote_pilot_budget_uncertain(ws, task_id, "unreadable_worker_registry")
         return False
 
-    if exc is not None:
-        if not relevant_jobs:
-            release_remote_pilot_budget(ws, task_id)
-            return True
-        mark_remote_pilot_budget_uncertain(ws, task_id, f"execution_raised:{type(exc).__name__}")
-        return False
-
-    if report is None:
-        mark_remote_pilot_budget_uncertain(ws, task_id, "missing_milestone_report")
-        return False
-
     _NO_MODEL_STEPS = frozenset({
         "STEP-1-CONTEXT",
         "STEP-3-VALIDATE-PREVIEW",
@@ -1186,6 +1175,36 @@ def _reconcile_milestone_budget(
         "STEP-5-GOVERNANCE-REVIEW",
         "STEP-6-STAGE-ONLY",
     })
+
+    def _all_jobs_verified_zero_model() -> bool:
+        for job in relevant_jobs:
+            r_status, r_data, _ = registry.read_and_validate_receipt(job)
+            if r_status != "VALID" or r_data is None:
+                return False
+            usage = r_data.get("usage")
+            if not isinstance(usage, dict):
+                return False
+            tot = usage.get("total_tokens")
+            is_trusted_det = (
+                (job.worker_type == "subprocess_raw" or r_data.get("model") == "deterministic-subprocess")
+                and job.subtask_id in _NO_MODEL_STEPS
+                and usage.get("usage_source") == "zero_model"
+                and (tot is None or tot == 0)
+            )
+            if not is_trusted_det:
+                return False
+        return True
+
+    if exc is not None:
+        if not relevant_jobs or _all_jobs_verified_zero_model():
+            release_remote_pilot_budget(ws, task_id)
+            return True
+        mark_remote_pilot_budget_uncertain(ws, task_id, f"execution_raised:{type(exc).__name__}")
+        return False
+
+    if report is None:
+        mark_remote_pilot_budget_uncertain(ws, task_id, "missing_milestone_report")
+        return False
     for job in relevant_jobs:
         r_status, r_data, _ = registry.read_and_validate_receipt(job)
         if r_status != "VALID" or r_data is None:
@@ -3097,27 +3116,48 @@ class GitHubInboxManager:
                         isinstance(mid_entry, dict)
                         and mid_entry.get("status") == "NONCE_CONSUMED_DISPATCHING"
                     )
-                    is_known_pre_dispatch = (
+                    has_model_worker_job = False
+                    try:
+                        from core.self_dev.worker_registry import WorkerJobRegistry
+                        reg = WorkerJobRegistry(workspace_root=self.ws)
+                        has_model_worker_job = any(
+                            j.worker_type in ("agy_cli", "codex_cli")
+                            and (task.task_id in j.milestone_id or task.task_id in j.invocation_id)
+                            for j in reg.list_jobs()
+                        )
+                    except Exception:
+                        has_model_worker_job = True
+
+                    is_verified_pre_dispatch = (
                         not was_nonce_consumed
-                        and isinstance(ex_err, (PermissionError, BatchAuthorizationRejection))
+                        and not has_model_worker_job
+                        and (
+                            isinstance(ex_err, (PermissionError, BatchAuthorizationRejection))
+                            or type(ex_err).__name__ == "SecurityViolationError"
+                        )
                     )
                     terminal_status = (
                         "INTERRUPTED_AFTER_NONCE_CONSUMPTION"
                         if was_nonce_consumed
-                        else ("PRE_DISPATCH_REJECTED" if is_known_pre_dispatch else "RECOVERY_REQUIRED")
+                        else ("PRE_DISPATCH_REJECTED" if is_verified_pre_dispatch else "RECOVERY_REQUIRED")
+                    )
+                    model_inv_label = (
+                        "AMBIGUOUS_NONCE_CONSUMED"
+                        if was_nonce_consumed
+                        else ("NONE_PRE_DISPATCH" if is_verified_pre_dispatch else "UNKNOWN")
                     )
                     if isinstance(mid_entry, dict) and mid_entry.get("status") in ("NONCE_CONSUMED_DISPATCHING", "DISPATCHING"):
                         mid_entry["status"] = terminal_status
                         mid_entry["error"] = (
                             clean_err
-                            if is_known_pre_dispatch
+                            if is_verified_pre_dispatch
                             else "Interrupted dispatch; reconcile durable execution evidence before retry"
                         )
                         state = mid_state
                         state["last_polled_at"] = now_iso
                         self.save_state(state)
 
-                    # Durably queue and publish sanitized failure receipt so remote dispatches never vanish silently
+                    # Durably queue via _queue_pending_receipt and retain pending if comment ID missing
                     receipt_tag = f"{RECEIPT_TAG_PREFIX} {task.task_id} -->"
                     fail_body = (
                         f"{receipt_tag}\n"
@@ -3125,27 +3165,19 @@ class GitHubInboxManager:
                         f"- **Task ID:** `{task.task_id}`\n"
                         f"- **Status:** `{terminal_status}`\n"
                         f"- **Reason:** `{clean_err}`\n"
-                        f"- **Model Invocation:** `{'AMBIGUOUS_NONCE_CONSUMED' if was_nonce_consumed else 'NONE_PRE_DISPATCH'}`"
+                        f"- **Model Invocation:** `{model_inv_label}`"
                     )
+                    self._queue_pending_receipt(task.issue_number, task.task_id, fail_body)
                     safe_tid = re.sub(r"[^A-Za-z0-9._-]+", "_", str(task.task_id))
                     pending_file = self._pending_receipts_dir() / f"{safe_tid}.json"
-                    pending_file.parent.mkdir(parents=True, exist_ok=True)
-                    pending_file.write_text(
-                        json.dumps({
-                            "task_id": task.task_id,
-                            "issue_number": task.issue_number,
-                            "status": terminal_status,
-                            "body": fail_body,
-                        }, indent=2),
-                        encoding="utf-8",
-                    )
                     posted_comment_id = None
                     posted_url = None
                     try:
                         c_res = self.client.post_comment(self.repo, task.issue_number, fail_body)
-                        posted_comment_id = c_res.get("id")
-                        posted_url = c_res.get("html_url")
-                        pending_file.unlink(missing_ok=True)
+                        if isinstance(c_res, dict) and c_res.get("id"):
+                            posted_comment_id = c_res.get("id")
+                            posted_url = c_res.get("html_url")
+                            pending_file.unlink(missing_ok=True)
                     except Exception as post_err:
                         logger.warning(f"Failed posting {terminal_status} receipt for {task.task_id}; preserved in durable outbox: {post_err}")
                     executed_tasks.append({
