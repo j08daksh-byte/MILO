@@ -208,6 +208,18 @@ class MiloChatService:
                 {"supported": False},
             )
 
+        # Read-only executive review, before broad venture/goal routing.
+        if re.fullmatch(
+            r"(?:(?:show|give)(?:\s+me)?(?:\s+(?:my|the))?\s+(?:business|executive|ceo)\s+"
+            r"(?:status|briefing|review)|(?:business|ceo)\s+(?:status|briefing)\s+(?:dikhao|batao)|/business)[.?!]*",
+            lower,
+        ):
+            from ..business.executive_snapshot import build_executive_snapshot, format_executive_snapshot
+            report = build_executive_snapshot(self.ws)
+            return format_executive_snapshot(report), "deterministic_business_snapshot", 0, {
+                "source_states": report["source_states"], "counts": report["counts"],
+            }
+
         # Read-only integrated daily priorities and reminders (UDEV3 + Q3 Hinglish/English paraphrases).
         # Match the whole request so other operator and mutation intents remain unchanged.
         if re.fullmatch(
