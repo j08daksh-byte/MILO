@@ -760,6 +760,10 @@ def run_bounded_pass(
                         run_logger.info(
                             f"GitHub Inbox executed {gh_res['executed_count']} tasks: {gh_res.get('executed')}"
                         )
+                    from core.business.autonomous_orchestrator import tick_authorized_business_workflows
+                    biz_outcomes = tick_authorized_business_workflows(ws, max_steps_per_tick=1)
+                    if biz_outcomes:
+                        run_logger.info(f"Supervisor business workflow tick: {biz_outcomes}")
                 except Exception as gh_err:
                     run_logger.warning(f"Error during GitHub Inbox polling: {gh_err}")
 
