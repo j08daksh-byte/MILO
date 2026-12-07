@@ -342,3 +342,15 @@ class ExecutiveBriefingGenerator:
             for n in ranked_nudges
         ]
         return out
+
+    def build_integrated_digest_section(self, now: Optional[datetime] = None) -> Dict[str, Any]:
+        """Connect ReminderManager digest and TaskPrioritizer daily priority briefing."""
+        reminder_digest = self.rem_mgr.build_actionable_reminder_digest(now=now)
+        objs = self.obj_mgr.list_objectives()
+        blockers = self.blocker_det.analyze(objs)
+        priority_briefing = self.prioritizer.build_daily_priority_briefing(objs, blockers=blockers, now=now)
+        return {
+            "reminder_digest": reminder_digest,
+            "priority_briefing": priority_briefing,
+            "summary": f"{reminder_digest.get('summary', '')} | {priority_briefing.get('summary', '')}",
+        }

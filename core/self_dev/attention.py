@@ -241,7 +241,7 @@ class LocalNotificationAdapter:
         audio_gate_reason = "audio_beeps_disabled_in_adapter"
         decision_key_to_record = None
         parent_mission_to_record = None
-        if self.enable_audio_beeps:
+        if self.enable_audio_beeps and os.environ.get("MILO_SUPPRESS_INTERMEDIATE_AUDIO", "").strip() != "1":
             try:
                 from .audio_notifier import get_audio_tracker
                 from .master_audio_gate import MasterAudioGate

@@ -238,20 +238,27 @@ class MiloChatService:
         if m_uia:
             return self._execute_scoped_notepad_uia(m_uia.group(1).strip("`\"'."))
 
-        # 1f. Personal task organizer intent (Q8)
-        if re.search(r"\b(?:prioritize|show|list)\s+(?:my\s+)?personal\s+tasks\b", lower):
+        # 1f. Personal task organizer intent (Q8 + UDEV2 paraphrase)
+        if re.search(
+            r"\b(?:(?:prioritize|show|list)\s+(?:my\s+)?personal\s+tasks|what\s+are\s+my\s+top\s+priorities|show\s+my\s+priorities)\b",
+            lower,
+        ):
             return self._execute_personal_task_plan()
         m_add_task = re.match(r"^\s*add\s+personal\s+task[:\s]+(.+)$", cleaned, re.IGNORECASE)
         if m_add_task:
             return self._execute_add_personal_task(m_add_task.group(1).strip())
 
-        # 1g. Persistent task memory deterministic query (Q9)
-        m_mem = re.search(r"(?:recall\s+task\s+memory|task\s+history\s+query|what\s+did\s+we\s+complete\s+for)\s+(.+)$", cleaned, re.IGNORECASE)
+        # 1g. Persistent task memory deterministic query (Q9 + UDEV2 paraphrase)
+        m_mem = re.search(
+            r"(?:recall\s+task\s+memory|task\s+history\s+query|what\s+did\s+we\s+complete\s+for|what\s+tasks\s+did\s+we\s+finish\s+for)\s+(.+)$",
+            cleaned,
+            re.IGNORECASE,
+        )
         if m_mem:
             return self._execute_task_memory_query(m_mem.group(1).strip("`\"'.?!"))
 
-        # 1h. Self-development backlog selection (Q10)
-        if re.search(r"\b(?:select|prioritize|rank)\s+(?:self[-\s]?dev|development)\s+backlog\b", lower):
+        # 1h. Self-development backlog selection (Q10 + UDEV2 paraphrase)
+        if re.search(r"\b(?:select|prioritize|rank)\s+(?:(?:self[-\s]?dev|development)\s+backlog)\b", lower):
             return self._execute_self_dev_backlog_selection()
 
         # 2a. Deterministic website builder / autonomous dev loop query

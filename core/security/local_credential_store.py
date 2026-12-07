@@ -12,8 +12,6 @@ Security guarantees:
 from __future__ import annotations
 
 import base64
-import ctypes
-import ctypes.wintypes
 import json
 import os
 import re
@@ -296,20 +294,27 @@ def detect_secret_in_text(text: str) -> bool:
     return bool(_CHAT_SECRET_DETECT_RE.search(text or ""))
 
 
-class _DATA_BLOB(ctypes.Structure):
-    _fields_ = [
-        ("cbData", ctypes.wintypes.DWORD),
-        ("pbData", ctypes.POINTER(ctypes.c_char)),
-    ]
+def _get_data_blob_cls():
+    import ctypes
+    import ctypes.wintypes
+
+    class _DATA_BLOB(ctypes.Structure):
+        _fields_ = [
+            ("cbData", ctypes.wintypes.DWORD),
+            ("pbData", ctypes.POINTER(ctypes.c_char)),
+        ]
+
+    return ctypes, _DATA_BLOB
 
 
 def _dpapi_protect(plaintext: bytes) -> bytes:
     if sys.platform != "win32":
         raise PermissionError("Local DPAPI credential vault requires Windows DPAPI on win32.")
+    ctypes, blob_cls = _get_data_blob_cls()
     crypt32 = ctypes.windll.crypt32
     kernel32 = ctypes.windll.kernel32
-    blob_in = _DATA_BLOB(len(plaintext), ctypes.create_string_buffer(plaintext, len(plaintext)))
-    blob_out = _DATA_BLOB()
+    blob_in = blob_cls(len(plaintext), ctypes.create_string_buffer(plaintext, len(plaintext)))
+    blob_out = blob_cls()
     # CRYPTPROTECT_UI_FORBIDDEN = 0x1
     if not crypt32.CryptProtectData(
         ctypes.byref(blob_in),
@@ -330,10 +335,11 @@ def _dpapi_protect(plaintext: bytes) -> bytes:
 def _dpapi_unprotect(ciphertext: bytes) -> bytes:
     if sys.platform != "win32":
         raise PermissionError("Local DPAPI credential vault requires Windows DPAPI on win32.")
+    ctypes, blob_cls = _get_data_blob_cls()
     crypt32 = ctypes.windll.crypt32
     kernel32 = ctypes.windll.kernel32
-    blob_in = _DATA_BLOB(len(ciphertext), ctypes.create_string_buffer(ciphertext, len(ciphertext)))
-    blob_out = _DATA_BLOB()
+    blob_in = blob_cls(len(ciphertext), ctypes.create_string_buffer(ciphertext, len(ciphertext)))
+    blob_out = blob_cls()
     if not crypt32.CryptUnprotectData(
         ctypes.byref(blob_in),
         None,
@@ -355,6 +361,9 @@ def _check_credman_target_exists(target_prefix: str) -> bool:
     if sys.platform != "win32":
         return False
     try:
+        import ctypes
+        import ctypes.wintypes
+
         advapi32 = ctypes.windll.advapi32
         count = ctypes.wintypes.DWORD(0)
         creds_ptr = ctypes.c_void_p()
@@ -374,6 +383,9 @@ def _probe_host_resources(workspace_root: Path) -> Dict[str, Any]:
     avail_ram_gb = None
     if sys.platform == "win32":
         try:
+            import ctypes
+            import ctypes.wintypes
+
             class _MEMORYSTATUSEX(ctypes.Structure):
                 _fields_ = [
                     ("dwLength", ctypes.wintypes.DWORD),

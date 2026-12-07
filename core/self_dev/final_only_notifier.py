@@ -235,11 +235,89 @@ class FinalOnlyNotifier:
             _atomic_write_json(self.state_path, state)
 
     def is_decision_alerted(self, decision_key: str) -> bool:
-        """Return True if an audible alert was already played for this decision key."""
+        """Return True if an audible alert was already claimed/played for this decision key."""
         from .gate import cross_process_file_lock
         with cross_process_file_lock(self.lock_path):
             state = self._load_state()
-            return decision_key in state.get("alerts", {})
+            alerts = state.get("alerts", {})
+            if decision_key in alerts:
+                return True
+            base = decision_key.split(":", 1)[0]
+            return f"{base}:FINAL_TERMINAL" in alerts
+
+    def _claim_and_emit_terminal(
+        self,
+        *,
+        clean_mission_id: str,
+        actionable_state: str,
+        record: Dict[str, Any],
+        force_sound: bool,
+        is_terminal_mission: bool,
+        extra_meta: Optional[Dict[str, Any]] = None,
+    ) -> Tuple[bool, str, Dict[str, Any]]:
+        """Atomically claim one terminal notification under cross-process lock before playback."""
+        from .gate import cross_process_file_lock
+
+        campaign_key = f"{clean_mission_id}:FINAL_TERMINAL"
+        now_iso = datetime.now(timezone.utc).isoformat()
+        suppress_intermediate = (not is_terminal_mission) or (
+            os.environ.get("MILO_SUPPRESS_INTERMEDIATE_AUDIO", "").strip() == "1"
+        )
+        if suppress_intermediate:
+            record["audio_alert_triggered"] = False
+            # Do NOT mark terminal campaign delivered when intermediate notification is suppressed
+            return False, "intermediate_mission_audio_suppressed", record
+
+        with cross_process_file_lock(self.lock_path):
+            state = self._load_state()
+            alerts = state.setdefault("alerts", {})
+            if (
+                campaign_key in alerts
+                or f"{clean_mission_id}:FINAL_COMPLETION" in alerts
+                or f"{clean_mission_id}:CRITICAL_BLOCKER" in alerts
+            ):
+                logger.info(f"Terminal alert for campaign '{clean_mission_id}' already claimed/played. Silencing duplicate.")
+                return False, f"already_alerted:{campaign_key}", {}
+
+            should_play = force_sound or self._is_sound_enabled()
+            alerts[campaign_key] = {
+                "mission_id": clean_mission_id,
+                "actionable_state": actionable_state,
+                "status": "CLAIMED_IN_FLIGHT" if should_play else "DURABLE_ONLY_SOUND_DISABLED",
+                "claimed_at": now_iso,
+                "play_count": 0,
+                "sound_played": False,
+                **(extra_meta or {}),
+            }
+            _atomic_write_json(self.state_path, {**state, "updated_at": now_iso})
+
+        sound_played = False
+        reason = "sound_disabled_in_preferences"
+        final_status = "DURABLE_ONLY_SOUND_DISABLED"
+        if should_play:
+            try:
+                sound_played = bool(self._sound_fn())
+                reason = "three_beeps_played" if sound_played else "sound_fn_returned_false"
+                final_status = "PLAYED" if sound_played else "UNCERTAIN_OR_FAILED"
+            except Exception as snd_err:
+                logger.warning(f"Error during audio beep playback: {snd_err}")
+                reason = f"sound_error:{snd_err}"
+                final_status = "UNCERTAIN_OR_FAILED"
+
+        record["audio_alert_triggered"] = sound_played
+        with cross_process_file_lock(self.lock_path):
+            state2 = self._load_state()
+            entry = dict(state2.setdefault("alerts", {}).get(campaign_key) or {})
+            entry.update({
+                "status": final_status,
+                "played_at": datetime.now(timezone.utc).isoformat(),
+                "play_count": 1 if sound_played else 0,
+                "sound_played": sound_played,
+            })
+            state2["alerts"][campaign_key] = entry
+            _atomic_write_json(self.state_path, {**state2, "updated_at": datetime.now(timezone.utc).isoformat()})
+
+        return sound_played, reason, record
 
     def notify_mission_completed(
         self,
@@ -250,26 +328,15 @@ class FinalOnlyNotifier:
     ) -> Tuple[bool, str, Dict[str, Any]]:
         """
         Record verified mission completion and emit exactly ONE 3-beep sequence.
-
-        Enforces Write-Before-Beep:
-        1. Final report is written to disk at `data/attention/final_reports/{mission_id}.json`.
-        2. Inbox record is appended to `data/attention/notification_inbox.jsonl` with fsync.
-        3. If sound enabled and not previously alerted, plays exactly 3 beeps.
-        4. State is durably recorded in `audio_alert_state.json`.
-
-        Returns: (sound_played_bool, status_reason, record_dict)
         """
         clean_mission_id = str(mission_id).strip()
-        decision_key = f"{clean_mission_id}:FINAL_COMPLETION"
+        decision_key = f"{clean_mission_id}:FINAL_TERMINAL"
 
-        # Check deduplication
-        if self.is_decision_alerted(decision_key):
+        if is_terminal_mission and self.is_decision_alerted(decision_key):
             logger.info(f"Final completion for mission '{clean_mission_id}' already alerted. Silencing duplicate.")
             return False, f"already_alerted:{decision_key}", {}
 
         now_iso = datetime.now(timezone.utc).isoformat()
-
-        # Step 1: Durably persist complete final report to disk BEFORE audio
         report_file = self.reports_dir / f"{clean_mission_id}_final_report.json"
         _atomic_write_json(report_file, {
             "mission_id": clean_mission_id,
@@ -278,7 +345,6 @@ class FinalOnlyNotifier:
             "report": final_report,
         })
 
-        # Step 2: Durably append to notification inbox with cross-process lock and fsync
         item_id = f"ATTN-COMPLETED-{clean_mission_id}"
         record = {
             "notification_id": f"NOTIF-{hashlib.sha256(f'{item_id}:{now_iso}'.encode('utf-8')).hexdigest()[:12]}",
@@ -292,7 +358,7 @@ class FinalOnlyNotifier:
             "required_action": "Review final deliverable and execution report.",
             "evidence_path": str(report_file),
             "channel": "final_only_notifier",
-            "audio_alert_triggered": True,
+            "audio_alert_triggered": False,
             "created_at": now_iso,
         }
 
@@ -304,40 +370,14 @@ class FinalOnlyNotifier:
                 f.flush()
                 os.fsync(f.fileno())
 
-        # Step 3: Emit exactly three beeps ONLY at terminal mission boundary when sound is enabled
-        sound_played = False
-        reason = "durable_write_only"
-        suppress_intermediate = (not is_terminal_mission) or (
-            os.environ.get("MILO_SUPPRESS_INTERMEDIATE_AUDIO", "").strip() == "1"
+        return self._claim_and_emit_terminal(
+            clean_mission_id=clean_mission_id,
+            actionable_state="FINAL_COMPLETION",
+            record=record,
+            force_sound=force_sound,
+            is_terminal_mission=is_terminal_mission,
+            extra_meta={"report_file": str(report_file)},
         )
-        should_play = (not suppress_intermediate) and (force_sound or self._is_sound_enabled())
-
-        if suppress_intermediate:
-            reason = "intermediate_mission_audio_suppressed"
-            record["audio_alert_triggered"] = False
-        elif should_play:
-            try:
-                sound_played = bool(self._sound_fn())
-                reason = "three_beeps_played" if sound_played else "sound_fn_returned_false"
-            except Exception as snd_err:
-                logger.warning(f"Error during audio beep playback: {snd_err}")
-                reason = f"sound_error:{snd_err}"
-        else:
-            reason = "sound_disabled_in_preferences"
-
-        # Step 4: Persist alert state so restarts or multiple agents never repeat audio
-        state = self._load_state()
-        state.setdefault("alerts", {})[decision_key] = {
-            "mission_id": clean_mission_id,
-            "actionable_state": "FINAL_COMPLETION",
-            "played_at": now_iso,
-            "play_count": 1 if sound_played else 0,
-            "sound_played": sound_played,
-            "report_file": str(report_file),
-        }
-        self._save_state(state)
-
-        return sound_played, reason, record
 
     def notify_founder_blocker(
         self,
@@ -346,21 +386,15 @@ class FinalOnlyNotifier:
         required_action: str,
         evidence_path: str = "",
         force_sound: bool = False,
+        is_terminal_mission: bool = True,
     ) -> Tuple[bool, str, Dict[str, Any]]:
         """
         Record an unavoidable critical blocker requiring founder intervention and emit exactly ONE 3-beep sequence.
-
-        Enforces Write-Before-Beep:
-        1. Durable record appended and fsynced to `notification_inbox.jsonl`.
-        2. If sound enabled and not previously alerted, plays exactly 3 beeps.
-        3. State is durably recorded in `audio_alert_state.json`.
-
-        Returns: (sound_played_bool, status_reason, record_dict)
         """
         clean_mission_id = str(mission_id).strip()
-        decision_key = f"{clean_mission_id}:CRITICAL_BLOCKER"
+        decision_key = f"{clean_mission_id}:FINAL_TERMINAL"
 
-        if self.is_decision_alerted(decision_key):
+        if is_terminal_mission and self.is_decision_alerted(decision_key):
             logger.info(f"Critical blocker for mission '{clean_mission_id}' already alerted. Silencing duplicate.")
             return False, f"already_alerted:{decision_key}", {}
 
@@ -378,7 +412,7 @@ class FinalOnlyNotifier:
             "required_action": required_action,
             "evidence_path": evidence_path,
             "channel": "final_only_notifier",
-            "audio_alert_triggered": True,
+            "audio_alert_triggered": False,
             "created_at": now_iso,
         }
 
@@ -390,30 +424,14 @@ class FinalOnlyNotifier:
                 f.flush()
                 os.fsync(f.fileno())
 
-        sound_played = False
-        should_play = force_sound or self._is_sound_enabled()
-        if should_play:
-            try:
-                sound_played = bool(self._sound_fn())
-                reason = "three_beeps_played" if sound_played else "sound_fn_returned_false"
-            except Exception as snd_err:
-                logger.warning(f"Error during audio blocker playback: {snd_err}")
-                reason = f"sound_error:{snd_err}"
-        else:
-            reason = "sound_disabled_in_preferences"
-
-        state = self._load_state()
-        state.setdefault("alerts", {})[decision_key] = {
-            "mission_id": clean_mission_id,
-            "actionable_state": "CRITICAL_BLOCKER",
-            "played_at": now_iso,
-            "play_count": 1 if sound_played else 0,
-            "sound_played": sound_played,
-            "reason": blocker_reason,
-        }
-        self._save_state(state)
-
-        return sound_played, reason, record
+        return self._claim_and_emit_terminal(
+            clean_mission_id=clean_mission_id,
+            actionable_state="CRITICAL_BLOCKER",
+            record=record,
+            force_sound=force_sound,
+            is_terminal_mission=is_terminal_mission,
+            extra_meta={"reason": blocker_reason},
+        )
 
     def notify_intermediate_step(self, milestone_id: str, step_name: str) -> Tuple[bool, str]:
         """

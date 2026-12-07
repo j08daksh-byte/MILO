@@ -150,3 +150,42 @@ class PersistentTaskMemory:
             "suggestions": suggestions,
             "summary": f"Found {len(observations)} historical record(s): " + "; ".join(summary_lines),
         }
+
+    def record_operator_outcome(
+        self,
+        task_id: str,
+        summary: str,
+        outcome: str = "COMPLETED",
+        *,
+        source: str = "local_operator",
+    ) -> Dict[str, Any]:
+        """Persist a scoped local operator outcome into MemoryIndex, blocking raw secrets."""
+        raw_id = str(task_id or "").strip()
+        raw_summary = str(summary or "").strip()
+        raw_outcome = str(outcome or "COMPLETED").strip()
+        raw_source = str(source or "local_operator").strip() or "local_operator"
+        if (
+            detect_secret_in_text(raw_id)
+            or detect_secret_in_text(raw_summary)
+            or detect_secret_in_text(raw_outcome)
+        ):
+            return {"recorded": False, "reason": "secret_detected"}
+
+        clean_id = sanitize_text(raw_id)
+        clean_summary = sanitize_text(raw_summary)
+        clean_outcome = sanitize_text(raw_outcome)
+        clean_source = sanitize_text(raw_source)
+        body = (
+            f"task_id={clean_id}\n"
+            f"source={clean_source}\n"
+            f"outcome={clean_outcome}\n"
+            f"title={clean_summary}\n"
+            f"detail={clean_summary}"
+        )
+        self.index.upsert_record(
+            namespace=TASK_HISTORY_NAMESPACE,
+            source_path=f"{clean_source}/{clean_id}",
+            content=body,
+            trust_level="retrieved_task_history",
+        )
+        return {"recorded": True, "task_id": clean_id, "outcome": clean_outcome}
