@@ -13,6 +13,7 @@ Uses atomic durable checkpoints (`tempfile` + `os.replace`) and single-owner
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import tempfile
@@ -79,6 +80,14 @@ def _validate_auth_record(ckpt: Any) -> Optional[str]:
         datetime.fromisoformat(exp_raw).astimezone(timezone.utc)
     except Exception:
         return "Malformed expires_at timestamp."
+    if ckpt.get("action_plan") is not None or ckpt.get("action_plan_sha256"):
+        ap = ckpt.get("action_plan")
+        expected_sha = ckpt.get("action_plan_sha256")
+        if not isinstance(ap, dict) or not isinstance(ap.get("steps"), list) or not ap["steps"] or not expected_sha:
+            return "Malformed bound structured action plan."
+        actual_sha = hashlib.sha256(json.dumps(ap["steps"], sort_keys=True).encode("utf-8")).hexdigest()
+        if actual_sha != expected_sha:
+            return "Action plan authorization hash mismatch."
     return None
 
 
@@ -110,22 +119,23 @@ def _emit_terminal_feedback(ws: Path, ckpt: Dict[str, Any]) -> Dict[str, Any]:
 
     gh_url = None
     notif_res: Dict[str, Any] = {"sound_played": False}
-    try:
-        from ..self_dev.github_inbox import GitHubInboxManager
+    if not ckpt.get("suppress_external_feedback"):
+        try:
+            from ..self_dev.github_inbox import GitHubInboxManager
 
-        mgr = GitHubInboxManager(workspace_root=str(ws))
-        notif_res = mgr.finalize_campaign_notification(
-            f"BIZ-{pid}",
-            {"campaign_id": f"BIZ-{pid}", "project_id": pid, "status": status},
-            blocked_reason=decision_req if status in ("AWAITING_FOUNDER_DECISION", "BLOCKED", "FAILED") else None,
-            required_action=decision_req,
-            evidence_path=str(summary_path),
-        )
-        if (ws / "config" / "github_inbox.json").exists():
-            c_res = mgr.client.post_comment(mgr.repo, 3, sanitize_text(summary_md))
-            gh_url = c_res.get("html_url")
-    except Exception:
-        pass
+            mgr = GitHubInboxManager(workspace_root=str(ws))
+            notif_res = mgr.finalize_campaign_notification(
+                f"BIZ-{pid}",
+                {"campaign_id": f"BIZ-{pid}", "project_id": pid, "status": status},
+                blocked_reason=decision_req if status in ("AWAITING_FOUNDER_DECISION", "BLOCKED", "FAILED") else None,
+                required_action=decision_req,
+                evidence_path=str(summary_path),
+            )
+            if (ws / "config" / "github_inbox.json").exists():
+                c_res = mgr.client.post_comment(mgr.repo, 3, sanitize_text(summary_md))
+                gh_url = c_res.get("html_url")
+        except Exception:
+            pass
 
     return {"summary_path": str(summary_path), "github_receipt_url": gh_url, "notification": notif_res}
 
@@ -136,6 +146,7 @@ def enqueue_authorized_business_workflow(
     *,
     structured_action_plan: Optional[Dict[str, Any]] = None,
     allow_unsupported_for_gate: bool = False,
+    suppress_external_feedback: bool = False,
     max_steps: int = 10,
     ttl_seconds: int = 7200,
 ) -> Dict[str, Any]:
@@ -147,6 +158,7 @@ def enqueue_authorized_business_workflow(
         validated_plan = validate_structured_action_plan(
             structured_action_plan,
             allow_unsupported_for_gate=allow_unsupported_for_gate,
+            require_founder_boundary=not allow_unsupported_for_gate,
         )
 
     plan = plan_ceo_business_workflow(ws, requirement_text, confirm_save=True)
@@ -189,6 +201,8 @@ def enqueue_authorized_business_workflow(
         "terminal_reported": False,
         "started_at": now.isoformat(),
         "action_plan": validated_plan,
+        "action_plan_sha256": validated_plan["plan_sha256"] if validated_plan is not None else None,
+        "suppress_external_feedback": bool(suppress_external_feedback),
     }
     _save_checkpoint(ws, ckpt)
     return ckpt

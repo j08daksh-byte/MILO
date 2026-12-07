@@ -48,6 +48,7 @@ def validate_structured_action_plan(
     raw_plan: Any,
     *,
     allow_unsupported_for_gate: bool = False,
+    require_founder_boundary: bool = False,
 ) -> Dict[str, Any]:
     """Fail-closed validation of model-proposed structured action plans.
 
@@ -95,10 +96,15 @@ def validate_structured_action_plan(
             "capability": capability,
         })
 
+    if require_founder_boundary and clean_steps[-1]["capability"] != "founder_signoff":
+        raise ValueError("Structured action plan must end with a mandatory founder_signoff boundary.")
+
+    plan_sha256 = hashlib.sha256(json.dumps(clean_steps, sort_keys=True).encode("utf-8")).hexdigest()
     return {
         "recommended_option": sanitize_text(str(raw_plan.get("recommended_option") or ""))[:80],
         "summary": sanitize_text(str(raw_plan.get("summary") or ""))[:300],
         "steps": clean_steps,
+        "plan_sha256": plan_sha256,
     }
 
 from ..antigravity import sanitize_text
@@ -337,7 +343,10 @@ def evaluate_opportunity_with_council(
         extracted = extract_structured_action_plan(str(model_res["reasoning"]))
         if extracted is not None:
             try:
-                base["validated_action_plan"] = validate_structured_action_plan(extracted)
+                base["validated_action_plan"] = validate_structured_action_plan(
+                    extracted,
+                    require_founder_boundary=True,
+                )
             except ValueError as exc:
                 base["action_plan_error"] = str(exc)
     return base

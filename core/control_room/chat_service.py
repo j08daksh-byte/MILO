@@ -220,6 +220,69 @@ class MiloChatService:
                 "source_states": report["source_states"], "counts": report["counts"],
             }
 
+        # Executive intelligence evaluation + autonomous queue (authenticated founder confirmation + allow_ai required)
+        m_exec_wf = re.match(
+            r"^\s*executive\s+workflow(?:\s+\[(synthetic|sanitized)\])?[:\s]+(.+)$",
+            cleaned,
+            re.IGNORECASE,
+        )
+        if m_exec_wf:
+            from ..business.autonomous_orchestrator import enqueue_authorized_business_workflow
+            from ..intelligence.coordinator import AutonomousIntelligenceCoordinator
+
+            cls_tag = (m_exec_wf.group(1) or "").lower()
+            p_class = (
+                "synthetic_non_sensitive"
+                if cls_tag == "synthetic"
+                else ("sanitized_architecture_summary" if cls_tag == "sanitized" else None)
+            )
+            if not confirm_goal_submit:
+                return (
+                    "Founder confirmation required (`confirm_goal_submit=True`) to plan and enqueue an intelligent autonomous workflow.",
+                    "deterministic_ceo_input_required",
+                    0,
+                    {"queued": False, "confirmation_required": True},
+                )
+            if not allow_ai:
+                return (
+                    "**Executive Workflow (`SKIPPED_ALLOW_AI_DISABLED`):**\nAI invocation is disabled (`allow_ai=False`); workflow not queued.",
+                    "deterministic_executive_evaluation",
+                    0,
+                    {"queued": False, "model_reasoning": {"status": "SKIPPED_ALLOW_AI_DISABLED", "cost_usd": 0.0}},
+                )
+            req_text = m_exec_wf.group(2).strip()
+            eval_res = AutonomousIntelligenceCoordinator(workspace_root=self.ws).evaluate_executive_opportunity(
+                req_text,
+                confirm_save=False,
+                complex_decision=True,
+                founder_authorized=True,
+                allow_ai=allow_ai,
+                payload_classification=p_class,
+            )
+            mr = eval_res.get("model_reasoning") or {}
+            v_plan = eval_res.get("validated_action_plan")
+            if mr.get("status") != "COMPLETED" or not v_plan:
+                err = eval_res.get("action_plan_error") or mr.get("error") or mr.get("status") or "Missing valid structured action plan."
+                return (
+                    f"**Executive Workflow Blocked (`{mr.get('status')}`):** {err}",
+                    "deterministic_executive_evaluation",
+                    int(mr.get("total_tokens") or 0),
+                    {"queued": False, **eval_res},
+                )
+            ckpt = enqueue_authorized_business_workflow(
+                self.ws,
+                req_text,
+                structured_action_plan=v_plan,
+                suppress_external_feedback=True,
+            )
+            return (
+                f"**Intelligent Autonomous Workflow Queued (`{ckpt['project_id']}`):** `{ckpt['status']}` "
+                f"(plan_sha256=`{ckpt['action_plan_sha256'][:12]}...`, supervisor will execute to founder review).",
+                "autonomous_business_workflow_queued",
+                int(mr.get("total_tokens") or 0),
+                {"queued": True, "checkpoint": ckpt, "evaluation": eval_res},
+            )
+
         # Executive intelligence evaluation (explicit privacy classification + founder confirmation required)
         m_exec_eval = re.match(
             r"^\s*executive\s+evaluate(?:\s+\[(synthetic|sanitized)\])?[:\s]+(.+)$",

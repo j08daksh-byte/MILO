@@ -382,7 +382,7 @@ def test_shared_quota_reserve_reconcile_interrupted_and_allow_ai_false(tmp_path:
     )
     assert r_to["model_reasoning"]["status"] == "UNCERTAIN_SPEND_HELD"
     q_to = json.loads(quota_path.read_text(encoding="utf-8"))
-    assert q_to["mission_tokens_used"] == 1682  # 1082 + 600 reserved preserved
+    assert q_to["mission_tokens_used"] == 1982  # 1082 + 900 reserved preserved
 
 
 def test_structured_action_plan_security_and_autonomous_e2e(tmp_path: Path) -> None:
@@ -497,3 +497,90 @@ def test_structured_action_plan_security_and_autonomous_e2e(tmp_path: Path) -> N
     completed_steps = [s for s in final_ckpt["steps_executed"] if s.get("status") == "COMPLETED"]
     assert len(completed_steps) == 2
     assert all(s.get("evidence_path") and (tmp_path / s["evidence_path"]).exists() for s in completed_steps)
+
+
+def test_reconciliation_plan_hash_binding_founder_boundary_and_chat_workflow(tmp_path: Path, monkeypatch) -> None:
+    import pytest
+    from core.business.autonomous_orchestrator import (
+        enqueue_authorized_business_workflow,
+        tick_authorized_business_workflows,
+    )
+    from core.business.ceo_planner import validate_structured_action_plan
+    from core.control_room.chat_service import MiloChatService
+    from core.council.free_provider_adapters import AdapterResponse
+    from core.council.intelligence_council import reconcile_historical_quota_discrepancy
+
+    _write_policy(tmp_path, no_billing_method_attached=False, payment_method_verified_absent=False)
+
+    # 1. Idempotent historical reconciliation preserves prior snapshot without double counting
+    q_path = tmp_path / "data" / "council" / "groq_quota_state.json"
+    q_path.parent.mkdir(parents=True, exist_ok=True)
+    q_path.write_text(
+        json.dumps({"rpm_used": 1, "tpm_used": 423, "rpd_used": 1, "tpd_used": 423, "mission_requests_used": 1, "mission_tokens_used": 423}),
+        encoding="utf-8",
+    )
+    r1 = reconcile_historical_quota_discrepancy(tmp_path, receipt_id="PROP-HIST-1", tokens=659, evidence_source="report.md")
+    r2 = reconcile_historical_quota_discrepancy(tmp_path, receipt_id="PROP-HIST-1", tokens=659, evidence_source="report.md")
+    assert r1["status"] == "RECONCILED"
+    assert r2["status"] == "ALREADY_RECONCILED"
+    assert json.loads(q_path.read_text(encoding="utf-8"))["mission_tokens_used"] == 1082
+    rec_log = json.loads((tmp_path / "data" / "council" / "groq_quota_reconciliations.json").read_text(encoding="utf-8"))
+    assert rec_log["PROP-HIST-1"]["prior_ledger_snapshot"]["mission_tokens_used"] == 423
+
+    # 2. Mandatory founder_signoff boundary enforced
+    with pytest.raises(ValueError, match="founder_signoff"):
+        validate_structured_action_plan(
+            {"steps": [{"title": "Build", "deliverable": "Site", "capability": "site_builder"}]},
+            require_founder_boundary=True,
+        )
+
+    # 3. Tampered bound action_plan fails closed in supervisor tick
+    ckpt_tamper = enqueue_authorized_business_workflow(
+        tmp_path,
+        "client: Tamper Check; build portal",
+        structured_action_plan={
+            "steps": [
+                {"title": "Build site", "deliverable": "Portal", "capability": "site_builder"},
+                {"title": "Founder review", "deliverable": "Sign-off", "capability": "founder_signoff"},
+            ]
+        },
+    )
+    ckpt_file = tmp_path / "data" / "business" / "autonomous_workflows" / f"{ckpt_tamper['project_id']}.json"
+    tampered = json.loads(ckpt_file.read_text(encoding="utf-8"))
+    tampered["action_plan"]["steps"][0]["title"] = "Tampered Step"
+    ckpt_file.write_text(json.dumps(tampered), encoding="utf-8")
+    tick_authorized_business_workflows(tmp_path, max_steps_per_tick=1, target_project_id=ckpt_tamper["project_id"])
+    assert json.loads(ckpt_file.read_text(encoding="utf-8"))["stage"] == "INVALID_AUTHORIZATION"
+
+    # 4. Authenticated Chat `executive workflow [synthetic]: ...` plans, binds hash, and queues
+    plan_json = json.dumps({
+        "recommended_option": "Option A",
+        "summary": "Build and verify synthetic portal.",
+        "steps": [
+            {"title": "Build portal", "deliverable": "HTML portal", "capability": "site_builder"},
+            {"title": "Verify portal", "deliverable": "Browser check", "capability": "browser_verify"},
+            {"title": "Founder signoff", "deliverable": "Approval", "capability": "founder_signoff"},
+        ],
+    })
+    monkeypatch.setenv("GROQ_API_KEY", "gsk_test_dummy_only")
+    monkeypatch.setattr(
+        "core.council.free_provider_adapters.GroqFreeAdapter.invoke",
+        lambda self, request: AdapterResponse(
+            provider_name="groq",
+            model="openai/gpt-oss-120b",
+            content=f"Recommend Option A.\n```json\n{plan_json}\n```",
+            prompt_tokens=80,
+            completion_tokens=110,
+            total_tokens=190,
+            cost_usd=0.0,
+        ),
+    )
+    chat = MiloChatService(tmp_path, state_provider=lambda: {}, summary_provider=lambda: "", goal_submitter=lambda *a, **k: {})
+    r_wf = chat.handle_user_message(
+        "executive workflow [synthetic]: client: Chat Workflow Co; build portal",
+        confirm_goal_submit=True,
+        allow_ai=True,
+    )
+    assert "Intelligent Autonomous Workflow Queued" in r_wf["assistant_message"]["content"]
+    assert r_wf["assistant_message"]["metadata"]["queued"] is True
+    assert r_wf["assistant_message"]["metadata"]["checkpoint"]["action_plan_sha256"]

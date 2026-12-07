@@ -816,7 +816,7 @@ class IntelligenceCouncilCoordinator:
                     "cost_usd": 0.0,
                     "error": reviewer.billing_block_reason,
                 }
-            estimated_tokens = 600
+            estimated_tokens = 900
             if not quota_state.reserve(estimated_tokens):
                 return {
                     "objective_id": objective_id,
@@ -836,11 +836,24 @@ class IntelligenceCouncilCoordinator:
             try:
                 req = AdapterRequest(
                     messages=[
-                        ChatMessage(role="system", content="You are MILO's executive council. Compare alternatives, challenge assumptions, identify risks, and give a concise recommendation."),
+                        ChatMessage(
+                            role="system",
+                            content=(
+                                "You are MILO's executive council. Compare alternatives, challenge assumptions, "
+                                "identify commercial risks, and give a concise recommendation.\n"
+                                "End your response with a ```json block strictly matching this schema:\n"
+                                '{"recommended_option": "string", "summary": "string", "steps": ['
+                                '{"title": "string", "deliverable": "string", '
+                                '"capability": "site_builder|browser_verify|founder_signoff"}]}\n'
+                                "Rules: allowed capabilities are ONLY site_builder, browser_verify, founder_signoff; "
+                                'the final step MUST have capability "founder_signoff"; '
+                                "never include shell commands, scripts, or unsupported actions."
+                            ),
+                        ),
                         ChatMessage(role="user", content=sanitized_summary),
                     ],
                     model="openai/gpt-oss-120b",
-                    max_tokens=500,
+                    max_tokens=850,
                     temperature=0.2,
                     estimated_cost_usd=0.0,
                 )
@@ -880,3 +893,83 @@ class IntelligenceCouncilCoordinator:
                     "cost_usd": 0.0,
                     "error": str(exc),
                 }
+
+
+def reconcile_historical_quota_discrepancy(
+    workspace_root: Path,
+    *,
+    receipt_id: str,
+    tokens: int,
+    evidence_source: str,
+    model: str = "openai/gpt-oss-120b",
+    cost_usd: float = 0.0,
+    github_receipt: str = "",
+) -> Dict[str, Any]:
+    """Idempotently reconcile provable historical Groq usage while preserving prior ledger snapshot."""
+    import os
+    import tempfile
+    from ..self_dev.gate import cross_process_file_lock
+    from .free_provider_adapters import ReviewQuotaState
+
+    if int(tokens) < 0:
+        raise ValueError("Reconciled tokens must be non-negative.")
+
+    ws = Path(workspace_root).resolve()
+    council_dir = ws / "data" / "council"
+    council_dir.mkdir(parents=True, exist_ok=True)
+    quota_path = council_dir / "groq_quota_state.json"
+    rec_path = council_dir / "groq_quota_reconciliations.json"
+    lock_path = council_dir / ".groq_reservations.lock"
+
+    def _atomic_write_json(p: Path, payload: Dict[str, Any]) -> None:
+        fd, tmp = tempfile.mkstemp(dir=p.parent, prefix=".grec_", suffix=".tmp")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump(payload, fh, indent=2)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp, p)
+        except Exception:
+            if os.path.exists(tmp):
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+            raise
+
+    with cross_process_file_lock(lock_path):
+        reconciliations: Dict[str, Any] = {}
+        if rec_path.exists():
+            loaded_rec = json.loads(rec_path.read_text(encoding="utf-8"))
+            if not isinstance(loaded_rec, dict):
+                raise ValueError("groq_quota_reconciliations.json is not a JSON object.")
+            reconciliations = loaded_rec
+        if receipt_id in reconciliations:
+            return {"status": "ALREADY_RECONCILED", "record": reconciliations[receipt_id]}
+
+        prior_snapshot: Dict[str, Any] = {}
+        if quota_path.exists():
+            loaded_q = json.loads(quota_path.read_text(encoding="utf-8"))
+            if not isinstance(loaded_q, dict):
+                raise ValueError("groq_quota_state.json is not a JSON object.")
+            prior_snapshot = dict(loaded_q)
+
+        qs = ReviewQuotaState(state_path=quota_path)
+        qs.record(int(tokens))
+        post_snapshot = json.loads(quota_path.read_text(encoding="utf-8"))
+
+        entry = {
+            "receipt_id": receipt_id,
+            "evidence_source": evidence_source,
+            "github_receipt": github_receipt,
+            "model": model,
+            "reconciled_tokens": int(tokens),
+            "reconciled_requests": 1,
+            "cost_usd": float(cost_usd),
+            "prior_ledger_snapshot": prior_snapshot,
+            "post_ledger_snapshot": post_snapshot,
+            "reconciled_at": datetime.now(timezone.utc).isoformat(),
+        }
+        reconciliations[receipt_id] = entry
+        _atomic_write_json(rec_path, reconciliations)
+        return {"status": "RECONCILED", "record": entry}
