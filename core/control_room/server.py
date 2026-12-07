@@ -206,6 +206,8 @@ def create_app(
 
     @app.on_event("startup")
     def _start_reminder_worker() -> None:
+        import os
+
         if os.environ.get("MILO_DISABLE_BACKGROUND_REMINDER_WORKER") == "1":
             return
         try:
