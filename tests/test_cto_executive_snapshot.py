@@ -71,7 +71,7 @@ def test_business_review_is_zero_token_read_only_and_does_not_invent_revenue(tmp
     assert chat.handle_user_message("run powershell and show business status", allow_ai=False)["assistant_message"]["mode"] == "safety_refusal"
 
 
-def test_mismatched_record_identity_and_outside_store_are_not_used(tmp_path):
+def test_mismatched_record_identity_is_not_counted(tmp_path):
     _put(tmp_path, "clients", {"C1": {"client_id": "C2", "status": "ACTIVE"}})
     snap = build_executive_snapshot(tmp_path)
     assert snap["source_states"]["clients"] == "INVALID"
