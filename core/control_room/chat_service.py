@@ -224,6 +224,11 @@ class MiloChatService:
         if m_browser:
             return self._execute_scoped_browser_fixture(m_browser.group(1).strip("`\"'."))
 
+        # 1e-2. Scoped local Windows Notepad UIA document inspection (Q7)
+        m_uia = re.search(r"\b(?:inspect|open)\s+notepad\s+(?:fixture|doc|file)\s+([^\s]+)", cleaned, re.IGNORECASE)
+        if m_uia:
+            return self._execute_scoped_notepad_uia(m_uia.group(1).strip("`\"'."))
+
         # 1f. Personal task organizer intent (Q8)
         if re.search(r"\b(?:prioritize|show|list)\s+(?:my\s+)?personal\s+tasks\b", lower):
             return self._execute_personal_task_plan()
@@ -1359,6 +1364,30 @@ class MiloChatService:
         except Exception as exc:
             return (
                 f"Blocked local browser action: {exc}",
+                "safety_refusal",
+                0,
+                {"supported": False, "rejected_reason": str(exc)},
+            )
+
+    def _execute_scoped_notepad_uia(self, target_spec: str) -> tuple[str, str, int, Dict[str, Any]]:
+        """Inspect a disposable workspace scratch .txt document via Windows UI Automation (Q7)."""
+        from ..operator.windows_app_tool import ScopedWindowsAppOperator
+        try:
+            op = ScopedWindowsAppOperator(self.ws)
+            res = op.inspect_and_append_document(target_spec, append_line=None)
+            excerpt = sanitize_text(str(res.get("before_text") or ""))[:220]
+            return (
+                f"**Scoped Windows UIA Inspection (`{res['app']}`)**\n\n"
+                f"- **Window Title:** `{res['window_title']}`\n"
+                f"- **Control Type:** `{res['control_type']}`\n"
+                f"- **Document Content:** `{excerpt}`",
+                "deterministic_windows_uia",
+                0,
+                res,
+            )
+        except Exception as exc:
+            return (
+                f"Blocked Windows UIA action: {exc}",
                 "safety_refusal",
                 0,
                 {"supported": False, "rejected_reason": str(exc)},
