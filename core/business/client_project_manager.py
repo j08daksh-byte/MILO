@@ -105,7 +105,7 @@ class ClientProjectManager:
         client_id: str,
         project_title: str,
         raw_founder_notes: str,
-        budget_usd: float = 0.0,
+        budget_usd: Optional[float] = None,
     ) -> ProjectPlan:
         """
         Extracts structured requirements and builds milestone architecture while
@@ -114,11 +114,12 @@ class ClientProjectManager:
         client = self.get_client(client_id)
         client_company = client.company_name if client else "Client Entity"
 
+        budget_str = f"${budget_usd:,.2f} USD" if (budget_usd is not None and budget_usd > 0) else "UNKNOWN (unspecified)"
         # 1. Fact Extraction
         verified_facts: List[str] = [
             f"Client identified as {client_company} (Account ID: {client_id})",
             f"Mandate title: '{project_title}'",
-            f"Authorized budget baseline: ${budget_usd:,.2f} USD",
+            f"Authorized budget baseline: {budget_str}",
         ]
 
         # 2. Assumption Identification
@@ -134,7 +135,7 @@ class ClientProjectManager:
             missing_info.append("Verified client technical contact email missing")
         if "timeline" not in raw_founder_notes.lower() and "deadline" not in raw_founder_notes.lower():
             missing_info.append("Hard project completion deadline not specified by client")
-        if budget_usd <= 0.0:
+        if budget_usd is None or budget_usd <= 0.0:
             missing_info.append("Commercial engagement budget allocation not established")
 
         # 4. Recommendations
@@ -151,21 +152,21 @@ class ClientProjectManager:
                 title="Discovery & Architecture Blueprint",
                 target_date="Day 5",
                 deliverable="System architecture specification and signed scope of work",
-                fee_allocation_usd=budget_usd * 0.30 if budget_usd > 0 else 5000.0,
+                fee_allocation_usd=(budget_usd * 0.30 if (budget_usd is not None and budget_usd > 0) else None),
             ),
             MilestonePlanItem(
                 milestone_id="M2_PROTOTYPE",
                 title="Vertical Slice Implementation & QA",
                 target_date="Day 15",
                 deliverable="Functional verified prototype with passing automated regression suite",
-                fee_allocation_usd=budget_usd * 0.40 if budget_usd > 0 else 8000.0,
+                fee_allocation_usd=(budget_usd * 0.40 if (budget_usd is not None and budget_usd > 0) else None),
             ),
             MilestonePlanItem(
                 milestone_id="M3_HANDOVER",
                 title="Final Review & Verified Acceptance Handover",
                 target_date="Day 25",
                 deliverable="Production package, documentation, and handover sign-off",
-                fee_allocation_usd=budget_usd * 0.30 if budget_usd > 0 else 5000.0,
+                fee_allocation_usd=(budget_usd * 0.30 if (budget_usd is not None and budget_usd > 0) else None),
             ),
         ]
 
@@ -175,7 +176,7 @@ class ClientProjectManager:
             title=project_title,
             scope_summary=raw_founder_notes[:300],
             milestones=milestones,
-            budget_usd=budget_usd,
+            budget_usd=budget_usd if (budget_usd is not None and budget_usd > 0) else None,
             risk_rating="LOW" if len(missing_info) == 0 else "MEDIUM",
             status="SCOPED",
             verified_facts=verified_facts,

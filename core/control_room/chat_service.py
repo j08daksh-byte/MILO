@@ -229,6 +229,28 @@ class MiloChatService:
         if m_ceo:
             return self._execute_ceo_business_workflow(m_ceo.group(1).strip(), confirm_save=confirm_goal_submit)
 
+        # COO project execution: convert milestones & execute next eligible local task
+        m_coo = re.fullmatch(
+            r"coo\s+(convert|execute)\s+project\s+([A-Za-z0-9_-]{3,80})",
+            cleaned,
+            re.IGNORECASE,
+        )
+        if m_coo:
+            from ..business.coo_executor import COOProjectExecutor
+
+            ex = COOProjectExecutor(self.ws)
+            act, pid = m_coo.group(1).lower(), m_coo.group(2)
+            try:
+                res = ex.convert_milestones_to_tasks(pid) if act == "convert" else ex.execute_next_task(pid)
+                return (
+                    f"**COO Project Execution (`{pid}`, `{act}`):** `{res.get('status', 'OK')}`",
+                    "deterministic_coo_execution",
+                    0,
+                    res,
+                )
+            except Exception as exc:
+                return f"COO execution error: {sanitize_text(str(exc))}", "deterministic_coo_error", 0, {"error": str(exc)}
+
         # Read-only integrated daily priorities and reminders (UDEV3 + Q3 Hinglish/English paraphrases).
         # Match the whole request so other operator and mutation intents remain unchanged.
         if re.fullmatch(

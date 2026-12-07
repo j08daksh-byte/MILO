@@ -150,7 +150,7 @@ def plan_ceo_business_workflow(
                 scope_items=scope_items,
                 deliverables=deliverables,
                 pricing_model=pricing_model,
-                amount_usd=explicit_budget if explicit_budget is not None else 0.0,
+                amount_usd=explicit_budget,
                 raw_client_inputs=clean,
             )
             approval_status = (
@@ -176,7 +176,7 @@ def plan_ceo_business_workflow(
                     client_id=client_id,
                     project_title=clean[:90],
                     raw_founder_notes=clean,
-                    budget_usd=explicit_budget if explicit_budget is not None else 0.0,
+                    budget_usd=explicit_budget,
                 )
                 milestone_count = len(getattr(proj, "milestones", []))
             else:

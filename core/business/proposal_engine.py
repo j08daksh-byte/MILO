@@ -73,16 +73,17 @@ class ProposalQuotationEngine:
         scope_items: List[str],
         deliverables: List[str],
         pricing_model: str = "fixed_fee",  # "fixed_fee", "monthly_retainer", "milestone_phased"
-        amount_usd: float = 25000.0,
+        amount_usd: Optional[float] = None,
         raw_client_inputs: str = "",
     ) -> ProposalDraft:
         """
         Drafts a commercial proposal. Sets approval_status to PENDING_FOUNDER_APPROVAL.
         """
+        amt_str = f"${amount_usd:,.2f} USD" if amount_usd is not None else "UNKNOWN (unspecified)"
         # Verified Facts
         verified_facts = [
             f"Client organization verified as: {client_company}",
-            f"Commercial pricing model: {pricing_model} (${amount_usd:,.2f} USD)",
+            f"Commercial pricing model: {pricing_model} ({amt_str})",
             f"Target deliverable count: {len(deliverables)} defined artifacts",
         ]
 
@@ -110,8 +111,8 @@ class ProposalQuotationEngine:
         pricing_structure = {
             "model": pricing_model,
             "total_contract_value_usd": amount_usd,
-            "mobilization_deposit_usd": amount_usd * 0.40 if pricing_model == "fixed_fee" else amount_usd,
-            "completion_balance_usd": amount_usd * 0.60 if pricing_model == "fixed_fee" else 0.0,
+            "mobilization_deposit_usd": (amount_usd * 0.40 if pricing_model == "fixed_fee" else amount_usd) if amount_usd is not None else None,
+            "completion_balance_usd": (amount_usd * 0.60 if pricing_model == "fixed_fee" else 0.0) if amount_usd is not None else None,
             "currency": "USD",
         }
 

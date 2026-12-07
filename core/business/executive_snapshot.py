@@ -112,6 +112,7 @@ def build_executive_snapshot(workspace_root: Path) -> dict[str, Any]:
         "pending_review_count": len(pending) if counts["proposals"] is not None else None,
         "inconsistent_proposals": inconsistent if counts["proposals"] is not None else None,
         "unlinked_records": unlinked,
+        "coo_execution": __import__("core.business.coo_executor", fromlist=["COOProjectExecutor"]).COOProjectExecutor(Path(workspace_root)).get_summary(),
     }
 
 
