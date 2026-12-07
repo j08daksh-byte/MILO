@@ -14,7 +14,7 @@ import logging
 import os
 import re
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
@@ -27,6 +27,113 @@ from ..paths import assert_dev_path_contained, is_production_root
 from ..security.local_credential_store import detect_secret_in_text
 from ..self_dev.gate import cross_process_file_lock
 from ..self_dev.goal_intake import GoalValidationError, resolve_allowed_goal
+
+
+def _parse_reminder_deadline(raw_text: str, now_local: Optional[datetime] = None) -> tuple[str, str, bool]:
+    """Extract clean reminder title and ISO deadline from natural EN/Hinglish text.
+
+    Returns (clean_title, iso_deadline, explicit_time_found). Never falsely assigns
+    current timestamp when a future time or unscheduled default applies.
+    """
+    now = now_local or datetime.now().astimezone()
+    txt = " ".join(str(raw_text or "").strip().split())
+    matched_span: Optional[tuple[int, int]] = None
+    deadline: Optional[datetime] = None
+
+    def _apply_hhmm(base: datetime, hour: int, minute: int, ampm: Optional[str]) -> datetime:
+        h = hour
+        if ampm:
+            ap = ampm.lower()
+            if ap == "pm" and h < 12:
+                h += 12
+            elif ap == "am" and h == 12:
+                h = 0
+        return base.replace(hour=max(0, min(23, h)), minute=max(0, min(59, minute)), second=0, microsecond=0)
+
+    # 1. Relative offset: "in 2 hours", "in 30 minutes", "2 ghante baad", "30 min baad"
+    m_rel = re.search(
+        r"\b(?:in\s+(\d+)\s*(minutes?|mins?|m|hours?|hrs?|h|days?|d)|(\d+)\s*(minutes?|mins?|ghante|ghanta|din)\s+baad)\b",
+        txt,
+        re.IGNORECASE,
+    )
+    if m_rel:
+        qty = int(m_rel.group(1) or m_rel.group(3))
+        unit = (m_rel.group(2) or m_rel.group(4)).lower()
+        if unit.startswith(("h", "ghant")):
+            deadline = now + timedelta(hours=qty)
+        elif unit.startswith(("d", "din")):
+            deadline = now + timedelta(days=qty)
+        else:
+            deadline = now + timedelta(minutes=qty)
+        matched_span = m_rel.span()
+
+    # 2. ISO date (+ optional time): "2026-12-10 14:30" or "on 2026-12-10 at 9am"
+    if deadline is None:
+        m_iso = re.search(
+            r"\b(?:on\s+)?(\d{4}-\d{2}-\d{2})(?:\s+(?:at\s+)?(\d{1,2})(?::(\d{2}))?\s*(am|pm)?)?\b",
+            txt,
+            re.IGNORECASE,
+        )
+        if m_iso:
+            base = datetime.strptime(m_iso.group(1), "%Y-%m-%d").replace(tzinfo=now.tzinfo)
+            if m_iso.group(2):
+                deadline = _apply_hhmm(base, int(m_iso.group(2)), int(m_iso.group(3) or 0), m_iso.group(4))
+            else:
+                deadline = base.replace(hour=9, minute=0, second=0, microsecond=0)
+            matched_span = m_iso.span()
+
+    # 3. Day keyword ("tomorrow", "kal", "today", "tonight", "aaj") + optional time/part-of-day
+    if deadline is None:
+        m_day = re.search(
+            r"\b(tomorrow|kal|today|tonight|aaj)"
+            r"(?:\s+(?:(morning|subah)|(afternoon|dopahar)|(evening|shaam)|(night|raat)))?"
+            r"(?:\s+(?:at\s+)?(\d{1,2})(?::(\d{2}))?\s*(am|pm|baje)?)?\b",
+            txt,
+            re.IGNORECASE,
+        )
+        if m_day:
+            day_kw = m_day.group(1).lower()
+            base = now + timedelta(days=1) if day_kw in ("tomorrow", "kal") else now
+            if m_day.group(6):
+                hr = int(m_day.group(6))
+                mn = int(m_day.group(7) or 0)
+                ap = m_day.group(8)
+                if ap and ap.lower() == "baje":
+                    ap = "pm" if (m_day.group(4) or m_day.group(5) or day_kw == "tonight") and hr < 12 else None
+                deadline = _apply_hhmm(base, hr, mn, ap)
+            elif m_day.group(2):
+                deadline = base.replace(hour=9, minute=0, second=0, microsecond=0)
+            elif m_day.group(3):
+                deadline = base.replace(hour=14, minute=0, second=0, microsecond=0)
+            elif m_day.group(4):
+                deadline = base.replace(hour=18, minute=0, second=0, microsecond=0)
+            elif m_day.group(5) or day_kw == "tonight":
+                deadline = base.replace(hour=21, minute=0, second=0, microsecond=0)
+            else:
+                deadline = base.replace(hour=9, minute=0, second=0, microsecond=0)
+            matched_span = m_day.span()
+
+    # 4. Bare time ("at 6:30 pm", "6 pm", "9 baje")
+    if deadline is None:
+        m_tm = re.search(r"\b(?:at\s+)?(\d{1,2})(?::(\d{2}))?\s*(am|pm|baje)\b", txt, re.IGNORECASE)
+        if m_tm:
+            ap = m_tm.group(3).lower()
+            cand = _apply_hhmm(now, int(m_tm.group(1)), int(m_tm.group(2) or 0), ap if ap in ("am", "pm") else None)
+            if cand <= now:
+                cand = cand + timedelta(days=1)
+            deadline = cand
+            matched_span = m_tm.span()
+
+    if matched_span is not None:
+        before = txt[:matched_span[0]].strip()
+        after = txt[matched_span[1]:].strip()
+        clean_title = " ".join(p for p in (before, re.sub(r"^(?:to|about|for|ki)\s+", "", after, flags=re.IGNORECASE)) if p).strip(" ,.-:")
+        if not clean_title:
+            clean_title = txt
+        return sanitize_text(clean_title)[:160], deadline.isoformat(), True
+
+    default_due = (now + timedelta(hours=24)).replace(second=0, microsecond=0)
+    return sanitize_text(txt)[:160], default_due.isoformat(), False
 
 
 _SIMPLE_GREETING_RE = re.compile(
@@ -233,35 +340,43 @@ class MiloChatService:
                 "source_states": report["source_states"], "counts": report["counts"],
             }
 
-        # Natural-language reminders (English & Hinglish) via ReminderManager
+        # Natural-language reminders (English & Hinglish) via ReminderManager with timed deadline parsing
         m_rem_add = re.match(
-            r"^(?:please\s+)?(?:remind\s+me\s+(?:to|about)\s+|yaad\s+dilana\s+|reminder\s+(?:add|set|create)[:\s]+)(.+)$",
+            r"^(?:please\s+)?(?:remind\s+me\s+(?:(?:to|about)\s+)?|yaad\s+dilana\s+|reminder\s+(?:add|set|create)[:\s]+)(.+)$",
             cleaned,
             re.IGNORECASE,
         )
         if m_rem_add:
             from ..assistant import ReminderManager
 
-            rem_title = sanitize_text(" ".join(m_rem_add.group(1).strip().split()))[:160]
+            raw_rem = m_rem_add.group(1).strip()
+            rem_title, due_iso, has_explicit_due = _parse_reminder_deadline(raw_rem)
             if not rem_title:
-                return ("Sure — what should I remind you about?", "deterministic_reminder_help", 0, {})
+                return ("Sure — what should I remind you about, and when?", "deterministic_reminder_help", 0, {})
             rm = ReminderManager(self.ws, self.ws / "data" / "assistant" / "reminders.json")
             rem_id = f"rem_{uuid.uuid4().hex[:8]}"
             item = rm.add_reminder(
                 reminder_id=rem_id,
                 title=rem_title,
-                target_deadline=datetime.now(timezone.utc).isoformat(),
+                target_deadline=due_iso,
                 objective_id="companion_chat",
             )
+            due_human = datetime.fromisoformat(due_iso).strftime("%Y-%m-%d %H:%M %Z").strip()
+            due_note = f"Due: **{due_human}**" if has_explicit_due else f"Defaulted to **+24h ({due_human})** (mention a time like *tomorrow at 9am* to schedule precisely)"
             is_hinglish = "yaad" in lower
             reply = (
-                f"Done Daksh — yaad rakh liya: **{rem_title}** (`{item.reminder_id}`)."
+                f"Done Daksh — yaad rakh liya: **{rem_title}** ({due_note}, `{item.reminder_id}`)."
                 if is_hinglish
-                else f"Done, Daksh — I've saved your reminder: **{rem_title}** (`{item.reminder_id}`)."
+                else f"Done, Daksh — reminder saved: **{rem_title}** ({due_note}, `{item.reminder_id}`)."
             )
-            return (reply, "deterministic_reminder_created", 0, {"reminder": item.to_dict()})
+            return (
+                reply,
+                "deterministic_reminder_created",
+                0,
+                {"reminder": item.to_dict(), "explicit_deadline_parsed": has_explicit_due},
+            )
 
-        if re.search(r"\b(reminders?|yaad\s+rakhna)\b", lower) and any(
+        if re.search(r"\b(reminders?|yaad\s+dilana|yaad\s+rakhna)\b", lower) and any(
             k in lower for k in ("show", "list", "my", "mere", "dikhao", "batao", "check", "what", "kya")
         ):
             from ..assistant import ReminderManager
@@ -270,17 +385,78 @@ class MiloChatService:
             active = rm.update_all_severities()
             if not active:
                 return (
-                    "You don't have any active reminders right now. Say *\"remind me to ...\"* or *\"yaad dilana ...\"* anytime!",
+                    "You don't have any active reminders right now. Say *\"remind me tomorrow at 9am to ...\"* or *\"yaad dilana in 2 hours ...\"* anytime!",
                     "deterministic_reminders_list",
                     0,
                     {"count": 0, "reminders": []},
                 )
-            lines = [f"- **{r.title}** (`{r.reminder_id}`)" for r in active[:8]]
+            lines = [f"- **{r.title}** — due `{r.target_deadline[:16].replace('T', ' ')}` (`{r.reminder_id}`)" for r in active[:8]]
             return (
                 f"Here are your **{len(active)} active reminder(s)**:\n\n" + "\n".join(lines),
                 "deterministic_reminders_list",
                 0,
                 {"count": len(active), "reminders": [r.to_dict() for r in active[:8]]},
+            )
+
+        # Conversational memory store & recall (MultiTierMemoryManager)
+        m_mem_store = re.match(r"^(?:please\s+)?(?:remember\s+(?:that\s+)?|yaad\s+rakhna\s+(?:ki\s+)?)(.+)$", cleaned, re.IGNORECASE)
+        if m_mem_store:
+            from ..intelligence.memory_manager import MemoryTier, MultiTierMemoryManager
+
+            fact = sanitize_text(" ".join(m_mem_store.group(1).strip().split()))[:400]
+            if detect_secret_in_text(fact):
+                return ("Blocked: I won't store secrets or API keys in memory.", "safety_refusal", 0, {"supported": False})
+            mm = MultiTierMemoryManager(self.ws)
+            rec_id = mm.store_memory(
+                MemoryTier.PROJECT_CONTEXT,
+                f"companion_note/{uuid.uuid4().hex[:8]}",
+                fact,
+                importance=4,
+                trust_level="founder_note",
+            )
+            return (f"Got it, Daksh — I'll remember: **{fact}** (`{rec_id}`).", "deterministic_memory_saved", 0, {"record_id": rec_id})
+
+        m_mem_recall = re.match(r"^(?:what\s+do\s+you\s+remember\s+about|memory\s+(?:check|search)|recall)\s+(.+)$", cleaned, re.IGNORECASE)
+        if m_mem_recall:
+            from ..intelligence.memory_manager import MultiTierMemoryManager
+
+            q = sanitize_text(m_mem_recall.group(1).strip())
+            pack = MultiTierMemoryManager(self.ws).build_grounded_context_pack(query=q, max_tokens_budget=400, max_items=4)
+            if not pack.get("items_count"):
+                return (f"I don't have saved memory matching **{q}** yet. Say *\"remember that ...\"* to save anything important.", "deterministic_memory_recall", 0, pack)
+            return (
+                f"Found **{pack['items_count']} memory item(s)** for **{q}**:\n\n{pack['context_pack_text'][:700]}",
+                "deterministic_memory_recall",
+                0,
+                pack,
+            )
+
+        # Conversational business proposal preview with inline confirmation card
+        m_biz_prep = re.match(
+            r"^(?:prepare\s+(?:a\s+)?(?:business\s+plan|proposal)|create\s+(?:a\s+)?proposal)\s+(?:for\s+)?(.+)$",
+            cleaned,
+            re.IGNORECASE,
+        )
+        if m_biz_prep:
+            from ..business.ceo_planner import plan_ceo_business_workflow
+
+            req_txt = sanitize_text(m_biz_prep.group(1).strip())
+            preview = plan_ceo_business_workflow(self.ws, req_txt, confirm_save=False)
+            return (
+                f"**Draft Business Plan Preview (`{preview['proposal_id']}`)** for **{preview['client_company']}**\n\n"
+                + "\n".join(f"- {d}" for d in preview["deliverables"][:4])
+                + "\n\nClick **Confirm & Run** below if you want MILO to queue and build the local prototype.",
+                "deterministic_business_confirmation",
+                0,
+                {
+                    "requires_confirmation": True,
+                    "suggested_goal": {
+                        "title": f"Autonomous Business Workflow: {preview['client_company']}",
+                        "allowed_target_files": ["data/business", "data/site_builds"],
+                        "goal_text": f"autonomous business workflow: {req_txt}",
+                    },
+                    "preview": preview,
+                },
             )
 
         # Executive intelligence evaluation + autonomous queue (authenticated founder confirmation + allow_ai required)
@@ -857,9 +1033,9 @@ class MiloChatService:
                 {"milestone_id": sdata.get("milestone_id")},
             )
 
-        # 6. Deterministic status / doing / health / quota / friendly greeting queries (0 tokens)
+        # 6. Deterministic status / doing / health / quota / friendly greeting queries (0 tokens when AI is off)
         is_short_greeting = bool(_SIMPLE_GREETING_RE.match(lower))
-        if is_short_greeting:
+        if is_short_greeting and not (allow_ai and self._ai_responder is not None):
             act_props = [p for p in pending_props if "DEMO" not in str(p.get("proposal_id") or "").upper()]
             is_hinglish = any(m in lower for m in _HINGLISH_GREETING_MARKERS)
             is_thanks = any(w in lower for w in ("thanks", "thank you", "shukriya", "dhanyawad"))
@@ -891,9 +1067,13 @@ class MiloChatService:
 
         is_open_ended_ai_query = bool(
             allow_ai
-            and re.search(
-                r"\b(explain|plan|compare|suggest|recommend|strategy|roadmap|analyze|analyse|write|design|prioritize|why does|how does)\b",
-                lower,
+            and (
+                is_short_greeting
+                or _FOLLOWUP_RE.match(lower)
+                or re.search(
+                    r"\b(explain|plan|compare|suggest|recommend|strategy|roadmap|analyze|analyse|write|design|prioritize|why does|how does)\b",
+                    lower,
+                )
             )
         )
         if not is_open_ended_ai_query and _PROVIDER_QUOTA_QUERY_RE.search(lower):

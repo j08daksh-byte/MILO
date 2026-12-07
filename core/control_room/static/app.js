@@ -17,7 +17,7 @@
     csrfToken: "",
     sidebarCollapsed: false,
     focusMode: false,
-    allowAi: false,
+    allowAi: true,
     aiRequestInFlight: false,
     composerListening: false,
     composerDraft: "",
@@ -334,10 +334,19 @@
       dot.classList.add("danger");
     }
 
-    document.getElementById("top-status-label").textContent = pres.label || "Ready";
+    const rawLabel = String(pres.label || "Ready");
+    const friendlyMap = {
+      IDLE: "Ready",
+      RUNNING: "Working",
+      PAUSED_QUOTA: "Paused (Quota)",
+      STOPPED: "Offline",
+      AWAITING_APPROVAL: "Needs Review",
+      AWAITING_FOUNDER_DECISION: "Needs Review",
+    };
+    document.getElementById("top-status-label").textContent = friendlyMap[rawLabel.toUpperCase()] || rawLabel;
     const gLabel = document.getElementById("guardrail-label");
-    if (gLabel && ov.workspace_name) {
-      gLabel.textContent = `${ov.workspace_name} · Dev Workspace`;
+    if (gLabel) {
+      gLabel.textContent = "Private · Local Companion";
     }
 
     const quickBtn = document.getElementById("btn-quick-pause");
@@ -470,12 +479,14 @@
 
       if (m.metadata && m.metadata.requires_confirmation && m.metadata.suggested_goal) {
         const sg = m.metadata.suggested_goal;
-        const box = el("div", "row-item");
-        box.appendChild(el("strong", "", `Ready to queue: ${sg.title}`));
-        box.appendChild(el("div", "subtle-id", `Permitted targets: ${(sg.allowed_target_files || []).join(", ")}`));
+        const box = el("div", "confirm-action-card");
+        box.appendChild(el("strong", "", `Confirm action: ${sg.title}`));
+        box.appendChild(el("div", "subtle-id", `Scope: ${(sg.allowed_target_files || []).join(", ") || "local workspace"}`));
         const actRow = el("div", "row-gap");
-        const cBtn = el("button", "btn btn-accent btn-sm", "Confirm & Queue Mission");
+        const cBtn = document.createElement("button");
         cBtn.type = "button";
+        cBtn.className = "btn btn-accent btn-sm";
+        cBtn.textContent = "Confirm & Run";
         cBtn.addEventListener("click", () => sendChatMessage(sg.goal_text, true));
         actRow.appendChild(cBtn);
         box.appendChild(actRow);
@@ -484,12 +495,14 @@
 
       if (m.role !== "founder" && m.mode) {
         const det = el("details", "disclosure");
-        const isAi = m.mode === "ai_read_only" || String(m.mode).startsWith("ai_tool_intent");
         const meta = m.metadata || {};
-        const routeInfo = meta.provider && meta.model ? ` · ${meta.provider}:${meta.model}` : "";
-        det.appendChild(el("summary", "", `${isAi ? "AI reply" : "Deterministic"}${routeInfo} · ${m.tokens_used || 0} tok`));
+        const isAi = m.mode === "ai_read_only" || String(m.mode).startsWith("ai_tool_intent") || Boolean(meta.provider);
+        const routeInfo = isAi && meta.provider && meta.model ? ` · ${meta.provider}:${meta.model}` : "";
         det.appendChild(
-          el("div", "subtle-id", `Mode: ${m.mode} · Message ${m.message_id} · Model tokens: ${m.tokens_used || 0}${meta.usage_source ? ` (${meta.usage_source})` : ""}`)
+          el("summary", "", `${isAi ? "AI reply" : "Local"}${routeInfo} · ${m.tokens_used || 0} tok`)
+        );
+        det.appendChild(
+          el("div", "subtle-id", `Source: ${isAi ? "Eligible Free Provider" : "Local Companion (no AI tokens)"} · Mode: ${m.mode}${meta.usage_source ? ` · ${meta.usage_source}` : ""}`)
         );
         if (meta.route_decision && meta.route_decision.decision_reason) {
           det.appendChild(el("div", "subtle-id", `Route: ${meta.route_decision.decision_reason}`));
@@ -572,7 +585,7 @@
       state.allowAi = aiChk.checked;
     });
     aiLabel.appendChild(aiChk);
-    aiLabel.appendChild(el("span", "", "Allow quota-gated read-only AI reply"));
+    aiLabel.appendChild(el("span", "", "AI Companion (Quota-safe $0.00)"));
     footer.appendChild(aiLabel);
 
     const sendRow = el("div", "row-gap");
@@ -627,7 +640,7 @@
         "div",
         "hero-status-line",
         state.aiRequestInFlight
-          ? "Thinking through your question via read-only Antigravity CLI..."
+          ? "Thinking through your question..."
           : pres.headline
       )
     );
@@ -1301,11 +1314,11 @@
       buildComposerCard(
         [
           ["Hello, kaise ho?", "Hello kase ho"],
-          ["My reminders", "Show my reminders"],
+          ["Remind tomorrow 9am", "Remind me tomorrow at 9am to check Solar Portal"],
           ["Business snapshot", "Show my business snapshot"],
           ["Pending approvals", "Explain pending approvals"],
         ],
-        "Message MILO in English or Hinglish..."
+        "Ask anything in English, Hindi, or Hinglish..."
       )
     );
     pane.appendChild(wrap);

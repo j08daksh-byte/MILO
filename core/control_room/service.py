@@ -266,6 +266,20 @@ class ControlRoomService:
 
     def _get_chat_quota_state(self, provider: str) -> ReviewQuotaState:
         """Return durable per-provider quota reservation tracker reusing ReviewQuotaState."""
+        if provider == "groq":
+            q_path = assert_dev_path_contained(
+                self.ws / "data" / "council" / "groq_quota_state.json",
+                self.ws,
+            )
+            return ReviewQuotaState(
+                rpm_limit=24,
+                tpm_limit=6400,
+                rpd_limit=800,
+                tpd_limit=160000,
+                max_mission_requests=25,
+                max_mission_tokens=50000,
+                state_path=q_path,
+            )
         q_path = assert_dev_path_contained(
             self.ws / "data" / "council" / f"chat_{provider}_quota_state.json",
             self.ws,
@@ -327,7 +341,10 @@ class ControlRoomService:
         legacy_serialized = f"{legacy_sys}\n\n{legacy_ctx}"
 
         if is_public:
-            sys_part = 'MILO PUBLIC_SYNTHETIC read-only. Reply JSON: {"response_type":"chat_reply","reply":"<concise>"}'
+            sys_part = (
+                "MILO companion (PUBLIC_SYNTHETIC). Reply naturally in English, Hindi, or Hinglish matching the user, "
+                'concise and warm. Reply ONLY JSON: {"response_type":"chat_reply","reply":"<concise natural reply>"}'
+            )
             ctx_part = f"Q: {compactor.compact_prompt(safe_prompt, max_chars=900)}"
             tool_attached = False
         else:
@@ -338,13 +355,18 @@ class ControlRoomService:
             )
             if tool_attached:
                 sys_part = (
-                    "MILO READ-ONLY advisory+tool-intent. No shell/E:\\MILO/secrets. "
+                    "MILO personal companion READ-ONLY advisory+tool-intent. Reply warmly in user language (English/Hindi/Hinglish). "
+                    "No shell/E:\\MILO/secrets. "
                     'JSON chat: {"response_type":"chat_reply","reply":"<answer>"} OR '
                     'intent(discover_files|write_briefing|operator_pipeline|organize_files|mission_briefing|status_snapshot|pending_approvals): '
                     '{"response_type":"tool_intent","intent_name":"...","parameters":{},"explanation":"..."}'
                 )
             else:
-                sys_part = 'MILO READ-ONLY advisory. No shell/E:\\MILO/secrets. Reply JSON: {"response_type":"chat_reply","reply":"<concise answer>"}'
+                sys_part = (
+                    "You are MILO, Daksh's warm personal AI companion. Reply naturally in English, Hindi, or Hinglish matching the user, "
+                    "using conversation history when relevant. No shell/E:\\MILO/secrets. "
+                    'Reply ONLY JSON: {"response_type":"chat_reply","reply":"<concise natural reply>"}'
+                )
             bounded_hist = _sanitize_public_text(snapshot.get("bounded_history") or "", limit=420)
             hist_line = f"\nRecent:\n{compactor.compact_prompt(bounded_hist, max_chars=360)}" if bounded_hist else ""
             compact_q = compactor.compact_prompt(safe_prompt, max_chars=900)
@@ -392,6 +414,7 @@ class ControlRoomService:
         decision = CapabilityRouter.select_intelligence_route(
             prompt=prompt,
             workspace_root=self.ws,
+            speed_priority=True,
             economy=econ,
             telemetry=self.provider_telemetry,
             probe_runtime=True,
@@ -542,9 +565,10 @@ class ControlRoomService:
                         ChatMessage(role="user", content=user_part),
                     ],
                     model=model_id,
-                    temperature=0.2,
+                    temperature=0.35,
                     max_tokens=512,
                     estimated_cost_usd=0.0,
+                    metadata={"response_format": {"type": "json_object"}} if provider == "groq" else {},
                 )
                 resp = adapter_obj.invoke(req)
                 latency_ms = round(float(resp.latency_ms or (time.monotonic() - t0) * 1000.0), 2)

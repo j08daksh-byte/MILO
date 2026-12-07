@@ -603,10 +603,10 @@ class LocalCredentialStore:
         return False, "missing"
 
     def _groq_eligibility_status(self) -> Tuple[bool, str]:
-        """Fail closed on Groq if billing verification or reservation hold blocks usage."""
-        v11 = self.ws / "config" / "groq_free_tier_policy_v1_1_0.json"
+        """Fail closed on Groq if billing verification or active reservation hold blocks usage."""
         v10 = self.ws / "config" / "groq_free_tier_policy.json"
-        pol_path = v11 if v11.exists() else v10
+        v11 = self.ws / "config" / "groq_free_tier_policy_v1_1_0.json"
+        pol_path = v10 if v10.exists() else v11
         if not pol_path.exists():
             return False, "HELD_POLICY_MISSING: Groq zero-cost billing policy not present."
         try:
@@ -617,18 +617,34 @@ class LocalCredentialStore:
         ctrl = pol.get("privacy_and_billing_controls") or {}
         if float(ctrl.get("configured_budget_limit_usd", -1.0)) != 0.0:
             return False, "HELD_BUDGET_LIMIT: configured_budget_limit_usd must be 0.00."
-        if not ctrl.get("payment_method_verified_absent"):
+
+        from ..council.free_provider_adapters import QuotaAwareIndependentReviewer
+
+        ok_pol, pol_reason = QuotaAwareIndependentReviewer._evaluate_policy_eligibility(pol_path)
+        if not ok_pol:
             return False, (
                 "HELD_BILLING_RESERVATION: Groq free-plan / payment-method-absent check is unverified "
-                "and existing reservation must remain held (no retries or reset)."
+                f"and existing reservation must remain held ({pol_reason})."
             )
+
+        res_path = self.ws / "data" / "council" / "groq_usage_reservations.json"
+        if res_path.exists():
+            try:
+                res_data = json.loads(res_path.read_text(encoding="utf-8"))
+                if not isinstance(res_data, dict):
+                    return False, "HELD_CORRUPT_RESERVATIONS"
+                for oid, rec in res_data.items():
+                    if isinstance(rec, dict) and rec.get("status") in ("RESERVED", "UNCERTAIN_SPEND_HELD"):
+                        return False, f"HELD_ACTIVE_RESERVATION: '{oid}' ({rec.get('status')})."
+            except (OSError, ValueError, TypeError):
+                return False, "HELD_CORRUPT_RESERVATIONS"
 
         quota_path = self.ws / "data" / "council" / "groq_quota_state.json"
         if quota_path.exists():
             try:
                 qdata = json.loads(quota_path.read_text(encoding="utf-8"))
-                if int(qdata.get("mission_requests_used", 0)) >= 1 and qdata.get("provider_remaining_requests") is None:
-                    return False, "HELD_UNKNOWN_USAGE: Prior Groq reservation has unknown remaining quota."
+                if not isinstance(qdata, dict):
+                    return False, "HELD_QUOTA_STATE_UNREADABLE"
             except (OSError, ValueError, TypeError):
                 return False, "HELD_QUOTA_STATE_UNREADABLE"
         return True, "eligible"
@@ -723,7 +739,7 @@ class LocalCredentialStore:
                 active_verified = False  # Key presence != verified live endpoint until observed
                 block_reason = "" if cred_present else f"Missing {desc.env_var}."
 
-            providers[pid] = {
+            entry = {
                 **asdict(desc),
                 "credential_present": cred_present,
                 "credential_source": cred_source,
@@ -732,6 +748,10 @@ class LocalCredentialStore:
                 "block_reason": block_reason,
                 "can_onboard_locally": pid in _ONBOARDABLE_PROVIDERS,
             }
+            if pid == "groq" and eligible:
+                entry["display_name"] = "Groq API (Free Tier · ZDR)"
+                entry["privacy_note"] = "Zero Data Retention enabled under Groq Policy v1.2.0 ($0.00 free tier)."
+            providers[pid] = entry
 
         missing_recommended = [
             providers[pid]

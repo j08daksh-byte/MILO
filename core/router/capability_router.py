@@ -350,7 +350,12 @@ class CapabilityRouter:
             ),
             ("openrouter", "meta-llama/llama-3.3-70b-instruct:free", "advisory_model", "medium"),
             ("cerebras", "llama-3.3-70b", "advisory_model", "medium"),
-            ("groq", "openai/gpt-oss-120b", "independent_reviewer", "medium"),
+            (
+                "groq",
+                "openai/gpt-oss-120b",
+                "independent_reviewer" if category == TaskCategory.INDEPENDENT_REVIEW else "advisory_model",
+                "medium",
+            ),
         ]
 
         providers_map = inventory.get("providers") or {}
@@ -420,6 +425,11 @@ class CapabilityRouter:
                         score += 8.0
                 elif pid == "openrouter":
                     score += 20.0 if category in (TaskCategory.CONVERSATION_QA, TaskCategory.STRUCTURED_PLANNING) else 8.0
+                elif pid == "groq":
+                    if not needs_tools and category in (TaskCategory.CONVERSATION_QA, TaskCategory.STRUCTURED_PLANNING, TaskCategory.SENSITIVE_PRIVATE):
+                        score += 30.0
+                        if speed_priority:
+                            score += 10.0
 
                 if not may_train:
                     score += 6.0  # privacy margin bonus
