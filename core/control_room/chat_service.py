@@ -219,6 +219,23 @@ class MiloChatService:
         if org_intent is not None:
             return self._execute_file_organize(cleaned, org_intent, confirm_apply=confirm_goal_submit)
 
+        # 1e. Scoped local HTML fixture browser workflow (Q6)
+        m_browser = re.search(r"\b(?:inspect|browse|open)\s+local\s+(?:html|fixture)\s+([^\s]+)", cleaned, re.IGNORECASE)
+        if m_browser:
+            return self._execute_scoped_browser_fixture(m_browser.group(1).strip("`\"'."))
+
+        # 1f. Personal task organizer intent (Q8)
+        if re.search(r"\b(?:prioritize|show|list)\s+(?:my\s+)?personal\s+tasks\b", lower):
+            return self._execute_personal_task_plan()
+        m_add_task = re.match(r"^\s*add\s+personal\s+task[:\s]+(.+)$", cleaned, re.IGNORECASE)
+        if m_add_task:
+            return self._execute_add_personal_task(m_add_task.group(1).strip())
+
+        # 1g. Persistent task memory deterministic query (Q9)
+        m_mem = re.search(r"(?:recall\s+task\s+memory|task\s+history\s+query|what\s+did\s+we\s+complete\s+for)\s+(.+)$", cleaned, re.IGNORECASE)
+        if m_mem:
+            return self._execute_task_memory_query(m_mem.group(1).strip("`\"'.?!"))
+
         # 2a. Deterministic website builder / autonomous dev loop query
         if re.search(r"\b(build website|generate website|fashion website|aurelia website|site preview|autonomous dev loop|nova horology)\b", lower):
             from ..site_builder.orchestrator import SiteBuilderOrchestrator
@@ -1315,4 +1332,91 @@ class MiloChatService:
             f"ai_tool_intent:{intent_name}",
             ai_tokens,
             {**ai_meta, **meta, "validated_tool_intent": intent_name, "source_handler_mode": mode},
+        )
+
+    def _execute_scoped_browser_fixture(self, target_spec: str) -> tuple[str, str, int, Dict[str, Any]]:
+        """Execute allowlisted local HTML fixture inspection via ScopedBrowserOperator (Q6)."""
+        from ..operator.browser_tool import ScopedBrowserOperator
+        try:
+            op = ScopedBrowserOperator(self.ws)
+            res = op.run_fixture_workflow(
+                target_spec,
+                actions=[
+                    {"action": "read_title"},
+                    {"action": "extract_text", "selector": "body"},
+                ],
+            )
+            excerpt = sanitize_text(str(res.get("extracted", {}).get("body") or ""))[:220]
+            return (
+                f"**Scoped Local Browser Inspection (`{res['channel']}`)**\n\n"
+                f"- **Target:** `{res['target_url']}`\n"
+                f"- **Title:** `{res['final_title']}`\n"
+                f"- **Body Excerpt:** `{excerpt}`",
+                "deterministic_scoped_browser",
+                0,
+                res,
+            )
+        except Exception as exc:
+            return (
+                f"Blocked local browser action: {exc}",
+                "safety_refusal",
+                0,
+                {"supported": False, "rejected_reason": str(exc)},
+            )
+
+    def _execute_personal_task_plan(self) -> tuple[str, str, int, Dict[str, Any]]:
+        """Prioritize active personal objectives via existing PersonalObjectivesManager (Q8)."""
+        from ..assistant.personal_objectives import PersonalObjectivesManager
+        mgr = PersonalObjectivesManager(self.ws)
+        plan = mgr.get_prioritized_plan()
+        if not plan.get("prioritized"):
+            return (
+                f"**Personal Task Organizer:** {plan.get('missing_data_notice') or 'No active tasks.'}",
+                "deterministic_task_organizer",
+                0,
+                plan,
+            )
+        lines = [
+            f"- `{t['objective_id']}` **{t['title']}** (score={t['score']}, action={t['recommended_action']})"
+            for t in plan["prioritized"][:8]
+        ]
+        note = f"\n\n- **Missing Data Notice:** {plan['missing_data_notice']}" if plan.get("missing_data_notice") else ""
+        return (
+            "**Prioritized Personal Tasks:**\n" + "\n".join(lines) + note,
+            "deterministic_task_organizer",
+            0,
+            plan,
+        )
+
+    def _execute_add_personal_task(self, title: str) -> tuple[str, str, int, Dict[str, Any]]:
+        """Create a validated reversible local task in PersonalObjectivesManager (Q8)."""
+        from ..assistant.personal_objectives import PersonalObjectivesManager
+        mgr = PersonalObjectivesManager(self.ws)
+        oid = f"TASK-{uuid.uuid4().hex[:8].upper()}"
+        obj = mgr.create_objective(objective_id=oid, title=title, description=f"Local personal task: {title}")
+        return (
+            f"Added personal task `{obj.objective_id}`: **{obj.title}** (saved to local objectives store).",
+            "deterministic_task_organizer",
+            0,
+            {"objective_id": obj.objective_id, "title": obj.title},
+        )
+
+    def _execute_task_memory_query(self, query: str) -> tuple[str, str, int, Dict[str, Any]]:
+        """Answer deterministic task-history queries via PersistentTaskMemory (Q9)."""
+        from ..context.task_memory import PersistentTaskMemory
+        mem = PersistentTaskMemory(self.ws)
+        mem.sync_task_records()
+        ans = mem.answer_task_history_query(query)
+        obs_lines = [
+            f"- `{o['task_id']}` (`{o['source']}`, `{o['outcome']}`): {o['summary']}"
+            for o in ans.get("observations", [])
+        ] or ["- None matched."]
+        sug_lines = [f"- {s}" for s in ans.get("suggestions", [])]
+        return (
+            f"**Persistent Task Memory (`{ans['status']}`):**\n"
+            "**Observations:**\n" + "\n".join(obs_lines)
+            + "\n\n**Suggestions (read-only):**\n" + "\n".join(sug_lines),
+            "deterministic_task_memory",
+            0,
+            ans,
         )

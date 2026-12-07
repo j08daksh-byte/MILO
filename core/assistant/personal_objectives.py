@@ -13,6 +13,8 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from .models import ObjectiveCategory, ObjectivePriority, ObjectiveStatus, PersonalObjective
+from .reminder_manager import ReminderManager
+from .task_prioritizer import TaskPrioritizer
 
 logger = logging.getLogger("milo.assistant.objectives")
 
@@ -127,3 +129,129 @@ class PersonalObjectivesManager:
         if tag:
             res = [o for o in res if tag in o.context_tags]
         return sorted(res, key=lambda x: (x.priority.value, x.created_at))
+
+    def update_objective(
+        self,
+        objective_id: str,
+        *,
+        title: Optional[str] = None,
+        description: Optional[str] = None,
+        priority: Optional[ObjectivePriority] = None,
+        status: Optional[ObjectiveStatus] = None,
+        target_deadline: Optional[str] = None,
+        clear_deadline: bool = False,
+    ) -> PersonalObjective:
+        """Validate and apply a reversible edit to an existing local personal objective."""
+        obj = self._objectives.get(objective_id)
+        if obj is None:
+            raise KeyError(f"Objective '{objective_id}' not found.")
+
+        if target_deadline is not None and not clear_deadline:
+            clean_dl = str(target_deadline).strip()
+            datetime.fromisoformat(clean_dl.replace("Z", "+00:00"))
+        snapshot = {
+            "saved_at": datetime.now(timezone.utc).isoformat(),
+            "title": obj.title,
+            "description": obj.description,
+            "priority": obj.priority.value,
+            "status": obj.status.value,
+            "target_deadline": obj.target_deadline,
+        }
+        history = list(obj.metadata.get("edit_history") or [])
+        history.append(snapshot)
+        obj.metadata["edit_history"] = history[-10:]
+
+        if title is not None:
+            clean_title = str(title).strip()
+            if not clean_title:
+                raise ValueError("Objective title must not be empty.")
+            obj.title = clean_title
+        if description is not None:
+            obj.description = str(description).strip()
+        if priority is not None:
+            obj.priority = priority
+        if status is not None:
+            obj.status = status
+        if clear_deadline:
+            obj.target_deadline = None
+        elif target_deadline is not None:
+            obj.target_deadline = str(target_deadline).strip()
+
+        obj.updated_at = datetime.now(timezone.utc).isoformat()
+        self.save()
+        return obj
+
+    def revert_last_edit(self, objective_id: str) -> PersonalObjective:
+        """Revert the most recent reversible edit recorded in edit_history."""
+        obj = self._objectives.get(objective_id)
+        if obj is None:
+            raise KeyError(f"Objective '{objective_id}' not found.")
+        history = list(obj.metadata.get("edit_history") or [])
+        if not history:
+            raise ValueError(f"No reversible edit history recorded for '{objective_id}'.")
+        prev = history.pop()
+        obj.metadata["edit_history"] = history
+        obj.title = prev["title"]
+        obj.description = prev["description"]
+        obj.priority = ObjectivePriority(prev["priority"])
+        obj.status = ObjectiveStatus(prev["status"])
+        obj.target_deadline = prev["target_deadline"]
+        obj.updated_at = datetime.now(timezone.utc).isoformat()
+        self.save()
+        return obj
+
+    def get_prioritized_plan(self, blockers: Optional[List[Any]] = None) -> Dict[str, Any]:
+        """Prioritize active objectives via TaskPrioritizer while distinguishing missing deadline/store data."""
+        store_exists = self.store_file.exists()
+        all_objs = list(self._objectives.values())
+        active = [o for o in all_objs if o.status != ObjectiveStatus.COMPLETED]
+        if not active:
+            return {
+                "store_exists": store_exists,
+                "data_present": bool(all_objs),
+                "total_objectives": len(all_objs),
+                "active_count": 0,
+                "prioritized": [],
+                "missing_deadline_ids": [],
+                "urgent_reminders": [],
+                "missing_data_notice": (
+                    "Objectives store not created or empty; add a local task first."
+                    if not all_objs
+                    else "No active uncompleted tasks remaining."
+                ),
+            }
+
+        prioritized = TaskPrioritizer(self.workspace_root).prioritize_objectives(active, blockers=blockers)
+        missing_deadlines = [o.objective_id for o in active if not (o.target_deadline or "").strip()]
+        rem_mgr = ReminderManager(workspace_root=self.workspace_root)
+        urgent = [
+            {"reminder_id": r.reminder_id, "title": r.title, "severity": r.severity.value}
+            for r in rem_mgr.get_urgent_reminders()
+        ]
+        return {
+            "store_exists": store_exists,
+            "data_present": True,
+            "total_objectives": len(all_objs),
+            "active_count": len(active),
+            "prioritized": [
+                {
+                    "task_id": p.task_id,
+                    "objective_id": p.objective_id or p.task_id,
+                    "title": p.title,
+                    "score": p.score,
+                    "urgency_score": p.urgency_score,
+                    "importance_score": p.importance_score,
+                    "readiness_score": p.readiness_score,
+                    "recommended_action": p.recommended_action,
+                    "blockers": list(p.blockers),
+                }
+                for p in prioritized
+            ],
+            "missing_deadline_ids": missing_deadlines,
+            "urgent_reminders": urgent,
+            "missing_data_notice": (
+                f"{len(missing_deadlines)} active task(s) missing target_deadline."
+                if missing_deadlines
+                else None
+            ),
+        }
