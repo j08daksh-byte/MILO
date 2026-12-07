@@ -219,6 +219,21 @@ class MiloChatService:
         ):
             return self._execute_integrated_digest()
 
+        # Explicit, local personal workflows. Do not fall through to venture execution
+        # when a reminder's time is ambiguous or invalid.
+        if re.match(r"^remind me to(?:\s|$)", lower):
+            return self._execute_timed_reminder(cleaned)
+        m_due_task = re.fullmatch(r"add personal task[:\s]+(.+?)\s+due\s+(.+)", cleaned, re.IGNORECASE)
+        if m_due_task:
+            return self._execute_dated_personal_task(m_due_task.group(1), m_due_task.group(2))
+        m_task_status = re.fullmatch(
+            r"(complete|reopen)\s+personal\s+task\s+([A-Za-z0-9_-]{1,100})[.!]?",
+            cleaned,
+            re.IGNORECASE,
+        )
+        if m_task_status:
+            return self._execute_personal_task_status(m_task_status.group(1).lower(), m_task_status.group(2))
+
         # 1a. Multi-step consolidated operator workflow: discover -> analyze -> create local output
         pipe_intent = self._parse_operator_pipeline_intent(cleaned)
         if pipe_intent is not None:
@@ -1606,6 +1621,110 @@ class MiloChatService:
                 "blocked_count": len(blocked_tasks),
                 "pending_count": reminders["pending_count"],
             },
+        )
+
+    @staticmethod
+    def _parse_explicit_deadline(value: str) -> datetime:
+        """Accept only unambiguous ISO-8601 times with an explicit UTC offset."""
+        value = value.strip()
+        if not re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2})?(?:Z|[+-]\d{2}:\d{2})", value):
+            raise ValueError("Use an ISO date and time with timezone, e.g. 2026-12-08T09:00+05:30.")
+        return datetime.fromisoformat(value.replace("Z", "+00:00")).astimezone(timezone.utc)
+
+    def _personal_workflow_lock(self) -> Path:
+        return assert_dev_path_contained(self.ws / "data" / "personal_assistant" / ".chat_workflow.lock", self.ws)
+
+    def _execute_dated_personal_task(
+        self, title: str, deadline: str
+    ) -> tuple[str, str, int, Dict[str, Any]]:
+        from ..assistant.personal_objectives import PersonalObjectivesManager
+
+        title = title.strip()
+        try:
+            if not title or len(title) > 240:
+                raise ValueError("Task title must contain 1–240 characters.")
+            when = self._parse_explicit_deadline(deadline)
+        except ValueError:
+            return (
+                "No task saved. Use: add personal task <title> due 2026-12-08T09:00+05:30.",
+                "deterministic_personal_input_required", 0, {"saved": False},
+            )
+        with cross_process_file_lock(self._personal_workflow_lock()):
+            mgr = PersonalObjectivesManager(self.ws)
+            oid = f"TASK-{uuid.uuid4().hex[:12].upper()}"
+            obj = mgr.create_objective(
+                objective_id=oid, title=title, description=f"Local personal task: {title}",
+                target_deadline=when.isoformat(),
+            )
+        return (
+            f"Saved personal task {obj.objective_id}: {sanitize_text(obj.title)}. "
+            f"Deadline: {obj.target_deadline} (UTC).",
+            "deterministic_personal_task_saved", 0,
+            {"objective_id": obj.objective_id, "target_deadline": obj.target_deadline, "saved": True},
+        )
+
+    def _execute_personal_task_status(
+        self, action: str, objective_id: str
+    ) -> tuple[str, str, int, Dict[str, Any]]:
+        from ..assistant.models import ObjectiveStatus
+        from ..assistant.personal_objectives import PersonalObjectivesManager
+
+        with cross_process_file_lock(self._personal_workflow_lock()):
+            mgr = PersonalObjectivesManager(self.ws)
+            obj = mgr.get_objective(objective_id)
+            if obj is None:
+                return (
+                    "No matching personal objective. Use the exact ID from /digest or your task list.",
+                    "deterministic_personal_task_not_found", 0, {"updated": False},
+                )
+            desired = ObjectiveStatus.COMPLETED if action == "complete" else ObjectiveStatus.ACTIVE
+            if action == "reopen" and obj.status not in (ObjectiveStatus.COMPLETED, ObjectiveStatus.ACTIVE):
+                return (
+                    "Only completed tasks can be reopened. Existing paused/blocked status was preserved.",
+                    "deterministic_personal_input_required", 0, {"updated": False},
+                )
+            changed = obj.status != desired
+            if changed:
+                obj = mgr.update_objective(objective_id, status=desired)
+        return (
+            f"Personal task {obj.objective_id} is {obj.status.value}.",
+            "deterministic_personal_task_status", 0,
+            {"objective_id": obj.objective_id, "status": obj.status.value, "updated": changed},
+        )
+
+    def _execute_timed_reminder(self, cleaned: str) -> tuple[str, str, int, Dict[str, Any]]:
+        import hashlib
+        from ..assistant.reminder_manager import ReminderManager
+
+        match = re.fullmatch(r"remind me to\s+(.+)\s+at\s+(\S+)", cleaned, re.IGNORECASE)
+        try:
+            if not match:
+                raise ValueError("Explicit reminder time required.")
+            title = match.group(1).strip()
+            if not title or len(title) > 240:
+                raise ValueError("Invalid reminder title.")
+            when = self._parse_explicit_deadline(match.group(2))
+            if when <= datetime.now(timezone.utc):
+                raise ValueError("Reminder time must be in the future.")
+        except ValueError:
+            return (
+                "No reminder saved. Use: remind me to <action> at 2026-12-08T09:00+05:30 "
+                "(a future date and time with your timezone).",
+                "deterministic_personal_input_required", 0, {"saved": False},
+            )
+        stamp = when.isoformat()
+        rid = "REM-CHAT-" + hashlib.sha256((title + "\n" + stamp).encode("utf-8")).hexdigest()[:24]
+        with cross_process_file_lock(self._personal_workflow_lock()):
+            mgr = ReminderManager(self.ws)
+            existing = mgr.get_reminder(rid)
+            if existing is None:
+                mgr.add_reminder(rid, title, stamp)
+        return (
+            f"{'Saved' if existing is None else 'Already saved'} reminder {rid}: "
+            f"{sanitize_text(title)} at {stamp} (UTC). "
+            "View pending reminders with /digest. Audible or external delivery is not implied.",
+            "deterministic_personal_reminder_saved", 0,
+            {"reminder_id": rid, "target_deadline": stamp, "saved": True, "created": existing is None},
         )
 
     def _execute_add_personal_task(self, title: str) -> tuple[str, str, int, Dict[str, Any]]:
