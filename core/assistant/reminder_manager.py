@@ -146,3 +146,57 @@ class ReminderManager:
             self.save()
 
         return delivered
+
+    def build_actionable_reminder_digest(self, now: Optional[datetime] = None) -> Dict[str, Any]:
+        """Build a read-only digest of actionable unnotified reminders and invalid deadlines."""
+        store_exists = self.store_file.exists()
+        current_time = now or datetime.now(timezone.utc)
+
+        overdue_entries: List[tuple[datetime, str]] = []
+        critical_entries: List[tuple[datetime, str]] = []
+        warning_entries: List[tuple[datetime, str]] = []
+        invalid_deadline_ids: List[str] = []
+
+        for item in self._reminders.values():
+            try:
+                dl = datetime.fromisoformat(item.target_deadline.replace("Z", "+00:00"))
+                if dl.tzinfo is None:
+                    dl = dl.replace(tzinfo=timezone.utc)
+            except Exception:
+                invalid_deadline_ids.append(item.reminder_id)
+                continue
+
+            if item.notified is True:
+                continue
+
+            delta = (dl - current_time).total_seconds()
+            if delta < 0:
+                overdue_entries.append((dl, item.reminder_id))
+            elif delta <= 7200:
+                critical_entries.append((dl, item.reminder_id))
+            elif delta <= 86400:
+                warning_entries.append((dl, item.reminder_id))
+
+        overdue_ids = [rid for _, rid in sorted(overdue_entries, key=lambda x: (x[0], x[1]))]
+        critical_ids = [rid for _, rid in sorted(critical_entries, key=lambda x: (x[0], x[1]))]
+        warning_ids = [rid for _, rid in sorted(warning_entries, key=lambda x: (x[0], x[1]))]
+        invalid_deadline_ids = sorted(invalid_deadline_ids)
+
+        total_reminders = len(self._reminders)
+        pending_count = len(overdue_ids) + len(critical_ids) + len(warning_ids)
+        summary = (
+            f"Reminders: {total_reminders} total, {pending_count} pending "
+            f"({len(overdue_ids)} overdue, {len(critical_ids)} critical, {len(warning_ids)} warning), "
+            f"{len(invalid_deadline_ids)} invalid."
+        )
+
+        return {
+            "store_exists": store_exists,
+            "total_reminders": total_reminders,
+            "pending_count": pending_count,
+            "overdue_ids": overdue_ids,
+            "critical_ids": critical_ids,
+            "warning_ids": warning_ids,
+            "invalid_deadline_ids": invalid_deadline_ids,
+            "summary": summary,
+        }
