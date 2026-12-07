@@ -477,6 +477,26 @@
       renderRichText(bodyNode, m.content);
       turn.appendChild(bodyNode);
 
+      if (m.metadata && m.metadata.deliverable_preview) {
+        const dp = m.metadata.deliverable_preview;
+        const pCard = el("div", "deliverable-preview-card");
+        const pHead = el("div", "row-between");
+        pHead.appendChild(el("strong", "", dp.title || "Deliverable Preview"));
+        pHead.appendChild(el("span", `tag ${dp.verified ? "tag-ok" : "tag-warn"}`, dp.verified ? "Verified" : "Draft"));
+        pCard.appendChild(pHead);
+        const filesList = dp.files || [];
+        if (filesList.length) {
+          pCard.appendChild(
+            el("div", "subtle-id", filesList.map((f) => f.path).filter(Boolean).join(" · "))
+          );
+        }
+        if (dp.preview_text) {
+          const pre = el("pre", "preview-excerpt", dp.preview_text);
+          pCard.appendChild(pre);
+        }
+        turn.appendChild(pCard);
+      }
+
       if (m.metadata && m.metadata.requires_confirmation && m.metadata.suggested_goal) {
         const sg = m.metadata.suggested_goal;
         const box = el("div", "confirm-action-card");
@@ -486,7 +506,7 @@
         const cBtn = document.createElement("button");
         cBtn.type = "button";
         cBtn.className = "btn btn-accent btn-sm";
-        cBtn.textContent = "Confirm & Run";
+        cBtn.textContent = sg.action_label || "Confirm & Run";
         cBtn.addEventListener("click", () => sendChatMessage(sg.goal_text, true));
         actRow.appendChild(cBtn);
         box.appendChild(actRow);

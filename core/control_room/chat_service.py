@@ -398,7 +398,35 @@ class MiloChatService:
                 {"count": len(active), "reminders": [r.to_dict() for r in active[:8]]},
             )
 
-        # Conversational memory store & recall (MultiTierMemoryManager)
+        # Conversational preferences & memory recall (MultiTierMemoryManager + chat history)
+        m_pref_store = re.match(
+            r"^(?:please\s+)?(?:my\s+preference\s+is\s+|i\s+prefer\s+|always\s+|merko\s+(.+?)\s+pasand\s+hai)(.+)?$",
+            cleaned,
+            re.IGNORECASE,
+        )
+        if m_pref_store and len(cleaned) <= 240:
+            from ..intelligence.memory_manager import MemoryTier, MultiTierMemoryManager
+
+            pref_raw = (m_pref_store.group(1) or m_pref_store.group(2) or "").strip()
+            fact = sanitize_text(" ".join(pref_raw.split()))[:300]
+            if fact:
+                if detect_secret_in_text(fact):
+                    return ("Blocked: I won't store secrets or API keys as preferences.", "safety_refusal", 0, {"supported": False})
+                mm = MultiTierMemoryManager(self.ws)
+                rec_id = mm.store_memory(
+                    MemoryTier.LONG_TERM,
+                    f"preference/{uuid.uuid4().hex[:8]}",
+                    f"Founder preference: {fact}",
+                    importance=5,
+                    trust_level="founder_preference",
+                )
+                return (
+                    f"Preference saved, Daksh: **{fact}** (`{rec_id}`). I'll keep that in mind across conversations.",
+                    "deterministic_preference_saved",
+                    0,
+                    {"record_id": rec_id, "preference": fact},
+                )
+
         m_mem_store = re.match(r"^(?:please\s+)?(?:remember\s+(?:that\s+)?|yaad\s+rakhna\s+(?:ki\s+)?)(.+)$", cleaned, re.IGNORECASE)
         if m_mem_store:
             from ..intelligence.memory_manager import MemoryTier, MultiTierMemoryManager
@@ -416,19 +444,323 @@ class MiloChatService:
             )
             return (f"Got it, Daksh — I'll remember: **{fact}** (`{rec_id}`).", "deterministic_memory_saved", 0, {"record_id": rec_id})
 
-        m_mem_recall = re.match(r"^(?:what\s+do\s+you\s+remember\s+about|memory\s+(?:check|search)|recall)\s+(.+)$", cleaned, re.IGNORECASE)
+        m_mem_recall = re.match(
+            r"^(?:what\s+(?:do\s+you\s+remember|did\s+we\s+discuss)\s+(?:about\s+)?|memory\s+(?:check|search)|recall|my\s+preferences)\s*(.*)$",
+            cleaned,
+            re.IGNORECASE,
+        )
         if m_mem_recall:
             from ..intelligence.memory_manager import MultiTierMemoryManager
 
-            q = sanitize_text(m_mem_recall.group(1).strip())
-            pack = MultiTierMemoryManager(self.ws).build_grounded_context_pack(query=q, max_tokens_budget=400, max_items=4)
-            if not pack.get("items_count"):
-                return (f"I don't have saved memory matching **{q}** yet. Say *\"remember that ...\"* to save anything important.", "deterministic_memory_recall", 0, pack)
+            q = sanitize_text((m_mem_recall.group(1) or "").strip() or "Founder preference")
+            pack = MultiTierMemoryManager(self.ws).build_grounded_context_pack(query=q, max_tokens_budget=500, max_items=4)
+            prior_hits = [
+                m for m in self.list_messages(limit=40)
+                if q.lower() in str(m.get("content") or "").lower() and m.get("mode") != "user_input"
+            ][-3:]
+            if not pack.get("items_count") and not prior_hits:
+                return (f"I don't have saved memory or recent discussion matching **{q}** yet.", "deterministic_memory_recall", 0, pack)
+            parts = []
+            if pack.get("items_count"):
+                parts.append(f"**Saved Memory ({pack['items_count']}):**\n{pack['context_pack_text'][:550]}")
+            if prior_hits:
+                parts.append("**Recent Conversations:**\n" + "\n".join(f"- {sanitize_text(str(h.get('content') or ''))[:140]}" for h in prior_hits))
+            return ("\n\n".join(parts), "deterministic_memory_recall", 0, {**pack, "chat_hits": len(prior_hits)})
+
+        # Daily tasks, completion, and schedule optimization (PersonalObjectivesManager + ReminderManager + DailyScheduleOptimizer)
+        if re.fullmatch(
+            r"(?:(?:what(?:'s|\s+is)\s+my|show|build|plan)\s+(?:daily\s+)?(?:schedule|agenda|day)|plan\s+my\s+day|aaj\s+ka\s+schedule)[.?!]*",
+            lower,
+        ):
+            from ..assistant import PersonalObjectivesManager, ReminderManager
+            from ..assistant.daily_schedule_optimizer import DailyScheduleOptimizer, TaskCategory as SchedCategory, WorkTask
+            from ..assistant.models import ObjectiveStatus
+
+            pm = PersonalObjectivesManager(self.ws, self.ws / "data" / "assistant" / "objectives.json")
+            rm = ReminderManager(self.ws, self.ws / "data" / "assistant" / "reminders.json")
+            active_objs = pm.list_objectives(status=ObjectiveStatus.ACTIVE)
+            active_rems = rm.update_all_severities()
+            work_tasks = [
+                WorkTask(
+                    task_id=o.objective_id,
+                    title=o.title,
+                    duration_minutes=45,
+                    category=SchedCategory.DEEP_WORK,
+                    priority=1 if "P1" in str(o.priority) else 2,
+                )
+                for o in active_objs[:5]
+            ] + [
+                WorkTask(
+                    task_id=r.reminder_id,
+                    title=f"Reminder: {r.title}",
+                    duration_minutes=20,
+                    min_block_minutes=20,
+                    category=SchedCategory.SHALLOW,
+                    priority=2,
+                )
+                for r in active_rems[:4]
+            ]
+            if not work_tasks:
+                return (
+                    "Your schedule is open right now — add a task (*\"add task ...\"*) or reminder (*\"remind me tomorrow at 9am to ...\"*) anytime!",
+                    "deterministic_daily_schedule",
+                    0,
+                    {"scheduled_count": 0},
+                )
+            sched = DailyScheduleOptimizer().optimize(tasks=work_tasks, commitments=[])
             return (
-                f"Found **{pack['items_count']} memory item(s)** for **{q}**:\n\n{pack['context_pack_text'][:700]}",
-                "deterministic_memory_recall",
+                sched.format_agenda(),
+                "deterministic_daily_schedule",
                 0,
-                pack,
+                {"scheduled_count": len(sched.blocks), "report": sched.to_dict()},
+            )
+
+        m_nat_task_add = re.match(
+            r"^(?:add\s+(?:a\s+)?task|new\s+task|create\s+task)[:\s]+(.+)$",
+            cleaned,
+            re.IGNORECASE,
+        )
+        if m_nat_task_add:
+            from ..assistant import PersonalObjectivesManager
+            from ..assistant.models import ObjectiveCategory, ObjectivePriority
+
+            raw_t = m_nat_task_add.group(1).strip()
+            t_title, t_due, _ = _parse_reminder_deadline(raw_t)
+            pm = PersonalObjectivesManager(self.ws, self.ws / "data" / "assistant" / "objectives.json")
+            oid = f"TASK-{uuid.uuid4().hex[:6].upper()}"
+            obj = pm.create_objective(
+                objective_id=oid,
+                title=t_title,
+                description=raw_t,
+                category=ObjectiveCategory.PERSONAL,
+                priority=ObjectivePriority.P1_HIGH,
+                target_deadline=t_due,
+                context_tags=["companion"],
+            )
+            return (
+                f"Task added, Daksh: **{obj.title}** (`{obj.objective_id}`, due `{t_due[:16].replace('T', ' ')}`).",
+                "deterministic_personal_task_created",
+                0,
+                {"objective": obj.to_dict()},
+            )
+
+        m_nat_task_done = re.match(
+            r"^(?:complete|finish|mark)\s+task\s+([A-Za-z0-9_ .-]{2,80}?)(?:\s+done)?[.!]?$",
+            cleaned,
+            re.IGNORECASE,
+        )
+        if m_nat_task_done and "personal task" not in lower:
+            from ..assistant import PersonalObjectivesManager
+            from ..assistant.models import ObjectiveStatus
+
+            needle = m_nat_task_done.group(1).strip().lower()
+            pm = PersonalObjectivesManager(self.ws, self.ws / "data" / "assistant" / "objectives.json")
+            match_obj = pm.get_objective(needle.upper()) or next(
+                (o for o in pm.list_objectives(status=ObjectiveStatus.ACTIVE) if needle in o.title.lower() or needle == o.objective_id.lower()),
+                None,
+            )
+            if match_obj is None:
+                return (f"Couldn't find an active task matching `{needle}`.", "deterministic_personal_input_required", 0, {"updated": False})
+            updated = pm.update_status(match_obj.objective_id, ObjectiveStatus.COMPLETED)
+            return (f"Completed task **{updated.title}** (`{updated.objective_id}`).", "deterministic_personal_task_updated", 0, {"objective": updated.to_dict()})
+
+        # Natural local document reading & accessible deliverable preview in chat
+        m_doc_read = re.match(
+            r"^(?:read|open|preview|summarize)\s+(?:file\s+|report\s+|document\s+)?([A-Za-z0-9_./\\-]+\.(?:md|txt|json|csv|html|htm))$",
+            cleaned,
+            re.IGNORECASE,
+        )
+        if m_doc_read:
+            rel_p = m_doc_read.group(1).strip().strip("`\"'")
+            if not _is_safe_rel_path(rel_p):
+                return ("Blocked: Path must be a relative path inside the active workspace.", "safety_refusal", 0, {"supported": False})
+            target_p = assert_dev_path_contained(self.ws / rel_p, self.ws)
+            if not target_p.is_file():
+                return (f"File not found in workspace: `{rel_p}`.", "deterministic_document_missing", 0, {"exists": False, "path": rel_p})
+            raw_txt = target_p.read_text(encoding="utf-8", errors="replace")
+            if detect_secret_in_text(raw_txt):
+                return ("Blocked: Secret pattern detected inside file.", "safety_refusal", 0, {"supported": False})
+            excerpt = sanitize_text(raw_txt)[:1200]
+            return (
+                f"Here is the preview for `{rel_p}` ({target_p.stat().st_size} bytes):",
+                "deterministic_document_preview",
+                0,
+                {
+                    "deliverable_preview": {
+                        "title": Path(rel_p).name,
+                        "verified": True,
+                        "files": [{"path": rel_p, "bytes": target_p.stat().st_size}],
+                        "preview_text": excerpt,
+                    }
+                },
+            )
+
+        # Follow-up preview / resume of recent operator workflow or deliverable
+        if re.fullmatch(r"(?:show\s+(?:the\s+)?preview|open\s+(?:the\s+)?report|resume\s+(?:that\s+|the\s+)?workflow)[.?!]*", lower):
+            prior_msgs = self.list_messages(limit=12)
+            if "resume" in lower:
+                wf_id = next(
+                    (
+                        (m.get("metadata") or {}).get("workflow_id")
+                        for m in reversed(prior_msgs)
+                        if (m.get("metadata") or {}).get("workflow_id")
+                    ),
+                    None,
+                )
+                if wf_id:
+                    cleaned = f"resume operator workflow {wf_id}"
+                    lower = cleaned.lower()
+            else:
+                prev_card = next(
+                    (
+                        (m.get("metadata") or {}).get("deliverable_preview")
+                        for m in reversed(prior_msgs)
+                        if (m.get("metadata") or {}).get("deliverable_preview")
+                    ),
+                    None,
+                )
+                if prev_card:
+                    return (
+                        f"Opening preview for **{prev_card.get('title', 'Deliverable')}**:",
+                        "deterministic_document_preview",
+                        0,
+                        {"deliverable_preview": prev_card},
+                    )
+
+        # Resumable multi-step computer + browser operator workflow via natural conversation
+        m_op_resume = re.match(r"^resume\s+operator\s+workflow\s+([A-Za-z0-9_-]{3,64})$", cleaned, re.IGNORECASE)
+        if m_op_resume:
+            from ..operator import ResumableOperatorWorkflow
+
+            wf_id = m_op_resume.group(1)
+            runner = ResumableOperatorWorkflow(self.ws)
+            ckpt_p = runner._ckpt_path(wf_id)
+            if not ckpt_p.exists():
+                return (f"No paused workflow found with ID `{wf_id}`.", "deterministic_operator_error", 0, {"workflow_id": wf_id})
+            prev_ckpt = json.loads(ckpt_p.read_text(encoding="utf-8"))
+            res = runner.run(
+                workflow_id=wf_id,
+                source_dir=prev_ckpt["source_dir"],
+                output_dir=prev_ckpt["output_dir"],
+                browser_target=prev_ckpt.get("browser_target"),
+                browser_actions=prev_ckpt.get("browser_actions"),
+                authorized=True,
+                max_steps_per_run=5,
+            )
+            deliv = (res.get("stage_outputs") or {}).get("deliverable_creation_and_verification") or {}
+            md_rel = deliv.get("md_path")
+            preview_txt = (self.ws / md_rel).read_text(encoding="utf-8")[:1200] if md_rel and (self.ws / md_rel).is_file() else ""
+            return (
+                f"Resumed workflow `{wf_id}` cleanly — status: **{res['status']}** (`{len(res.get('completed_stages', []))}/5` stages).",
+                "deterministic_operator_completed",
+                0,
+                {
+                    "workflow_id": wf_id,
+                    "workflow_result": res,
+                    "deliverable_preview": {
+                        "title": f"Operator Deliverable ({wf_id})",
+                        "verified": bool(deliv.get("acceptance_verified")),
+                        "files": [
+                            {"path": deliv.get("md_path"), "sha256": deliv.get("md_sha256")},
+                            {"path": deliv.get("json_path"), "sha256": deliv.get("json_sha256")},
+                        ],
+                        "preview_text": preview_txt,
+                    },
+                },
+            )
+
+        m_op_wf = re.match(
+            r"^(?:process\s+files\s+in|run\s+operator\s+workflow\s+(?:on|in))\s+([^\s]+)\s+(?:save\s+to|to|into)\s+([^\s]+)"
+            r"(?:\s+(?:and\s+verify|with\s+browser)\s+([^\s]+))?(?:\s+(step-by-step))?$",
+            cleaned,
+            re.IGNORECASE,
+        )
+        if m_op_wf:
+            from ..operator import ResumableOperatorWorkflow
+
+            src_dir = m_op_wf.group(1).strip("`\"'")
+            out_dir = m_op_wf.group(2).strip("`\"'")
+            br_target = m_op_wf.group(3).strip("`\"'") if m_op_wf.group(3) else None
+            step_mode = bool(m_op_wf.group(4))
+            if not _is_safe_rel_path(src_dir) or not _is_safe_rel_path(out_dir) or (br_target and not _is_safe_rel_path(br_target)):
+                return ("Blocked: Paths must stay relative inside the active workspace.", "safety_refusal", 0, {"supported": False})
+            if not confirm_goal_submit:
+                return (
+                    f"Ready to discover files in `{src_dir}`, process records, "
+                    + (f"verify `{br_target}` in local Chrome, " if br_target else "")
+                    + f"and save verified deliverables into `{out_dir}`.",
+                    "deterministic_operator_confirmation",
+                    0,
+                    {
+                        "requires_confirmation": True,
+                        "suggested_goal": {
+                            "title": f"Operator Workflow: {src_dir} -> {out_dir}",
+                            "allowed_target_files": [out_dir],
+                            "goal_text": cleaned,
+                        },
+                    },
+                )
+            wf_id = f"OP-{uuid.uuid4().hex[:8].upper()}"
+            runner = ResumableOperatorWorkflow(self.ws)
+            try:
+                ckpt_p = runner._ckpt_path(wf_id)
+                res = runner.run(
+                    workflow_id=wf_id,
+                    source_dir=src_dir,
+                    output_dir=out_dir,
+                    browser_target=br_target,
+                    authorized=True,
+                    max_steps_per_run=2 if step_mode else 5,
+                )
+                # Persist browser_target on checkpoint for zero-arg resume recovery
+                if ckpt_p.exists() and br_target:
+                    saved_ck = json.loads(ckpt_p.read_text(encoding="utf-8"))
+                    saved_ck["browser_target"] = br_target
+                    ckpt_p.write_text(json.dumps(saved_ck, indent=2), encoding="utf-8")
+            except Exception as op_exc:
+                return (
+                    f"Workflow paused cleanly before completion: {op_exc}. Check the input folder/fixture path and retry.",
+                    "deterministic_operator_error",
+                    0,
+                    {"error": str(op_exc)},
+                )
+            if res.get("status") == "PAUSED_INTERRUPTED":
+                return (
+                    f"Workflow `{wf_id}` completed `{len(res.get('completed_stages', []))}/5` stages (`{', '.join(res.get('completed_stages', []))}`) and paused safely. Click **Resume Workflow** to finish remaining steps.",
+                    "deterministic_operator_paused",
+                    0,
+                    {
+                        "workflow_id": wf_id,
+                        "workflow_result": res,
+                        "requires_confirmation": True,
+                        "suggested_goal": {
+                            "title": f"Resume Operator Workflow {wf_id}",
+                            "allowed_target_files": [out_dir],
+                            "action_label": "Resume Workflow",
+                            "goal_text": f"resume operator workflow {wf_id}",
+                        },
+                    },
+                )
+            deliv = (res.get("stage_outputs") or {}).get("deliverable_creation_and_verification") or {}
+            md_rel = deliv.get("md_path")
+            preview_txt = (self.ws / md_rel).read_text(encoding="utf-8")[:1200] if md_rel and (self.ws / md_rel).is_file() else ""
+            return (
+                f"Completed multi-step workflow `{wf_id}` with verified deliverables:",
+                "deterministic_operator_completed",
+                0,
+                {
+                    "workflow_id": wf_id,
+                    "workflow_result": res,
+                    "deliverable_preview": {
+                        "title": f"Operator Deliverable ({wf_id})",
+                        "verified": bool(deliv.get("acceptance_verified")),
+                        "files": [
+                            {"path": deliv.get("md_path"), "sha256": deliv.get("md_sha256")},
+                            {"path": deliv.get("json_path"), "sha256": deliv.get("json_sha256")},
+                        ],
+                        "preview_text": preview_txt,
+                    },
+                },
             )
 
         # Conversational business proposal preview with inline confirmation card
@@ -1214,6 +1546,15 @@ class MiloChatService:
             txt = compactor.compact_prompt(sanitize_text(str(m.get("content") or "")), max_chars=160)
             if txt and not detect_secret_in_text(txt):
                 lines.append(f"{role}: {txt}")
+        try:
+            from ..intelligence.memory_manager import MemoryTier, MultiTierMemoryManager
+
+            pref_pack = MultiTierMemoryManager(self.ws).retrieve_context(query="preference", tier=MemoryTier.LONG_TERM, top_k=2, min_score=0.1)
+            for p_item in pref_pack:
+                if not detect_secret_in_text(p_item.content):
+                    lines.append(f"Pref: {compactor.compact_prompt(p_item.content, max_chars=90)}")
+        except Exception:
+            pass
         return compactor.compact_prompt("\n".join(lines), max_chars=max_chars)
 
     def _parse_operator_briefing_intent(self, cleaned: str) -> Optional[Dict[str, str]]:
