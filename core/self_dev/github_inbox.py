@@ -524,6 +524,259 @@ def build_system_status_receipt(workspace_root: Path) -> str:
     return sanitize_text(report)
 
 
+def verify_remote_candidate(
+    workspace_root: Path,
+    *,
+    envelope: Dict[str, Any],
+    repo: str,
+    timeout_seconds: float = 90.0,
+) -> Dict[str, Any]:
+    """Verify a locally preauthorized Git candidate commit inside an offline Win32 AppContainer."""
+    import hashlib
+    import io
+    import shutil
+    import tarfile
+    import uuid
+    from core.self_dev.dev_activation import DevActivationWorkflow
+    from core.self_dev.isolation import (
+        SandboxSecurityError,
+        WinAppContainerSandbox,
+        _is_reparse_or_symlink,
+        assert_dev_path_contained,
+    )
+
+    ws = resolve_workspace_root(workspace_root)
+    now_utc = datetime.now(timezone.utc)
+    auth_path = ws / "config" / "remote_candidate_verify_authorization.json"
+    if not auth_path.exists():
+        raise PermissionError("Missing config/remote_candidate_verify_authorization.json")
+    cfg = json.loads(auth_path.read_text(encoding="utf-8"))
+    if not isinstance(cfg, dict):
+        raise PermissionError("Invalid config/remote_candidate_verify_authorization.json")
+
+    if str(cfg.get("repository", "")).strip() != str(repo).strip():
+        raise PermissionError(f"Repository mismatch: {repo!r} != {cfg.get('repository')!r}")
+
+    auth_ws = cfg.get("authorized_workspace_root")
+    if not auth_ws or os.path.normcase(str(Path(str(auth_ws)).resolve())) != os.path.normcase(str(ws.resolve())):
+        raise PermissionError(f"Workspace mismatch: {ws.resolve()} != {auth_ws!r}")
+
+    exp_auth_id = str(cfg.get("authorization_id", "")).strip()
+    got_auth_id = str(envelope.get("authorization_id", "")).strip()
+    if not exp_auth_id or got_auth_id != exp_auth_id:
+        raise PermissionError(f"Authorization ID mismatch: {got_auth_id!r} != {exp_auth_id!r}")
+
+    exp_dt = datetime.fromisoformat(str(cfg["expires_at"])).astimezone(timezone.utc)
+    if now_utc >= exp_dt:
+        raise PermissionError(f"Candidate verification authorization expired at {cfg['expires_at']}")
+
+    if int(envelope.get("model_calls_allowed") or 0) != 0:
+        raise PermissionError("verify_candidate requires model_calls_allowed: 0")
+    prod_access = str(envelope.get("production_access") or "none").strip().lower()
+    if prod_access != "none":
+        raise PermissionError(f"verify_candidate requires production_access: none (got {prod_access!r})")
+
+    # Reject any arbitrary command/test/url/ref fields from remote envelope
+    forbidden_keys = {"command", "cmd", "test_path", "test_paths", "test_suite", "url", "git_url", "ref", "branch"}
+    present_forbidden = sorted(k for k in forbidden_keys if k in envelope and envelope.get(k) is not None)
+    if present_forbidden:
+        raise PermissionError(f"Remote envelope contains forbidden override fields: {present_forbidden}")
+
+    cand_sha = str(cfg.get("candidate_commit_sha", "")).strip()
+    tree_sha = str(cfg.get("candidate_tree_sha", "")).strip()
+    base_sha = str(cfg.get("baseline_commit_sha", "")).strip()
+    for label, sha in (("candidate_commit_sha", cand_sha), ("candidate_tree_sha", tree_sha), ("baseline_commit_sha", base_sha)):
+        if len(sha) != 40 or any(c not in "0123456789abcdef" for c in sha.lower()):
+            raise PermissionError(f"Invalid 40-char {label}: {sha!r}")
+
+    got_cand = str(envelope.get("expected_commit_sha", "")).strip()
+    got_tree = str(envelope.get("expected_tree_sha", "")).strip()
+    got_base = str(envelope.get("baseline_commit_sha", "") or "").strip()
+    if got_cand != cand_sha:
+        raise PermissionError(f"Candidate commit mismatch: {got_cand!r} != {cand_sha!r}")
+    if got_tree != tree_sha:
+        raise PermissionError(f"Candidate tree mismatch: {got_tree!r} != {tree_sha!r}")
+    if got_base and got_base != base_sha:
+        raise PermissionError(f"Baseline commit mismatch: {got_base!r} != {base_sha!r}")
+
+    max_ver = int(cfg.get("max_verifications_per_candidate", 1))
+    if max_ver < 1 or max_ver > 1:
+        raise PermissionError(f"Invalid max_verifications_per_candidate={max_ver}; must be 1")
+
+    rec_path = ws / "data" / "github_inbox" / "candidate_verifications.json"
+    rec_path.parent.mkdir(parents=True, exist_ok=True)
+    records: Dict[str, Any] = {}
+    if rec_path.exists():
+        try:
+            loaded = json.loads(rec_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                records = loaded
+        except Exception:
+            records = {}
+    if cand_sha in records:
+        raise PermissionError(f"Candidate {cand_sha[:12]} already verified (max 1 verification per candidate)")
+
+    raw_allowed_paths = cfg.get("allowed_changed_paths")
+    if not isinstance(raw_allowed_paths, list) or not raw_allowed_paths:
+        raise PermissionError("allowed_changed_paths must be a non-empty list")
+    allowed_paths: set[str] = set()
+    for p in raw_allowed_paths:
+        np = str(p).replace("\\", "/").strip()
+        if not np or np.startswith("/") or ".." in Path(np).parts:
+            raise PermissionError(f"Invalid relative allowed_changed_paths entry: {p!r}")
+        allowed_paths.add(np)
+
+    frozen_tests = cfg.get("frozen_tests")
+    if not isinstance(frozen_tests, list) or not frozen_tests:
+        raise PermissionError("frozen_tests must be a non-empty list of {path, sha256}")
+    frozen_specs: List[Tuple[str, str]] = []
+    for item in frozen_tests:
+        if not isinstance(item, dict):
+            raise PermissionError("Each frozen_tests entry must be an object")
+        tp = str(item.get("path", "")).replace("\\", "/").strip()
+        th = str(item.get("sha256", "")).strip().lower()
+        if not tp or tp.startswith("/") or ".." in Path(tp).parts or len(th) != 64:
+            raise PermissionError(f"Invalid frozen_tests entry: {item!r}")
+        frozen_specs.append((tp, th))
+
+    sandbox = WinAppContainerSandbox(ws)
+    if not sandbox.is_supported():
+        raise SandboxSecurityError("Win32 AppContainer sandbox is unavailable; refusing unsandboxed verification")
+
+    cflags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if sys.platform == "win32" else 0
+
+    def _git(args: List[str], *, text: bool = True) -> subprocess.CompletedProcess:
+        return subprocess.run(
+            ["git", "-C", str(ws), *args],
+            capture_output=True,
+            text=text,
+            timeout=30,
+            creationflags=cflags,
+        )
+
+    # Ensure candidate commit exists locally without touching HEAD or working tree
+    if _git(["cat-file", "-t", cand_sha]).returncode != 0 or _git(["cat-file", "-t", base_sha]).returncode != 0:
+        _git(["fetch", "--no-tags", "origin", cand_sha])
+    if _git(["cat-file", "-t", cand_sha]).returncode != 0:
+        raise PermissionError(f"Candidate commit {cand_sha} not found")
+    if _git(["cat-file", "-t", base_sha]).returncode != 0:
+        raise PermissionError(f"Baseline commit {base_sha} not found")
+
+    actual_tree = _git(["rev-parse", f"{cand_sha}^{{tree}}"]).stdout.strip()
+    if actual_tree != tree_sha:
+        raise PermissionError(f"Actual tree SHA {actual_tree} != expected {tree_sha}")
+
+    if _git(["merge-base", "--is-ancestor", base_sha, cand_sha]).returncode != 0:
+        raise PermissionError(f"Ancestry check failed: {base_sha} is not an ancestor of {cand_sha}")
+
+    diff_res = _git(["diff", "--name-only", base_sha, cand_sha])
+    if diff_res.returncode != 0:
+        raise PermissionError(f"git diff failed: {diff_res.stderr}")
+    changed_paths = [ln.strip().replace("\\", "/") for ln in diff_res.stdout.splitlines() if ln.strip()]
+    if not changed_paths:
+        raise PermissionError("Candidate has zero changed files relative to baseline")
+    disallowed = [cp for cp in changed_paths if cp not in allowed_paths]
+    if disallowed:
+        raise PermissionError(f"Candidate changed paths outside allowlist: {disallowed}")
+
+    # Export clean snapshot into disposable directory inside ws/data/sandbox_snapshots
+    snap_parent = assert_dev_path_contained(ws / "data" / "sandbox_snapshots", ws)
+    snap_parent.mkdir(parents=True, exist_ok=True)
+    snap_root = assert_dev_path_contained(snap_parent / f"verify_{cand_sha[:10]}_{uuid.uuid4().hex[:8]}", snap_parent)
+    snap_root.mkdir(parents=True, exist_ok=True)
+
+    t0 = time.perf_counter()
+    try:
+        arch = _git(["archive", "--format=tar", cand_sha], text=False)
+        if arch.returncode != 0:
+            raise SandboxSecurityError(f"git archive failed for {cand_sha}")
+        with tarfile.open(fileobj=io.BytesIO(arch.stdout), mode="r:") as tf:
+            for member in tf.getmembers():
+                if member.issym() or member.islnk():
+                    raise SandboxSecurityError(f"Refusing symlink/hardlink in candidate archive: {member.name}")
+                rel_parts = Path(member.name).parts
+                if not member.name or Path(member.name).is_absolute() or ".." in rel_parts:
+                    raise SandboxSecurityError(f"Unsafe archive path: {member.name}")
+            tf.extractall(path=snap_root, filter="data")
+
+        if _is_reparse_or_symlink(snap_root):
+            raise SandboxSecurityError("Snapshot root is a symlink/reparse point")
+
+        # Validate frozen tests exist, are regular files (no symlink/reparse), and match expected SHA-256
+        for tp, th in frozen_specs:
+            t_file = assert_dev_path_contained(snap_root / tp, snap_root)
+            if not t_file.is_file() or _is_reparse_or_symlink(t_file):
+                raise PermissionError(f"Frozen test missing or symlink/reparse: {tp}")
+            actual_sha = hashlib.sha256(t_file.read_bytes().replace(b"\r\n", b"\n")).hexdigest().lower()
+            if actual_sha != th:
+                raise PermissionError(f"Frozen test hash mismatch for {tp}: {actual_sha} != {th}")
+
+        # Validate Python dependency closure inside clean snapshot
+        tree_files = _git(["ls-tree", "-r", "--name-only", cand_sha]).stdout.splitlines()
+        py_keys = {f.strip().replace("\\", "/") for f in tree_files if f.strip().endswith(".py")}
+        missing_deps = DevActivationWorkflow(workspace_root=snap_root)._find_missing_manifest_dependencies(py_keys)
+        if missing_deps:
+            raise PermissionError(f"Dependency closure check failed: {missing_deps}")
+
+        # Record single verification attempt BEFORE executing untrusted code
+        records[cand_sha] = {
+            "authorization_id": exp_auth_id,
+            "baseline_commit_sha": base_sha,
+            "candidate_commit_sha": cand_sha,
+            "candidate_tree_sha": tree_sha,
+            "status": "RUNNING",
+            "started_at": now_utc.isoformat(),
+        }
+        rec_path.write_text(json.dumps(records, indent=2), encoding="utf-8")
+
+        py_args = ["-B", "-m", "pytest", "-p", "no:cacheprovider", "-q", "--tb=short"] + [tp for tp, _ in frozen_specs]
+        run_res = sandbox.run_python_command(
+            snap_root,
+            py_args,
+            timeout_seconds=timeout_seconds,
+        )
+        duration = round(time.perf_counter() - t0, 2)
+        passed = int(run_res.get("returncode", 1)) == 0 and not run_res.get("timed_out", False)
+        status_str = "PASSED" if passed else ("TIMEOUT_EXPIRED" if run_res.get("timed_out") else "FAILED")
+        out_lines = [ln.strip() for ln in str(run_res.get("stdout", "") or "").splitlines() if ln.strip()]
+        summary_line = out_lines[-1] if out_lines else status_str
+
+        records[cand_sha].update({
+            "status": status_str,
+            "finished_at": datetime.now(timezone.utc).isoformat(),
+            "duration_seconds": duration,
+            "changed_paths": changed_paths,
+            "frozen_tests": [tp for tp, _ in frozen_specs],
+            "summary": sanitize_text(summary_line),
+            "isolation_mode": "Win32 AppContainer (offline, zero-capability)",
+        })
+        rec_path.write_text(json.dumps(records, indent=2), encoding="utf-8")
+
+        receipt = f"""### 🧪 MILO Supervisor — Bounded Candidate Verification Receipt
+**Generated:** `{datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")}` | **Authorization:** `{exp_auth_id}` | **Execution Time:** `{duration}s`
+
+#### 1. Isolated Sandbox Verification Outcome
+- **Task Type:** `verify_candidate` (Git Candidate Snapshot in Offline Win32 AppContainer)
+- **Status:** `{status_str}`
+- **Candidate Commit:** `{cand_sha}`
+- **Candidate Tree:** `{tree_sha}`
+- **Baseline Commit:** `{base_sha}`
+- **Changed Paths (Allowlisted):** `{', '.join(changed_paths)}`
+- **Frozen Tests Verified:** `{', '.join(tp for tp, _ in frozen_specs)}`
+- **Test Summary:** `{summary_line}`
+
+#### 2. Security & Governance Invariants
+- **Model Cost:** `$0.00` (Zero LLM calls / tokens)
+- **Isolation Mode:** `Win32 AppContainer (offline, zero-capability, Kernel JobObject)`
+- **Live DEV Checkout:** Untouched (`HEAD` and working tree unmodified)
+- **Production Isolation:** Production `E:\\MILO` is untouched (READ-ONLY)
+- **Candidate Dedup:** `1 / 1` verification consumed for `{cand_sha[:12]}`
+"""
+        return {"status": status_str, "receipt": sanitize_text(receipt)}
+    finally:
+        shutil.rmtree(snap_root, ignore_errors=True)
+
+
 def build_system_verify_receipt(
     workspace_root: Path,
     timeout: float = 30.0,
@@ -1943,6 +2196,7 @@ class GitHubInboxManager:
                 "status",
                 "verify",
                 "verify_tests",
+                "verify_candidate",
                 "dev_goal",
                 "coding_task",
                 "campaign",
@@ -2759,6 +3013,24 @@ class GitHubInboxManager:
                 "comment_id": res.get("id"),
                 "html_url": res.get("html_url"),
                 "receipt_post_pending": pending,
+            }
+
+        if task.task_type == "verify_candidate":
+            env = task.payload.get("envelope", {})
+            timeout = float(task.timeout_seconds or env.get("timeout_seconds") or 90.0)
+            vc_res = verify_remote_candidate(
+                self.ws,
+                envelope=env,
+                repo=self.repo,
+                timeout_seconds=timeout,
+            )
+            body = f"{receipt_tag}\n{vc_res['receipt']}"
+            res = self.client.post_comment(self.repo, task.issue_number, body)
+            return {
+                "task_id": task.task_id,
+                "status": "COMPLETED" if vc_res["status"] == "PASSED" else "FAILED",
+                "comment_id": res.get("id"),
+                "html_url": res.get("html_url"),
             }
 
         if task.task_type in ("verify", "verify_tests"):

@@ -12,6 +12,7 @@
     "status",
     "verify",
     "verify_tests",
+    "verify_candidate",
     "diagnose",
     "preflight",
     "dev_goal",
