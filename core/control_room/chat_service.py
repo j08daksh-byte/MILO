@@ -251,6 +251,26 @@ class MiloChatService:
                 {"updated": False, "clarification_required": True},
             )
 
+        # 1a-0. Consolidated multi-step computer workflow (discovery + optional browser/UIA + confirmed report)
+        m_cw = re.fullmatch(
+            r"(?:consolidate\s+computer\s+workflow|run\s+computer\s+report\s+workflow)\s+"
+            r"from\s+([^\s]+)\s+for\s+(.+?)"
+            r"(?:\s+html\s+([^\s]+))?"
+            r"(?:\s+txt\s+([^\s]+))?"
+            r"\s+into\s+([^\s]+)",
+            cleaned,
+            re.IGNORECASE,
+        )
+        if m_cw:
+            return self._execute_consolidated_computer_workflow(
+                search_dir=m_cw.group(1).strip("`\"'"),
+                query=m_cw.group(2).strip("`\"'"),
+                html_fixture=m_cw.group(3).strip("`\"'") if m_cw.group(3) else None,
+                txt_fixture=m_cw.group(4).strip("`\"'") if m_cw.group(4) else None,
+                report_path=m_cw.group(5).strip("`\"'"),
+                confirm_write=confirm_goal_submit,
+            )
+
         # 1a. Multi-step consolidated operator workflow: discover -> analyze -> create local output
         pipe_intent = self._parse_operator_pipeline_intent(cleaned)
         if pipe_intent is not None:
@@ -1488,6 +1508,155 @@ class MiloChatService:
             f"ai_tool_intent:{intent_name}",
             ai_tokens,
             {**ai_meta, **meta, "validated_tool_intent": intent_name, "source_handler_mode": mode},
+        )
+
+    def _execute_consolidated_computer_workflow(
+        self,
+        *,
+        search_dir: str,
+        query: str,
+        html_fixture: Optional[str] = None,
+        txt_fixture: Optional[str] = None,
+        report_path: str,
+        confirm_write: bool = False,
+    ) -> tuple[str, str, int, Dict[str, Any]]:
+        """Execute bounded multi-step workflow: local discovery + Playwright/UIA extraction -> confirmed Markdown report."""
+        from ..operator.browser_tool import ScopedBrowserOperator
+        from ..operator.windows_app_tool import ScopedWindowsAppOperator
+        from ..security.local_credential_store import detect_secret_in_text
+
+        # 1. Path containment check for output report before doing work
+        try:
+            if Path(report_path).is_absolute() or ".." in Path(report_path).parts:
+                raise PermissionError(f"Report path must be relative inside DEV workspace: {report_path}")
+            out_path = assert_dev_path_contained(self.ws / report_path, self.ws)
+        except Exception as exc:
+            return (
+                f"Blocked: {sanitize_text(str(exc))}",
+                "safety_refusal",
+                0,
+                {"written": False, "error": sanitize_text(str(exc))},
+            )
+
+        # 2. Local document discovery & extraction
+        disc_reply, disc_mode, _, disc_meta = self._execute_operator_discovery(
+            query, {"search_dir": search_dir, "query": query}
+        )
+        if disc_mode == "safety_refusal":
+            return disc_reply, disc_mode, 0, disc_meta
+
+        # 3. Optional scoped Playwright local HTML fixture extraction
+        browser_summary: Optional[Dict[str, Any]] = None
+        if html_fixture:
+            b_res = ScopedBrowserOperator(self.ws).run_fixture_workflow(
+                html_fixture,
+                actions=[
+                    {"action": "read_title"},
+                    {"action": "extract_text", "selector": "body"},
+                ],
+            )
+            browser_summary = {
+                "channel": b_res.get("channel"),
+                "target_url": b_res.get("target_url"),
+                "title": sanitize_text(str(b_res.get("title") or "")),
+                "excerpt": sanitize_text(str(b_res.get("extracted", {}).get("body") or ""))[:240],
+            }
+
+        # 4. Optional scoped Windows UIA read-only extraction
+        uia_summary: Optional[Dict[str, Any]] = None
+        if txt_fixture:
+            u_res = ScopedWindowsAppOperator(self.ws).inspect_and_append_document(
+                txt_fixture, append_line=None
+            )
+            uia_summary = {
+                "app": u_res.get("app"),
+                "window_title": sanitize_text(str(u_res.get("window_title") or "")),
+                "excerpt": sanitize_text(str(u_res.get("before_text") or ""))[:240],
+            }
+
+        # 5. Synthesize consolidated Markdown report (secret-checked)
+        matches = disc_meta.get("matches") or []
+        lines = [
+            f"# Consolidated Computer Workflow Report: {sanitize_text(query)}",
+            "",
+            f"- **Search Directory:** `{sanitize_text(search_dir)}`",
+            f"- **Matched Local Documents:** `{len(matches)}`",
+        ]
+        for m in matches[:10]:
+            rel_p = sanitize_text(str(m.get("path") or ""))
+            snip = sanitize_text(str(m.get("excerpt") or ""))[:160]
+            if not detect_secret_in_text(snip):
+                lines.append(f"  - `{rel_p}`: {snip}")
+        if browser_summary:
+            lines.extend([
+                "",
+                "## Scoped Browser Fixture Extraction",
+                f"- **Channel:** `{browser_summary['channel']}` | **Title:** `{browser_summary['title']}`",
+                f"- **Excerpt:** {browser_summary['excerpt']}",
+            ])
+        if uia_summary:
+            lines.extend([
+                "",
+                "## Scoped Windows UIA Extraction",
+                f"- **App:** `{uia_summary['app']}` | **Window:** `{uia_summary['window_title']}`",
+                f"- **Excerpt:** {uia_summary['excerpt']}",
+            ])
+        report_md = "\n".join(lines) + "\n"
+        if detect_secret_in_text(report_md):
+            return (
+                "Blocked: extracted content triggered secret detection; report not written.",
+                "safety_refusal",
+                0,
+                {"written": False, "reason": "secret_detected"},
+            )
+
+        if not confirm_write:
+            return (
+                f"**Consolidated Computer Workflow Preview (Confirmation Required)**\n\n"
+                f"- **Target Report:** `{report_path}` (not yet written)\n"
+                f"- **Local Docs Matched:** `{len(matches)}`\n"
+                f"- **Browser Fixture:** `{'yes' if browser_summary else 'none'}` | **Windows UIA:** `{'yes' if uia_summary else 'none'}`\n"
+                "Re-run with confirmation (`confirm_goal_submit=True`) to write the consolidated report.",
+                "deterministic_computer_workflow_preview",
+                0,
+                {
+                    "written": False,
+                    "confirmation_required": True,
+                    "report_path": report_path,
+                    "matched_docs": len(matches),
+                    "browser_summary": browser_summary,
+                    "uia_summary": uia_summary,
+                },
+            )
+
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(report_md, encoding="utf-8")
+        try:
+            from ..context.task_memory import PersistentTaskMemory
+
+            PersistentTaskMemory(self.ws).record_operator_outcome(
+                f"WORKFLOW-{out_path.stem}",
+                f"Consolidated computer workflow report -> {report_path} ({len(matches)} docs)",
+                outcome="COMPLETED",
+                source="computer_workflow",
+            )
+        except Exception:
+            pass
+
+        return (
+            f"**Consolidated Computer Workflow Completed**\n\n"
+            f"- **Report Written:** `{report_path}`\n"
+            f"- **Local Docs Matched:** `{len(matches)}`\n"
+            f"- **Browser Fixture:** `{'yes' if browser_summary else 'none'}` | **Windows UIA:** `{'yes' if uia_summary else 'none'}`",
+            "deterministic_computer_workflow_completed",
+            0,
+            {
+                "written": True,
+                "report_path": report_path,
+                "matched_docs": len(matches),
+                "browser_summary": browser_summary,
+                "uia_summary": uia_summary,
+            },
         )
 
     def _execute_scoped_browser_fixture(self, target_spec: str) -> tuple[str, str, int, Dict[str, Any]]:
