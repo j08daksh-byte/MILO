@@ -223,7 +223,7 @@ class MiloChatService:
         # when a reminder's time is ambiguous or invalid.
         if re.match(r"^remind me to(?:\s|$)", lower):
             return self._execute_timed_reminder(cleaned)
-        m_due_task = re.fullmatch(r"add personal task[:\s]+(.+?)\s+due\s+(.+)", cleaned, re.IGNORECASE)
+        m_due_task = re.fullmatch(r"add personal task[:\s]+(.+)\s+due\s+(.+)", cleaned, re.IGNORECASE)
         if m_due_task:
             return self._execute_dated_personal_task(m_due_task.group(1), m_due_task.group(2))
         m_task_status = re.fullmatch(
@@ -1730,9 +1730,10 @@ class MiloChatService:
     def _execute_add_personal_task(self, title: str) -> tuple[str, str, int, Dict[str, Any]]:
         """Create a validated reversible local task in PersonalObjectivesManager (Q8)."""
         from ..assistant.personal_objectives import PersonalObjectivesManager
-        mgr = PersonalObjectivesManager(self.ws)
-        oid = f"TASK-{uuid.uuid4().hex[:8].upper()}"
-        obj = mgr.create_objective(objective_id=oid, title=title, description=f"Local personal task: {title}")
+        with cross_process_file_lock(self._personal_workflow_lock()):
+            mgr = PersonalObjectivesManager(self.ws)
+            oid = f"TASK-{uuid.uuid4().hex[:8].upper()}"
+            obj = mgr.create_objective(objective_id=oid, title=title, description=f"Local personal task: {title}")
         return (
             f"Added personal task `{obj.objective_id}`: **{obj.title}** (saved to local objectives store).",
             "deterministic_task_organizer",
