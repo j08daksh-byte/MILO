@@ -438,25 +438,42 @@ def _build_bounded_prompt(
             "}"
         )
     if template.goal_key == "pilot_recovery_dedup":
+        normalized_targets = [t.replace("\\", "/").strip() for t in template.allowed_target_files]
+        include_test_edit = "tests/test_restart_dedup_journal.py" in normalized_targets
+        req_lines = (
+            "1. In `core/self_dev/restart_dedup_journal.py`, implement `RestartDedupJournal(journal_path: Path)` "
+            "with atomic JSON persistence (`tempfile` + `os.replace`) and methods `claim_task(task_id: str) -> bool` "
+            "(records CLAIMED/in-flight once and rejects duplicates across restarts), `mark_completed(task_id: str, status: str = 'COMPLETED') -> None`, "
+            "and `is_processed(task_id: str) -> bool` (returns True ONLY after completion, False while CLAIMED/in-flight).\n"
+        )
+        diff_lines = '    "core/self_dev/restart_dedup_journal.py": "<complete Python module>"'
+        if include_test_edit:
+            req_lines += (
+                "2. In `tests/test_restart_dedup_journal.py`, implement `def test_restart_dedup_journal_persistence(tmp_path):` "
+                "verifying `claim_task` succeeds once, returns `False` on duplicate/restart reload, and preserves state across instances.\n"
+            )
+            diff_lines += ',\n    "tests/test_restart_dedup_journal.py": "<complete pytest module>"'
+        else:
+            req_lines += (
+                "2. Read-only trusted tests (`tests/test_restart_dedup_journal.py`) are frozen and MUST NOT be included in `target_files` or `diffs`.\n"
+            )
         return (
             "STRICT READ-ONLY CODE PROPOSAL (NO FILE WRITES, NO TOOL CALLS).\n"
             f"Goal: {template.title}\n"
             f"Allowlisted targets ONLY: {targets_json}\n"
             f"Token budget: <= {template.token_budget}.\n\n"
             "Requirements:\n"
-            "1. In `core/self_dev/restart_dedup_journal.py`, implement `RestartDedupJournal(journal_path: Path)` with atomic JSON persistence (`tempfile` + `os.replace`) and methods `claim_task(task_id: str) -> bool`, `mark_completed(task_id: str, status: str = 'COMPLETED') -> None`, and `is_processed(task_id: str) -> bool`.\n"
-            "2. In `tests/test_restart_dedup_journal.py`, implement `def test_restart_dedup_journal_persistence(tmp_path):` verifying `claim_task` succeeds once, returns `False` on duplicate/restart reload, and preserves state across instances.\n\n"
+            f"{req_lines}\n"
             "Output Format:\n"
             "Return ONLY one valid JSON object (no markdown, no other text) with keys:\n"
             "{\n"
             f'  "proposal_id": "{proposal_ref}",\n'
             f'  "title": "{template.title}",\n'
-            '  "description": "Implement RestartDedupJournal with atomic persistence and duplicate prevention tests.",\n'
+            '  "description": "Implement RestartDedupJournal with atomic persistence and duplicate prevention.",\n'
             '  "category": "RECOVERY_RELIABILITY",\n'
             f'  "target_files": {targets_json},\n'
             '  "diffs": {\n'
-            '    "core/self_dev/restart_dedup_journal.py": "<complete Python module>",\n'
-            '    "tests/test_restart_dedup_journal.py": "<complete pytest module>"\n'
+            f"{diff_lines}\n"
             '  }\n'
             "}"
         )

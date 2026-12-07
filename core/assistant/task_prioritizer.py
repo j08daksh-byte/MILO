@@ -101,3 +101,68 @@ class TaskPrioritizer:
             )
 
         return sorted(results, key=lambda x: x.score, reverse=True)
+
+    def build_daily_priority_briefing(
+        self,
+        objectives: List[PersonalObjective],
+        blockers: Optional[List[DetectedBlocker]] = None,
+        now: Optional[datetime] = None,
+    ) -> Dict[str, Any]:
+        active_objs = [o for o in objectives if o.status != ObjectiveStatus.COMPLETED]
+        total_active = len(active_objs)
+        prioritized = self.prioritize_objectives(active_objs, blockers=blockers)
+
+        missing_deadline_ids = [o.objective_id for o in active_objs if not o.target_deadline]
+        invalid_deadline_ids: List[str] = []
+        for o in active_objs:
+            if o.target_deadline:
+                try:
+                    datetime.fromisoformat(o.target_deadline.replace("Z", "+00:00"))
+                except Exception:
+                    invalid_deadline_ids.append(o.objective_id)
+
+        obj_by_id = {o.objective_id: o for o in active_objs}
+        blocked_tasks: List[Dict[str, Any]] = []
+        top_tasks: List[Dict[str, Any]] = []
+        for task in prioritized:
+            obj = obj_by_id.get(task.objective_id)
+            is_blocked = (
+                (obj is not None and obj.status == ObjectiveStatus.BLOCKED)
+                or any("Blocked by" in bk for bk in task.blockers)
+            )
+            if is_blocked:
+                blocked_tasks.append(
+                    {
+                        "objective_id": task.objective_id,
+                        "title": task.title,
+                        "score": task.score,
+                        "recommended_action": task.recommended_action,
+                    }
+                )
+            else:
+                top_tasks.append(
+                    {
+                        "objective_id": task.objective_id,
+                        "title": task.title,
+                        "score": task.score,
+                        "recommended_action": task.recommended_action,
+                        "blockers": list(task.blockers),
+                    }
+                )
+
+        if top_tasks:
+            summary = (
+                f"Daily briefing: {total_active} active objectives; "
+                f"top priority is '{top_tasks[0]['title']}' (score {top_tasks[0]['score']})."
+            )
+        else:
+            summary = f"Daily briefing: {total_active} active objectives; no unblocked top tasks available."
+
+        return {
+            "total_active": total_active,
+            "top_tasks": top_tasks,
+            "blocked_tasks": blocked_tasks,
+            "missing_deadline_ids": missing_deadline_ids,
+            "invalid_deadline_ids": invalid_deadline_ids,
+            "summary": summary,
+        }
