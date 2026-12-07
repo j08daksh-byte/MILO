@@ -84,10 +84,32 @@ class AutonomousIntelligenceCoordinator:
                 dag = self.recovery.resume_dag(chk)
 
         if dag is None:
-            # Fresh decomposition & plan optimization
+            # Retrieve bounded prior context & verified learnings before decomposition
+            pre_context = self.memory.build_grounded_context_pack(
+                query=raw_objective,
+                max_tokens_budget=500,
+                max_items=3,
+            )
+            prior_learnings = self.learning_store.query_verified_learnings(query=raw_objective, limit=3)
+            # Fresh decomposition & dependency-aware plan optimization
             dag = self.decomposer.decompose(objective_id=objective_id, raw_objective=raw_objective)
+            dag.validate_dag()
             dag = self.planner.optimize_plan(dag)
-            self.recovery.save_checkpoint(dag, {"stage": "plan_initialized"})
+            self.recovery.save_checkpoint(
+                dag,
+                {
+                    "stage": "plan_initialized",
+                    "context_sources": pre_context.get("retrieved_sources", []),
+                    "prior_learnings_count": len(prior_learnings),
+                },
+            )
+        else:
+            pre_context = self.memory.build_grounded_context_pack(
+                query=raw_objective,
+                max_tokens_budget=500,
+                max_items=3,
+            )
+            prior_learnings = self.learning_store.query_verified_learnings(query=raw_objective, limit=3)
 
         # Shared working context across subtasks
         execution_context: Dict[str, Any] = {
@@ -96,7 +118,8 @@ class AutonomousIntelligenceCoordinator:
             "generated_files": [],
             "screenshots": {},
             "reminder_payload": {},
-            "grounding_pack": {},
+            "grounding_pack": pre_context,
+            "prior_learnings": [l.to_dict() for l in prior_learnings],
         }
 
         # Populate context from already completed subtasks if resuming
@@ -171,20 +194,42 @@ class AutonomousIntelligenceCoordinator:
                 screenshots=execution_context.get("screenshots"),
             )
 
-        # 4. Learning Store Record Persistence
+        # 4. Evidence-Based Learning Store Record & Memory Persistence
+        import hashlib
+
+        evidence_refs: List[str] = []
+        for gf in execution_context.get("generated_files", []):
+            gpath = Path(gf)
+            if gpath.is_file():
+                fsha = hashlib.sha256(gpath.read_bytes()).hexdigest()[:16]
+                evidence_refs.append(f"{gpath.name}:sha256:{fsha}")
+        for s_name, s_path in (execution_context.get("screenshots") or {}).items():
+            if Path(str(s_path)).exists():
+                evidence_refs.append(f"screenshot:{s_name}")
+
         overall_status = "SUCCESS" if dag.is_complete() and final_scorecard.verdict in ("PASS", "PASS_WITH_UNCERTAINTY") else "FAILURE"
         if dag.has_failures_or_blocks():
             overall_status = "BLOCKED"
+        if overall_status == "SUCCESS" and not evidence_refs:
+            evidence_refs = [f"subtask:{st.subtask_id}:{st.capability}" for st in dag.subtasks.values() if st.state == SubtaskState.COMPLETED]
 
-        self.learning_store.record_learning(
+        self.learning_store.record_verified_outcome(
             objective_id=objective_id,
             task_type="integrated_intelligence_workflow",
             outcome=overall_status,
-            execution_fidelity="deterministic_code",
+            self_review_verdict=final_scorecard.verdict,
+            evidence_refs=evidence_refs,
             cost_usd=0.00,
             uncertainty_score=final_scorecard.uncertainty_score,
             successful_patterns=[f.check_name for f in final_scorecard.findings if f.passed],
             failure_reasons=[f.details for f in final_scorecard.findings if not f.passed],
+        )
+        self.memory.store_memory(
+            MemoryTier.SHORT_TERM,
+            f"outcome/{objective_id}",
+            f"Objective {objective_id} outcome={overall_status} verdict={final_scorecard.verdict} evidence={','.join(evidence_refs[:4])}",
+            importance=4 if overall_status == "SUCCESS" else 3,
+            trust_level="verified_deliverable" if overall_status == "SUCCESS" else "session_telemetry",
         )
 
         # 5. Clear checkpoint if completely and cleanly successful
@@ -284,17 +329,43 @@ class AutonomousIntelligenceCoordinator:
         transport: Optional[Any] = None,
         environ: Optional[Dict[str, str]] = None,
     ) -> Dict[str, Any]:
-        """Connect executive opportunity evaluation to selective Groq GPT-OSS-120B reasoning."""
+        """Connect executive opportunity evaluation to bounded context retrieval and selective Groq reasoning."""
+        from ..antigravity import sanitize_text
         from ..business.ceo_planner import evaluate_opportunity_with_council
 
-        return evaluate_opportunity_with_council(
+        ctx_pack = self.memory.build_grounded_context_pack(
+            query=requirement_text,
+            max_tokens_budget=300,
+            max_items=3,
+        )
+        learnings = self.learning_store.query_verified_learnings(query=requirement_text, limit=2)
+        context_hint = ""
+        if ctx_pack.get("items_count", 0) > 0 or learnings:
+            hints: List[str] = []
+            if ctx_pack.get("retrieved_sources"):
+                hints.append("context_sources=" + ",".join(ctx_pack["retrieved_sources"][:3]))
+            if learnings:
+                hints.append("verified_patterns=" + ",".join(
+                    p for rec in learnings for p in rec.successful_patterns[:2]
+                )[:140])
+            if hints:
+                context_hint = sanitize_text("; ".join(hints))[:220]
+
+        res = evaluate_opportunity_with_council(
             self.workspace_root,
             requirement_text,
             confirm_save=confirm_save,
             complex_decision=complex_decision,
             founder_authorized=founder_authorized,
             allow_ai=allow_ai,
+            context_hint=context_hint,
             payload_classification=payload_classification,
             transport=transport,
             environ=environ,
         )
+        res["context_retrieval"] = {
+            "items_count": ctx_pack.get("items_count", 0),
+            "retrieved_sources": ctx_pack.get("retrieved_sources", []),
+            "verified_learnings_count": len(learnings),
+        }
+        return res

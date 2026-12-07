@@ -178,26 +178,36 @@ class MultiTierMemoryManager:
         self,
         query: str,
         max_tokens_budget: int = 2000,
+        max_items: int = 6,
     ) -> Dict[str, Any]:
-        """Assembles a bounded, prioritized prompt package of verified context across tiers."""
-        items = self.retrieve_context(query=query, top_k=6)
+        """Assembles a bounded, deduplicated, prioritized prompt package of verified context across tiers."""
+        items = self.retrieve_context(query=query, top_k=max(1, max_items) * 2)
         formatted_blocks: List[str] = []
+        included_items: List[ScoredContextItem] = []
+        seen_keys: set[tuple[str, str]] = set()
         char_budget = max_tokens_budget * 4
         total_chars = 0
 
         for itm in items:
+            dedup_key = (itm.namespace, itm.source_path)
+            if dedup_key in seen_keys:
+                continue
             header = f"[TIER: {itm.namespace.upper()} | PROVENANCE: {itm.trust_level} | TRUST: {itm.provenance_score}] {itm.source_path}"
             snippet = itm.content[:800]
             block = f"--- {header} ---\n{snippet}"
             if total_chars + len(block) > char_budget:
                 break
+            seen_keys.add(dedup_key)
+            included_items.append(itm)
             formatted_blocks.append(block)
             total_chars += len(block)
+            if len(included_items) >= max_items:
+                break
 
         return {
             "query": query,
-            "items_count": len(items),
+            "items_count": len(included_items),
             "context_pack_text": "\n\n".join(formatted_blocks),
-            "retrieved_sources": [i.source_path for i in items],
-            "average_trust_score": round(sum(i.provenance_score for i in items) / len(items), 3) if items else 0.0,
+            "retrieved_sources": [i.source_path for i in included_items],
+            "average_trust_score": round(sum(i.provenance_score for i in included_items) / len(included_items), 3) if included_items else 0.0,
         }

@@ -317,6 +317,7 @@ def evaluate_opportunity_with_council(
     complex_decision: bool = False,
     founder_authorized: bool = False,
     allow_ai: bool = True,
+    context_hint: str = "",
     payload_classification: Optional[str] = None,
     transport: Optional[Any] = None,
     environ: Optional[Dict[str, str]] = None,
@@ -327,9 +328,12 @@ def evaluate_opportunity_with_council(
     ws = Path(workspace_root).resolve()
     base = plan_ceo_business_workflow(ws, requirement_text, confirm_save=confirm_save)
     council = IntelligenceCouncilCoordinator(workspace_root=ws)
+    summary_input = sanitize_text(requirement_text)
+    if context_hint.strip():
+        summary_input = f"{summary_input}\n[grounded_context: {sanitize_text(context_hint)[:220]}]"
     model_res = council.run_executive_opportunity_reasoning(
         objective_id=base["proposal_id"],
-        sanitized_summary=sanitize_text(requirement_text),
+        sanitized_summary=summary_input,
         complex_decision=complex_decision,
         founder_authorized=founder_authorized,
         allow_ai=allow_ai,
