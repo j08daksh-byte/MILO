@@ -628,6 +628,7 @@ class ControlRoomService:
             ),
         }
         presence_info = self._build_human_status_summary(status, counts, active_ms)
+        founder_triage = self._build_founder_triage(status, counts, notifs)
         return {
             "generated_at": datetime.now(timezone.utc).isoformat(),
             "workspace_root": str(self.ws),
@@ -637,6 +638,7 @@ class ControlRoomService:
             "model_routing": routing_cfg,
             "counts": counts,
             "presence": presence_info,
+            "founder_triage": founder_triage,
             "host_isolation_capabilities": host_caps,
             "autonomy_boundaries": {
                 "antigravity_ide": "Control Room V2.1 design & workspace engineering edited by Antigravity IDE.",
@@ -670,6 +672,75 @@ class ControlRoomService:
             "latest_site": self.list_sites()[0] if self.list_sites() else None,
             "bridge": self.get_bridge_status(),
             "active_campaign": self.get_active_campaign(),
+        }
+
+    def _build_founder_triage(
+        self,
+        status: Dict[str, Any],
+        counts: Dict[str, int],
+        notifs: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        """Build low-friction single-next-action triage using existing controls and intervention-only alerts (Q11)."""
+        inv = self.credential_store.presence_inventory(probe_runtime=False)
+        missing_creds: List[Dict[str, str]] = []
+        for pid, entry in (inv.get("providers") or {}).items():
+            if not entry.get("configured"):
+                missing_creds.append({
+                    "provider_id": str(pid),
+                    "reason": str(entry.get("status_label") or "Missing credential or login"),
+                })
+
+        intervention_alerts = [
+            {
+                "id": str(it.get("id") or ""),
+                "category": str(it.get("category") or "ATTENTION"),
+                "title": str(it.get("title") or ""),
+                "body": str(it.get("body") or ""),
+                "milestone_id": it.get("milestone_id"),
+            }
+            for it in (notifs.get("alerts") or [])
+            if str(it.get("resolution_state") or "OPEN").upper() == "OPEN"
+            and str(it.get("severity") or "").upper() != "INFO"
+        ]
+
+        ctrl = status.get("runner_control") or {}
+        if missing_creds:
+            first_cred = missing_creds[0]["provider_id"]
+            next_action = f"Onboard missing required credential/login for {first_cred} via System -> Credentials."
+        elif intervention_alerts:
+            next_action = f"Resolve intervention item '{intervention_alerts[0]['title']}'."
+        elif counts.get("actionable_pending_proposals", 0) > 0:
+            next_action = f"Review {counts['actionable_pending_proposals']} pending proposal(s) awaiting founder sign-off."
+        elif counts.get("pending_subtask_gates", 0) > 0:
+            next_action = f"Review {counts['pending_subtask_gates']} pending subtask gate(s)."
+        elif ctrl.get("stop_requested") or ctrl.get("paused"):
+            next_action = "DEV campaign is paused/stopped; click Resume DEV Campaign when ready."
+        elif counts.get("active", 0) > 0 or counts.get("queued", 0) > 0:
+            next_action = "No founder action needed; DEV campaign is running autonomously."
+        else:
+            next_action = "No founder action required; DEV workspace is idle."
+
+        return {
+            "next_founder_action": next_action,
+            "queue_outcomes": {
+                "active": counts.get("active", 0),
+                "queued": counts.get("queued", 0),
+                "awaiting_approval": counts.get("awaiting_approval", 0),
+                "completed": counts.get("completed", 0),
+                "failed_blocked": counts.get("failed_blocked", 0),
+                "unresolved_attention": counts.get("unresolved_attention", 0),
+            },
+            "missing_credentials": missing_creds,
+            "intervention_only_notifications": intervention_alerts,
+            "dev_campaign_controls": {
+                "paused": bool(ctrl.get("paused")),
+                "stop_requested": bool(ctrl.get("stop_requested")),
+                "pause_endpoint": "/api/control/pause",
+                "stop_endpoint": "/api/control/stop",
+                "resume_endpoint": "/api/control/resume",
+                "stop_requires_confirm": True,
+                "production_supervisor_untouched": True,
+            },
         }
 
     def _build_human_status_summary(
