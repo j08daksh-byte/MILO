@@ -382,7 +382,7 @@ def test_shared_quota_reserve_reconcile_interrupted_and_allow_ai_false(tmp_path:
     )
     assert r_to["model_reasoning"]["status"] == "UNCERTAIN_SPEND_HELD"
     q_to = json.loads(quota_path.read_text(encoding="utf-8"))
-    assert q_to["mission_tokens_used"] == 1982  # 1082 + 900 reserved preserved
+    assert q_to["mission_tokens_used"] == 2582  # 1082 + 1500 reserved preserved
 
 
 def test_structured_action_plan_security_and_autonomous_e2e(tmp_path: Path) -> None:

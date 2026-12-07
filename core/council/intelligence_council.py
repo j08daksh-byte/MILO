@@ -816,7 +816,7 @@ class IntelligenceCouncilCoordinator:
                     "cost_usd": 0.0,
                     "error": reviewer.billing_block_reason,
                 }
-            estimated_tokens = 900
+            estimated_tokens = 1500
             if not quota_state.reserve(estimated_tokens):
                 return {
                     "objective_id": objective_id,
@@ -853,7 +853,7 @@ class IntelligenceCouncilCoordinator:
                         ChatMessage(role="user", content=sanitized_summary),
                     ],
                     model="openai/gpt-oss-120b",
-                    max_tokens=850,
+                    max_tokens=1400,
                     temperature=0.2,
                     estimated_cost_usd=0.0,
                 )
