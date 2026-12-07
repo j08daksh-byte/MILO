@@ -677,6 +677,13 @@ def create_app(
         proj = cm._projects.get(project_id)
         if proj is None:
             raise HTTPException(status_code=404, detail="Project not found")
+        if new_status == "COMPLETED":
+            from ..business.coo_executor import COOProjectExecutor
+
+            tasks = COOProjectExecutor(service.ws)._load_tasks().get(project_id, [])
+            verified_done = [t for t in tasks if t.get("status") == "COMPLETED" and t.get("acceptance_evidence") and t.get("evidence_sha256")]
+            if not verified_done or any(t.get("status") in ("FAILED", "BLOCKED") for t in tasks):
+                raise HTTPException(status_code=409, detail="Cannot mark project COMPLETED without verified milestone evidence")
         proj.status = new_status
         cm.save()
         return {"project_id": project_id, "status": proj.status}
@@ -685,8 +692,9 @@ def create_app(
 
     @app.get("/portal.js")
     def portal_js():
-        js = """const tok = new URLSearchParams(window.location.search).get('token') || '';
-const hdrs = {'Content-Type': 'application/json', 'X-MILO-Token': tok};
+        js = """const csrfMeta = document.querySelector('meta[name="milo-csrf"]');
+const csrfTok = csrfMeta ? csrfMeta.getAttribute('content') : '';
+const hdrs = {'Content-Type': 'application/json', 'X-MILO-Token': csrfTok};
 async function loadState() {
   const r = await fetch('/api/portal/state', {headers: hdrs});
   const d = await r.json();
@@ -741,13 +749,16 @@ loadState();"""
         return Response(content=js, media_type="application/javascript")
 
     @app.get("/portal", response_class=HTMLResponse)
-    def portal_page():
+    def portal_page(request: Request):
+        cookie_tok = request.cookies.get("milo_cr_session") or ""
+        csrf_val = csrf_expected if (cookie_tok and hmac.compare_digest(cookie_tok, token)) else ""
         return HTMLResponse(
-            """<!DOCTYPE html>
+            f"""<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="milo-csrf" content="{csrf_val}">
 <title>MILO Client Intake & Project Tracking Portal</title>
 </head>
 <body>

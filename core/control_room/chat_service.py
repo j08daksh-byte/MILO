@@ -220,6 +220,24 @@ class MiloChatService:
                 "source_states": report["source_states"], "counts": report["counts"],
             }
 
+        # Bounded autonomous business execution workflow (CEO -> COO -> Playwright -> Founder Review)
+        m_auto = re.match(r"^\s*autonomous\s+business\s+workflow[:\s]+(.+)$", cleaned, re.IGNORECASE)
+        if m_auto:
+            from ..business.autonomous_orchestrator import run_autonomous_business_workflow
+
+            try:
+                res = run_autonomous_business_workflow(self.ws, m_auto.group(1).strip())
+                return (
+                    f"**Autonomous Business Workflow (`{res['project_id']}`):** `{res['status']}` (`{res['stage']}`)",
+                    "deterministic_autonomous_business",
+                    0,
+                    res,
+                )
+            except PermissionError as exc:
+                return f"Blocked: {sanitize_text(str(exc))}", "safety_refusal", 0, {"status": "BLOCKED"}
+            except Exception as exc:
+                return f"Autonomous workflow error: {sanitize_text(str(exc))}", "deterministic_coo_error", 0, {"error": str(exc)}
+
         # Read-only / preview-first AI CEO business workflow planner.
         m_ceo = re.match(
             r"^\s*(?:plan\s+business\s+idea|ceo\s+plan|draft\s+client\s+proposal)[:\s]+(.+)$",

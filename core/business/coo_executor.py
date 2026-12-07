@@ -87,13 +87,16 @@ class COOProjectExecutor:
         for idx, ms in enumerate(milestones, start=1):
             ms_id = str(getattr(ms, "milestone_id", f"M{idx}"))
             tid = f"COO-{project_id}-{ms_id}"
-            is_consequential = "HANDOVER" in ms_id.upper() or idx == len(milestones)
-            if is_consequential:
+            ms_text = f"{ms_id} {getattr(ms, 'title', '')} {getattr(ms, 'deliverable', '')}".lower()
+            plan_text = str(getattr(plan, "title", "")).lower()
+            if any(k in ms_text for k in ("handover", "sign-off", "signoff", "external", "deploy")) or idx == len(milestones):
                 cap = "founder_signoff"
-            elif idx == 1:
+            elif any(k in ms_text for k in ("prototype", "regression", "qa", "verify", "test", "browser")) or idx == 2 and any(k in plan_text for k in ("site", "portal", "dashboard", "qa")):
+                cap = "browser_verify"
+            elif any(k in f"{ms_text} {plan_text}" for k in ("architecture", "spec", "site", "portal", "dashboard", "build", "blueprint")):
                 cap = "site_builder"
             else:
-                cap = "browser_verify"
+                cap = "unsupported_capability"
 
             ts_rec = ts.create_task(
                 task_id=tid,
@@ -156,15 +159,27 @@ class COOProjectExecutor:
                 "awaiting_decisions": [t["task_id"] for t in awaiting],
             }
 
-        # Revalidate all dependency evidence on disk before executing
         by_id = {t["task_id"]: t for t in tasks}
+        cap = str(nxt.get("required_capability") or "")
         for dep_id in nxt.get("depends_on") or []:
-            err = self._revalidate_dependency(by_id.get(dep_id, {}))
+            dep_t = by_id.get(dep_id, {})
+            err = self._revalidate_dependency(dep_t)
             if err:
                 nxt["status"] = "BLOCKED"
                 nxt["blocker"] = err
                 self._save_tasks(all_tasks)
                 return {"project_id": project_id, "status": "BLOCKED", "task_id": nxt["task_id"], "blocker": err}
+            # Also revalidate all generated site files if recorded
+            dep_hashes = (dep_t.get("acceptance_evidence") or {}).get("file_hashes") or {}
+            dep_dir = Path(dep_t.get("evidence_path", "")).parent
+            for fname, exp_sha in dep_hashes.items():
+                fp = assert_dev_path_contained(self.ws / dep_dir / fname, self.ws)
+                if not fp.is_file() or hashlib.sha256(fp.read_bytes()).hexdigest() != exp_sha:
+                    err_f = f"Dependency site file tampered or missing: {fname}"
+                    nxt["status"] = "BLOCKED"
+                    nxt["blocker"] = err_f
+                    self._save_tasks(all_tasks)
+                    return {"project_id": project_id, "status": "BLOCKED", "task_id": nxt["task_id"], "blocker": err_f}
 
         cap = nxt.get("required_capability")
         if cap == "founder_signoff":
@@ -191,10 +206,19 @@ class COOProjectExecutor:
                 description=f"{title_safe} — READY_FOR_LOCAL_QA",
             )
             files = SiteCodeGenerator.generate_site(spec)
+            file_hashes: Dict[str, str] = {}
             for fname, fcontent in files.items():
                 target_f = assert_dev_path_contained(site_dir / fname, site_dir)
                 target_f.parent.mkdir(parents=True, exist_ok=True)
                 target_f.write_text(fcontent, encoding="utf-8")
+                fbytes = target_f.read_bytes()
+                if not fbytes:
+                    nxt["status"] = "FAILED"
+                    nxt["blocker"] = f"Generated site file empty: {fname}"
+                    self._save_tasks(all_tasks)
+                    ts.update_task_state(nxt["task_id"], TaskState.FAILED, error=nxt["blocker"])
+                    return {"project_id": project_id, "status": "FAILED", "task_id": nxt["task_id"], "blocker": nxt["blocker"]}
+                file_hashes[fname] = hashlib.sha256(fbytes).hexdigest()
             out_file = assert_dev_path_contained(site_dir / "index.html", site_dir)
             raw_bytes = out_file.read_bytes()
             if b"<html" not in raw_bytes.lower() or b"<title>" not in raw_bytes.lower():
@@ -203,9 +227,9 @@ class COOProjectExecutor:
                 self._save_tasks(all_tasks)
                 ts.update_task_state(nxt["task_id"], TaskState.FAILED, error=nxt["blocker"])
                 return {"project_id": project_id, "status": "FAILED", "task_id": nxt["task_id"], "blocker": nxt["blocker"]}
-            sha = hashlib.sha256(raw_bytes).hexdigest()
+            sha = file_hashes["index.html"]
             rel_path = str(out_file.relative_to(self.ws)).replace("\\", "/")
-            acceptance = {"criteria": "site_code_generator_build", "files": sorted(files.keys()), "bytes": len(raw_bytes)}
+            acceptance = {"criteria": "site_code_generator_build", "files": sorted(files.keys()), "file_hashes": file_hashes, "bytes": len(raw_bytes)}
 
         elif cap == "browser_verify":
             dep_id = (nxt.get("depends_on") or [None])[0]
