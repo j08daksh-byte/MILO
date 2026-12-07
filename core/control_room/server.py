@@ -688,6 +688,24 @@ def create_app(
         cm.save()
         return {"project_id": project_id, "status": proj.status}
 
+    @app.get("/api/portal/workflows/{project_id}")
+    def api_portal_workflow_status(project_id: str):
+        from ..business.autonomous_orchestrator import get_autonomous_workflow_status
+
+        try:
+            return get_autonomous_workflow_status(service.ws, project_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+
+    @app.post("/api/portal/workflows/{project_id}/cancel")
+    def api_portal_workflow_cancel(project_id: str):
+        from ..business.autonomous_orchestrator import cancel_autonomous_business_workflow
+
+        try:
+            return cancel_autonomous_business_workflow(service.ws, project_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+
     from fastapi.responses import HTMLResponse
 
     @app.get("/portal.js")
