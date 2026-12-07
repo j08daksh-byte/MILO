@@ -208,6 +208,17 @@ class MiloChatService:
                 {"supported": False},
             )
 
+        # Read-only integrated daily priorities and reminders (UDEV3).
+        # Match the whole request so other operator and mutation intents remain unchanged.
+        if re.fullmatch(
+            r"(?:(?:show|give|list)(?:\s+me)?(?:\s+(?:my|the))?\s+"
+            r"(?:integrated\s+briefing\s+digest|(?:daily\s+)?priorities\s+and\s+reminders)"
+            r"|what\s+are\s+my\s+(?:daily\s+)?priorities\s+and\s+reminders"
+            r"|/digest)[.?!]*",
+            lower,
+        ):
+            return self._execute_integrated_digest()
+
         # 1a. Multi-step consolidated operator workflow: discover -> analyze -> create local output
         pipe_intent = self._parse_operator_pipeline_intent(cleaned)
         if pipe_intent is not None:
@@ -1512,6 +1523,89 @@ class MiloChatService:
             "deterministic_task_organizer",
             0,
             plan,
+        )
+
+    def _execute_integrated_digest(self) -> tuple[str, str, int, Dict[str, Any]]:
+        """Read existing priority and reminder stores without model calls or delivery side effects."""
+        from ..assistant.executive_briefing import ExecutiveBriefingGenerator
+
+        generator = ExecutiveBriefingGenerator(workspace_root=self.ws)
+        digest = generator.build_integrated_digest_section(now=datetime.now(timezone.utc))
+        priorities = digest["priority_briefing"]
+        reminders = digest["reminder_digest"]
+
+        def safe_label(value: Any) -> str:
+            raw = str(value or "")
+            if detect_secret_in_text(raw):
+                return "[REDACTED]"
+            return sanitize_text(" ".join(raw.split()))[:240]
+
+        lines = [
+            "**Integrated daily briefing**",
+            f"Active objectives: {priorities['total_active']}.",
+            "",
+            "**Top priorities**",
+        ]
+        top_tasks = priorities["top_tasks"]
+        blocked_tasks = priorities["blocked_tasks"]
+        if not top_tasks:
+            lines.append("- No unblocked priorities available.")
+        for task in top_tasks[:8]:
+            lines.append(
+                f"- {safe_label(task['title'])} ({safe_label(task['objective_id'])})"
+                f" — {safe_label(task['recommended_action'])}"
+            )
+        if len(top_tasks) > 8:
+            lines.append(f"- {len(top_tasks) - 8} more priorities.")
+        if blocked_tasks:
+            lines.extend(["", f"**Blocked objectives ({len(blocked_tasks)})**"])
+            for task in blocked_tasks[:8]:
+                lines.append(f"- {safe_label(task['title'])} ({safe_label(task['objective_id'])})")
+            if len(blocked_tasks) > 8:
+                lines.append(f"- {len(blocked_tasks) - 8} more blocked objectives.")
+
+        lines.extend([
+            "",
+            "**Actionable reminders**",
+            f"{reminders['pending_count']} pending (unnotified, overdue or due within 24 hours).",
+        ])
+        for key, label in (
+            ("overdue_ids", "Overdue"),
+            ("critical_ids", "Due within 2 hours"),
+            ("warning_ids", "Due within 24 hours"),
+        ):
+            ids = reminders[key]
+            if not ids:
+                continue
+            lines.append(f"- {label} ({len(ids)}):")
+            for reminder_id in ids[:8]:
+                item = generator.rem_mgr.get_reminder(reminder_id)
+                name = safe_label(item.title) if item is not None else ""
+                lines.append(f"  - {name} ({safe_label(reminder_id)})" if name
+                             else f"  - {safe_label(reminder_id)}")
+            if len(ids) > 8:
+                lines.append(f"  - {len(ids) - 8} more reminders.")
+        if not reminders["store_exists"]:
+            lines.append("- No reminder store has been created yet.")
+
+        missing_deadlines = len(priorities["missing_deadline_ids"])
+        invalid_deadlines = len(priorities["invalid_deadline_ids"])
+        invalid_reminders = len(reminders["invalid_deadline_ids"])
+        if missing_deadlines or invalid_deadlines or invalid_reminders:
+            lines.append(
+                f"\nData quality: {missing_deadlines} objectives without deadlines, "
+                f"{invalid_deadlines} invalid objective deadlines, "
+                f"{invalid_reminders} invalid reminder deadlines."
+            )
+        return (
+            "\n".join(lines),
+            "deterministic_integrated_digest",
+            0,
+            {
+                "total_active": priorities["total_active"],
+                "blocked_count": len(blocked_tasks),
+                "pending_count": reminders["pending_count"],
+            },
         )
 
     def _execute_add_personal_task(self, title: str) -> tuple[str, str, int, Dict[str, Any]]:
