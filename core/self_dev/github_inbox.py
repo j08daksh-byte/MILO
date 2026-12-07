@@ -3106,3 +3106,41 @@ class GitHubInboxManager:
             "executed": executed_tasks,
             "errors": errors,
         }
+
+    def finalize_campaign_notification(
+        self,
+        campaign_id: str,
+        summary_report: Dict[str, Any],
+        *,
+        blocked_reason: Optional[str] = None,
+        required_action: str = "Review consolidated campaign outcome.",
+        evidence_path: str = "",
+        sound_fn: Optional[Any] = None,
+        force_sound: bool = False,
+    ) -> Dict[str, Any]:
+        """Emit ONE final-only three-beep notification at true aggregate campaign closure."""
+        from core.self_dev.final_only_notifier import FinalOnlyNotifier
+
+        notifier = FinalOnlyNotifier(workspace_root=self.ws, sound_fn=sound_fn)
+        if blocked_reason:
+            played, reason, rec = notifier.notify_founder_blocker(
+                mission_id=campaign_id,
+                blocker_reason=blocked_reason,
+                required_action=required_action,
+                evidence_path=evidence_path,
+                force_sound=force_sound,
+                is_terminal_mission=True,
+            )
+        else:
+            played, reason, rec = notifier.notify_mission_completed(
+                mission_id=campaign_id,
+                final_report=summary_report,
+                force_sound=force_sound,
+                is_terminal_mission=True,
+            )
+        return {
+            "campaign_id": campaign_id,
+            "sound_played": played,
+            "reason": reason,
+            "notification_id": rec.get("notification_id"),
+        }

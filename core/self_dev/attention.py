@@ -241,7 +241,18 @@ class LocalNotificationAdapter:
         audio_gate_reason = "audio_beeps_disabled_in_adapter"
         decision_key_to_record = None
         parent_mission_to_record = None
-        if self.enable_audio_beeps and os.environ.get("MILO_SUPPRESS_INTERMEDIATE_AUDIO", "").strip() != "1":
+        # Intermediate attention-adapter audio is suppressed by default across processes via
+        # workspace-bound policy (`notification_prefs.json` allow_intermediate_audio=True required);
+        # only FinalOnlyNotifier owns the single terminal campaign three-beep signal.
+        allow_intermediate = False
+        prefs_file = self.workspace_root / "data" / "attention" / "notification_prefs.json"
+        if prefs_file.exists():
+            try:
+                allow_intermediate = bool(json.loads(prefs_file.read_text(encoding="utf-8")).get("allow_intermediate_audio", False))
+            except Exception:
+                allow_intermediate = False
+
+        if self.enable_audio_beeps and allow_intermediate and os.environ.get("MILO_SUPPRESS_INTERMEDIATE_AUDIO", "").strip() != "1":
             try:
                 from .audio_notifier import get_audio_tracker
                 from .master_audio_gate import MasterAudioGate

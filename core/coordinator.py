@@ -203,11 +203,16 @@ class MiloCoordinator:
         Validate safety invariants:
         1. Forbids destructive commands (git reset, git clean, git restore, git checkout -f, rm -rf, etc.).
         2. Restricts target paths strictly to workspace_root.
-        3. Scans prompt for external path references when target_paths is omitted, blocking unauthorized access.
+        3. Scans full prompt for external path references, traversal, env vars, and invariant conflicts.
         """
-        # Scoped dispatch boundary: when target_paths are explicitly provided and workspace-contained,
-        # validate trusted requested action separately from appended read-only source context.
-        scan_text = prompt
+        # 1. Check for forbidden destructive commands
+        for pattern in self.forbidden_patterns:
+            if pattern.search(prompt):
+                raise SecurityViolationError(
+                    f"Prompt contains forbidden destructive command matching pattern '{pattern.pattern}'."
+                )
+
+        # 2. Check explicitly provided target_paths
         if target_paths:
             for p_str in target_paths:
                 p = Path(p_str)
@@ -216,23 +221,13 @@ class MiloCoordinator:
                     raise SecurityViolationError(
                         f"Target path '{p_str}' resolves outside allowed workspace perimeter '{self.workspace_root}'."
                     )
-            marker = "\n\nApproved Target Source & Baseline Digests:\n"
-            if marker in prompt:
-                scan_text = prompt.split(marker, 1)[0]
-
-        # 1. Check for forbidden destructive commands
-        for pattern in self.forbidden_patterns:
-            if pattern.search(scan_text):
-                raise SecurityViolationError(
-                    f"Prompt contains forbidden destructive command matching pattern '{pattern.pattern}'."
-                )
 
         # 3. Path inspection within prompt: detect external paths (absolute, traversal, or UNC)
-        if re.search(r"\\\\[a-zA-Z0-9_\-\.]+\\", scan_text):
+        if re.search(r"\\\\[a-zA-Z0-9_\-\.]+\\", prompt):
             raise SecurityViolationError("Prompt contains forbidden UNC network path reference.")
 
         # Detect Windows drive paths: C:\..., D:\..., etc.
-        for m in re.finditer(r"\b([a-zA-Z]:[\\/][^\s\"'<>]+)", scan_text):
+        for m in re.finditer(r"\b([a-zA-Z]:[\\/][^\s\"'<>]+)", prompt):
             raw_path = m.group(1).rstrip(".,;")
             try:
                 resolved = Path(raw_path).resolve()
@@ -245,7 +240,7 @@ class MiloCoordinator:
                     raise
 
         # Detect root-relative paths without drive letter (e.g. \Windows\... or /etc/...)
-        for m in re.finditer(r"(?:^|[\s\"'])((?:[\\/][a-zA-Z0-9_\-\.]+)+)", scan_text):
+        for m in re.finditer(r"(?:^|[\s\"'])((?:[\\/][a-zA-Z0-9_\-\.]+)+)", prompt):
             raw_root_path = m.group(1).rstrip(".,;")
             if raw_root_path.startswith(("/api/", "/api", "/healthz")):
                 continue
@@ -262,7 +257,7 @@ class MiloCoordinator:
 
         # Detect sensitive environment variable path expansions (%VAR%, $env:VAR, $VAR)
         sensitive_env_keys = {"USERPROFILE", "APPDATA", "LOCALAPPDATA", "SYSTEMROOT", "WINDIR", "HOME", "HOMEPATH", "HOMEDRIVE"}
-        for m in re.finditer(r"(%[a-zA-Z0-9_]+%|\$env:[a-zA-Z0-9_]+|\$[a-zA-Z0-9_]+)", scan_text):
+        for m in re.finditer(r"(%[a-zA-Z0-9_]+%|\$env:[a-zA-Z0-9_]+|\$[a-zA-Z0-9_]+)", prompt):
             var_token = m.group(1)
             key_name = re.sub(r"[%$]|env:", "", var_token).upper()
             if key_name in sensitive_env_keys:
@@ -271,7 +266,7 @@ class MiloCoordinator:
                 )
 
         # Detect relative path traversal references (e.g. ..\.. or ../..)
-        for m in re.finditer(r"(?:^|[\s\"'])((\.\.[\\/])+[^\s\"']*)", scan_text):
+        for m in re.finditer(r"(?:^|[\s\"'])((\.\.[\\/])+[^\s\"']*)", prompt):
             raw_rel = m.group(1).rstrip(".,;")
             try:
                 resolved = (self.workspace_root / raw_rel).resolve()
@@ -286,7 +281,7 @@ class MiloCoordinator:
         # 4. Context Conflict & Invariant Detection Check
         try:
             self.context_store.conflict_detector.validate_action(
-                description=scan_text,
+                description=prompt,
                 target_paths=target_paths,
                 founder_approved=False,
             )
@@ -988,18 +983,35 @@ class MiloCoordinator:
         model: Optional[str] = None,
         execution_policy: str = "READ_ONLY",
         effort: Optional[str] = None,
+        load_scoped_source_for_targets: bool = False,
     ) -> tuple[TaskRecord, WorkerJobRecord]:
         """
         Idempotently dispatch a detached OS worker via core.self_dev.worker_shim
         and record durable WorkerJobRegistry state BEFORE launching the external process.
         Zero duplicate dispatches if `task_id` already exists in TaskStore or WorkerJobRegistry.
         """
+        import hashlib
         import subprocess
         import sys
         import uuid
         from datetime import datetime, timedelta, timezone
 
         self.validate_safety(prompt, target_paths=target_paths)
+
+        # Only AFTER full trusted-prompt validation passes, optionally append independently
+        # loaded & SHA-256 hash-bound read-only source for exact workspace-contained target_paths.
+        if load_scoped_source_for_targets and target_paths:
+            blocks: List[str] = []
+            for p_str in target_paths:
+                norm_p = str(p_str).replace("\\", "/").strip()
+                resolved_p = (self.workspace_root / norm_p).resolve()
+                if resolved_p.is_relative_to(self.workspace_root) and resolved_p.is_file():
+                    raw_bytes = resolved_p.read_bytes()
+                    digest = hashlib.sha256(raw_bytes).hexdigest()
+                    snippet = raw_bytes.decode("utf-8", errors="replace")[:4000]
+                    blocks.append(f"Target `{norm_p}`: existing_file=true, baseline_sha256={digest}\n```python\n{snippet}\n```")
+            if blocks:
+                prompt = prompt + "\n\nApproved Target Source & Baseline Digests:\n" + "\n".join(blocks) + "\n"
 
         existing_job = self.worker_job_registry.get_job(task_id)
         existing_task = self.task_store.get_task(task_id)
