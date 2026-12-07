@@ -94,6 +94,65 @@ class PersistentTaskMemory:
                 )
                 indexed += 1
 
+        obj_file = self.ws / "data" / "personal_assistant" / "objectives.json"
+        if obj_file.is_file():
+            try:
+                objs = json.loads(obj_file.read_text(encoding="utf-8"))
+            except Exception:
+                objs = {}
+            if isinstance(objs, dict):
+                for oid, odata in sorted(objs.items()):
+                    if not isinstance(odata, dict):
+                        continue
+                    status = str(odata.get("status") or "").lower()
+                    if status != "completed":
+                        continue
+                    title = sanitize_text(str(odata.get("title") or oid))[:200]
+                    if detect_secret_in_text(title):
+                        skipped_secrets += 1
+                        continue
+                    body = (
+                        f"task_id={oid}\n"
+                        f"source=personal_objective\n"
+                        f"outcome=COMPLETED\n"
+                        f"title={title}\n"
+                        f"detail={title}"
+                    )
+                    self.index.upsert_record(
+                        namespace=TASK_HISTORY_NAMESPACE,
+                        source_path=f"personal_objectives/{oid}",
+                        content=body,
+                        trust_level="retrieved_task_history",
+                    )
+                    indexed += 1
+
+        camp_dir = self.ws / "data" / "campaigns"
+        if camp_dir.is_dir():
+            for cf in sorted(camp_dir.glob("*.json")):
+                try:
+                    cdata = json.loads(cf.read_text(encoding="utf-8"))
+                except Exception:
+                    continue
+                sid = str(cdata.get("session_id") or cf.stem)
+                cstatus = str(cdata.get("status") or "UNKNOWN")
+                if detect_secret_in_text(sid) or detect_secret_in_text(cstatus):
+                    skipped_secrets += 1
+                    continue
+                body = (
+                    f"task_id={sid}\n"
+                    f"source=campaign\n"
+                    f"outcome={cstatus}\n"
+                    f"title={sanitize_text(sid)}\n"
+                    f"detail=branch={sanitize_text(str(cdata.get('baseline_branch') or 'unknown'))}"
+                )
+                self.index.upsert_record(
+                    namespace=TASK_HISTORY_NAMESPACE,
+                    source_path=f"campaigns/{cf.name}",
+                    content=body,
+                    trust_level="retrieved_task_history",
+                )
+                indexed += 1
+
         return {"indexed_records": indexed, "skipped_secrets": skipped_secrets}
 
     def answer_task_history_query(self, query: str, *, limit: int = 5) -> Dict[str, Any]:

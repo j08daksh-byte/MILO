@@ -295,9 +295,16 @@ class MiloChatService:
         if m_add_task:
             return self._execute_add_personal_task(m_add_task.group(1).strip())
 
-        # 1g. Persistent task memory deterministic query (Q9 + UDEV2 paraphrase)
+        # 1g. Persistent task memory & decision recording/retrieval (Q9 + UDEV2 + Q4)
+        m_rem_dec = re.match(
+            r"^\s*(?:remember\s+decision|save\s+decision|decision\s+record\s+karo)[:\s]+(.+)$",
+            cleaned,
+            re.IGNORECASE,
+        )
+        if m_rem_dec:
+            return self._execute_remember_decision(m_rem_dec.group(1).strip())
         m_mem = re.search(
-            r"(?:recall\s+task\s+memory|task\s+history\s+query|what\s+did\s+we\s+complete\s+for|what\s+tasks\s+did\s+we\s+finish\s+for)\s+(.+)$",
+            r"(?:recall\s+task\s+memory|recall\s+context|search\s+project\s+memory|task\s+history\s+query|what\s+did\s+we\s+complete\s+for|what\s+tasks\s+did\s+we\s+finish\s+for|what\s+did\s+we\s+decide\s+about|pichle\s+tasks\s+aur\s+decisions\s+dikhao)\s+(.+)$",
             cleaned,
             re.IGNORECASE,
         )
@@ -1807,6 +1814,18 @@ class MiloChatService:
             changed = obj.status != desired
             if changed:
                 obj = mgr.update_objective(objective_id, status=desired)
+                if desired == ObjectiveStatus.COMPLETED:
+                    try:
+                        from ..context.task_memory import PersistentTaskMemory
+
+                        PersistentTaskMemory(self.ws).record_operator_outcome(
+                            obj.objective_id,
+                            obj.title,
+                            outcome="COMPLETED",
+                            source="personal_objective",
+                        )
+                    except Exception:
+                        pass
         return (
             f"Personal task {obj.objective_id} is {obj.status.value}.",
             "deterministic_personal_task_status", 0,
@@ -1870,24 +1889,102 @@ class MiloChatService:
             {"objective_id": obj.objective_id, "title": obj.title},
         )
 
-    def _execute_task_memory_query(self, query: str) -> tuple[str, str, int, Dict[str, Any]]:
-        """Answer deterministic task-history queries via PersistentTaskMemory (Q9)."""
+    def _execute_remember_decision(self, decision_text: str) -> tuple[str, str, int, Dict[str, Any]]:
+        """Persist a deduplicated, secret-checked project decision to PersistentTaskMemory and KnowledgeVault."""
+        import hashlib
+        from ..assistant.personal_knowledge_vault import PersonalKnowledgeVault
         from ..context.task_memory import PersistentTaskMemory
+        from ..security.local_credential_store import detect_secret_in_text
+
+        raw = " ".join(str(decision_text or "").strip().split())
+        if not raw or len(raw) > 500:
+            return (
+                "Clarification needed: provide a concise decision (1–500 chars), e.g. `remember decision: Keep AppContainer offline`.",
+                "deterministic_memory_input_required",
+                0,
+                {"recorded": False},
+            )
+        if detect_secret_in_text(raw):
+            return (
+                "Blocked: decision appears to contain a secret or credential and was not stored.",
+                "safety_refusal",
+                0,
+                {"recorded": False, "reason": "secret_detected"},
+            )
+        clean = sanitize_text(raw)
+        dec_id = "DEC-" + hashlib.sha256(clean.encode("utf-8")).hexdigest()[:12].upper()
+        mem = PersistentTaskMemory(self.ws)
+        rec_res = mem.record_operator_outcome(dec_id, clean, outcome="DECIDED", source="project_decision")
+
+        vault_dir = assert_dev_path_contained(self.ws / "data" / "knowledge_vault", self.ws)
+        vault = PersonalKnowledgeVault(vault_dir=vault_dir, auto_index=True)
+        existing_note = vault.get_note(f"{dec_id.lower()}.md")
+        if existing_note is None:
+            vault.add_note(
+                title=f"Decision {dec_id}",
+                content=clean,
+                tags=["decision", "project_context"],
+                note_id=f"{dec_id.lower()}.md",
+                persist=True,
+            )
+        return (
+            f"{'Recorded' if existing_note is None else 'Already recorded'} decision `{dec_id}`: {clean}",
+            "deterministic_decision_recorded",
+            0,
+            {"recorded": rec_res.get("recorded", False), "decision_id": dec_id, "duplicate": existing_note is not None},
+        )
+
+    def _execute_task_memory_query(self, query: str) -> tuple[str, str, int, Dict[str, Any]]:
+        """Answer deterministic task-history & project-context queries via FTS5 + KnowledgeVault (Q9 + Q4)."""
+        from ..assistant.personal_knowledge_vault import PersonalKnowledgeVault
+        from ..context.task_memory import PersistentTaskMemory
+        from ..security.local_credential_store import detect_secret_in_text
+
         mem = PersistentTaskMemory(self.ws)
         mem.sync_task_records()
-        ans = mem.answer_task_history_query(query)
+        ans = mem.answer_task_history_query(query, limit=5)
+
+        vault_dir = assert_dev_path_contained(self.ws / "data" / "knowledge_vault", self.ws)
+        vault_matches: List[Dict[str, str]] = []
+        if vault_dir.is_dir():
+            vault = PersonalKnowledgeVault(vault_dir=vault_dir, auto_index=True)
+            for hit in vault.search(query=query, limit=3):
+                snippet = sanitize_text(hit.note.content)[:180]
+                if detect_secret_in_text(snippet) or detect_secret_in_text(hit.note.title):
+                    continue
+                vault_matches.append(
+                    {
+                        "note_id": hit.note.note_id,
+                        "title": sanitize_text(hit.note.title),
+                        "snippet": snippet,
+                    }
+                )
+
+        if not ans.get("observations") and not vault_matches:
+            return (
+                f"No verified memory or project context matched `{sanitize_text(query)}`.",
+                "deterministic_task_memory",
+                0,
+                {**ans, "status": "NO_MATCH", "vault_matches": []},
+            )
+
         obs_lines = [
             f"- `{o['task_id']}` (`{o['source']}`, `{o['outcome']}`): {o['summary']}"
             for o in ans.get("observations", [])
-        ] or ["- None matched."]
+        ] or ["- None matched in task history."]
+        ctx_lines = [
+            f"- `{v['note_id']}` (**{v['title']}**): {v['snippet']}"
+            for v in vault_matches
+        ] or ["- None matched in project knowledge vault."]
         sug_lines = [f"- {s}" for s in ans.get("suggestions", [])]
         return (
-            f"**Persistent Task Memory (`{ans['status']}`):**\n"
-            "**Observations:**\n" + "\n".join(obs_lines)
+            f"**Persistent Task & Project Memory (`MATCHED`):**\n"
+            "**Task & Decision Observations:**\n" + "\n".join(obs_lines)
+            + "\n\n**Project Knowledge Context (Top-3):**\n" + "\n".join(ctx_lines)
             + "\n\n**Suggestions (read-only):**\n" + "\n".join(sug_lines),
             "deterministic_task_memory",
             0,
-            ans,
+            {**ans, "status": "MATCHED", "vault_matches": vault_matches},
         )
 
     def _execute_self_dev_backlog_selection(self) -> tuple[str, str, int, Dict[str, Any]]:
