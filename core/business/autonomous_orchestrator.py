@@ -23,9 +23,11 @@ from typing import Any, Dict, List, Optional
 from ..antigravity import sanitize_text
 from ..paths import assert_dev_path_contained
 from ..self_dev.gate import cross_process_file_lock
-from .ceo_planner import plan_ceo_business_workflow
+from .ceo_planner import plan_ceo_business_workflow, validate_structured_action_plan
+from .client_project_manager import ClientProjectManager
 from .coo_executor import COOProjectExecutor
 from .executive_snapshot import build_executive_snapshot
+from .models import MilestonePlanItem
 
 TERMINAL_WORKFLOW_STATUSES = frozenset(
     {"AWAITING_FOUNDER_DECISION", "BLOCKED", "FAILED", "ALL_COMPLETED", "NO_TASKS", "CANCELLED"}
@@ -132,18 +134,45 @@ def enqueue_authorized_business_workflow(
     workspace_root: Path,
     requirement_text: str,
     *,
+    structured_action_plan: Optional[Dict[str, Any]] = None,
+    allow_unsupported_for_gate: bool = False,
     max_steps: int = 10,
     ttl_seconds: int = 7200,
 ) -> Dict[str, Any]:
     """Plan, convert milestones, and atomically enqueue an authorized business workflow."""
     ws = Path(workspace_root).resolve()
+    validated_plan: Optional[Dict[str, Any]] = None
+    capability_overrides: Optional[Dict[str, str]] = None
+    if structured_action_plan is not None:
+        validated_plan = validate_structured_action_plan(
+            structured_action_plan,
+            allow_unsupported_for_gate=allow_unsupported_for_gate,
+        )
+
     plan = plan_ceo_business_workflow(ws, requirement_text, confirm_save=True)
     pid = plan["project_id"]
     ckpt_p = _checkpoint_path(ws, pid)
     if ckpt_p.exists():
         return json.loads(ckpt_p.read_text(encoding="utf-8"))
 
-    COOProjectExecutor(ws).convert_milestones_to_tasks(pid)
+    if validated_plan is not None:
+        cm = ClientProjectManager(ws)
+        proj = getattr(cm, "_projects", {}).get(pid)
+        if proj is not None:
+            now_date = datetime.now(timezone.utc).date().isoformat()
+            proj.milestones = [
+                MilestonePlanItem(
+                    milestone_id=step["milestone_id"],
+                    title=step["title"],
+                    target_date=now_date,
+                    deliverable=step["deliverable"],
+                )
+                for step in validated_plan["steps"]
+            ]
+            cm.save()
+        capability_overrides = {step["milestone_id"]: step["capability"] for step in validated_plan["steps"]}
+
+    COOProjectExecutor(ws).convert_milestones_to_tasks(pid, capability_overrides=capability_overrides)
     now = datetime.now(timezone.utc)
     ckpt: Dict[str, Any] = {
         "project_id": pid,
@@ -159,6 +188,7 @@ def enqueue_authorized_business_workflow(
         "status": "QUEUED",
         "terminal_reported": False,
         "started_at": now.isoformat(),
+        "action_plan": validated_plan,
     }
     _save_checkpoint(ws, ckpt)
     return ckpt
@@ -266,11 +296,19 @@ def run_autonomous_business_workflow(
     workspace_root: Path,
     requirement_text: str,
     *,
+    structured_action_plan: Optional[Dict[str, Any]] = None,
+    allow_unsupported_for_gate: bool = False,
     max_steps: int = 10,
 ) -> Dict[str, Any]:
     """Enqueue and run a bounded autonomous business workflow to completion/boundary."""
     ws = Path(workspace_root).resolve()
-    ckpt = enqueue_authorized_business_workflow(ws, requirement_text, max_steps=max_steps)
+    ckpt = enqueue_authorized_business_workflow(
+        ws,
+        requirement_text,
+        structured_action_plan=structured_action_plan,
+        allow_unsupported_for_gate=allow_unsupported_for_gate,
+        max_steps=max_steps,
+    )
     return resume_autonomous_business_workflow(ws, ckpt["project_id"], max_steps=max_steps)
 
 

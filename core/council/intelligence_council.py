@@ -704,6 +704,7 @@ class IntelligenceCouncilCoordinator:
         sanitized_summary: str,
         complex_decision: bool = False,
         founder_authorized: bool = False,
+        allow_ai: bool = True,
         payload_classification: Optional[str] = None,
         transport: Optional[Any] = None,
         environ: Optional[Dict[str, str]] = None,
@@ -724,6 +725,8 @@ class IntelligenceCouncilCoordinator:
             ReviewQuotaState,
         )
 
+        if not allow_ai:
+            return {"objective_id": objective_id, "status": "SKIPPED_ALLOW_AI_DISABLED", "model": None, "cost_usd": 0.0}
         if not complex_decision:
             return {"objective_id": objective_id, "status": "SKIPPED_ROUTINE_DETERMINISTIC", "model": None, "cost_usd": 0.0}
         if payload_classification not in ("synthetic_non_sensitive", "sanitized_architecture_summary"):
@@ -772,8 +775,11 @@ class IntelligenceCouncilCoordinator:
                         "cost_usd": 0.0,
                         "error": str(exc),
                     }
-            if reservations.get(objective_id, {}).get("status") == "UNCERTAIN_SPEND_HELD":
+            existing_status = reservations.get(objective_id, {}).get("status")
+            if existing_status == "UNCERTAIN_SPEND_HELD":
                 return {"objective_id": objective_id, "status": "BLOCKED_UNCERTAIN_HOLD_EXISTS", "model": None, "cost_usd": 0.0}
+            if existing_status == "RESERVED":
+                return {"objective_id": objective_id, "status": "BLOCKED_INTERRUPTED_RESERVATION", "model": None, "cost_usd": 0.0}
 
             if quota_path.exists():
                 try:
@@ -810,7 +816,8 @@ class IntelligenceCouncilCoordinator:
                     "cost_usd": 0.0,
                     "error": reviewer.billing_block_reason,
                 }
-            if hasattr(quota_state, "can_invoke") and not quota_state.can_invoke(estimated_tokens=600)[0]:
+            estimated_tokens = 600
+            if not quota_state.reserve(estimated_tokens):
                 return {
                     "objective_id": objective_id,
                     "status": "BLOCKED_QUOTA_EXHAUSTED",
@@ -821,6 +828,7 @@ class IntelligenceCouncilCoordinator:
             reservations[objective_id] = {
                 "status": "RESERVED",
                 "model": "openai/gpt-oss-120b",
+                "estimated_tokens": estimated_tokens,
                 "reserved_at": datetime.now(timezone.utc).isoformat(),
             }
             _atomic_write(res_path, reservations)
@@ -837,8 +845,8 @@ class IntelligenceCouncilCoordinator:
                     estimated_cost_usd=0.0,
                 )
                 resp = adapter.invoke(req)
-                if hasattr(quota_state, "record_usage"):
-                    quota_state.record_usage(resp.total_tokens)
+                headers = resp.raw_response.get("_headers") if isinstance(resp.raw_response, dict) else None
+                quota_state.reconcile(estimated_tokens, resp.total_tokens, headers=headers)
                 reservations.pop(objective_id, None)
                 _atomic_write(res_path, reservations)
                 return {
@@ -850,6 +858,7 @@ class IntelligenceCouncilCoordinator:
                     "reasoning": resp.content,
                 }
             except (TimeoutError, ProviderRequestError) as exc:
+                # Reconcile only provable usage: keep estimated_tokens reserved in quota_state.
                 reservations[objective_id]["status"] = "UNCERTAIN_SPEND_HELD"
                 reservations[objective_id]["error"] = str(exc)
                 _atomic_write(res_path, reservations)
@@ -861,6 +870,7 @@ class IntelligenceCouncilCoordinator:
                     "error": str(exc),
                 }
             except (BillingVerificationError, ProviderAdapterError) as exc:
+                quota_state.reconcile(estimated_tokens, 0)
                 reservations.pop(objective_id, None)
                 _atomic_write(res_path, reservations)
                 return {

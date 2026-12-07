@@ -69,7 +69,12 @@ class COOProjectExecutor:
             return f"Dependency evidence SHA-256 mismatch for {ev_path}."
         return None
 
-    def convert_milestones_to_tasks(self, project_id: str) -> Dict[str, Any]:
+    def convert_milestones_to_tasks(
+        self,
+        project_id: str,
+        *,
+        capability_overrides: Optional[Dict[str, str]] = None,
+    ) -> Dict[str, Any]:
         """Convert confirmed ProjectPlan milestones into dependency-aware capability tasks (idempotent)."""
         cm = ClientProjectManager(self.ws)
         plan = getattr(cm, "_projects", {}).get(project_id)
@@ -89,7 +94,9 @@ class COOProjectExecutor:
             tid = f"COO-{project_id}-{ms_id}"
             ms_text = f"{ms_id} {getattr(ms, 'title', '')} {getattr(ms, 'deliverable', '')}".lower()
             plan_text = str(getattr(plan, "title", "")).lower()
-            if any(k in ms_text for k in ("handover", "sign-off", "signoff", "external", "deploy")) or idx == len(milestones):
+            if capability_overrides and ms_id in capability_overrides:
+                cap = str(capability_overrides[ms_id])
+            elif any(k in ms_text for k in ("handover", "sign-off", "signoff", "external", "deploy")) or idx == len(milestones):
                 cap = "founder_signoff"
             elif any(k in ms_text for k in ("prototype", "regression", "qa", "verify", "test", "browser")) or idx == 2 and any(k in plan_text for k in ("site", "portal", "dashboard", "qa")):
                 cap = "browser_verify"

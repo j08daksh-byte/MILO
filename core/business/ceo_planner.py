@@ -11,9 +11,95 @@ clearly distinguishing verified facts, estimates, assumptions, and missing info.
 from __future__ import annotations
 
 import hashlib
+import json
 import re
 from pathlib import Path
 from typing import Any, Dict, List, Optional
+
+ALLOWED_ACTION_CAPABILITIES = ("site_builder", "browser_verify", "founder_signoff")
+_FORBIDDEN_COMMAND_KEYS = frozenset(
+    {"command", "cmd", "shell", "script", "code", "exec", "args", "env", "subprocess", "powershell"}
+)
+_FORBIDDEN_COMMAND_RE = re.compile(
+    r"(?:subprocess|os\.system|powershell|cmd\.exe|rm\s+-rf|&&|\|\||;\s*python|\bcurl\b|\bwget\b)",
+    re.IGNORECASE,
+)
+
+
+def extract_structured_action_plan(reasoning_text: str) -> Optional[Dict[str, Any]]:
+    """Extract an optional JSON structured action plan from model reasoning text."""
+    text = str(reasoning_text or "").strip()
+    if not text:
+        return None
+    fenced = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", text, re.DOTALL | re.IGNORECASE)
+    candidate = fenced.group(1) if fenced else None
+    if candidate is None and text.startswith("{") and text.endswith("}"):
+        candidate = text
+    if candidate is None:
+        return None
+    try:
+        parsed = json.loads(candidate)
+    except Exception:
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+def validate_structured_action_plan(
+    raw_plan: Any,
+    *,
+    allow_unsupported_for_gate: bool = False,
+) -> Dict[str, Any]:
+    """Fail-closed validation of model-proposed structured action plans.
+
+    Forbids arbitrary command execution keys/patterns and rejects unsupported
+    capabilities unless ``allow_unsupported_for_gate=True`` (which maps them
+    to ``unsupported_capability`` for runtime capability-gate testing).
+    """
+    if not isinstance(raw_plan, dict):
+        raise ValueError("Structured action plan must be a JSON object.")
+    bad_top = _FORBIDDEN_COMMAND_KEYS.intersection({str(k).lower() for k in raw_plan.keys()})
+    if bad_top:
+        raise ValueError(f"Rejected structured action plan: arbitrary command execution keys forbidden ({sorted(bad_top)}).")
+
+    steps_raw = raw_plan.get("steps")
+    if not isinstance(steps_raw, list) or not (1 <= len(steps_raw) <= 6):
+        raise ValueError("Structured action plan must include 1-6 steps.")
+
+    clean_steps: List[Dict[str, str]] = []
+    for idx, step in enumerate(steps_raw, start=1):
+        if not isinstance(step, dict):
+            raise ValueError(f"Step {idx} must be a JSON object.")
+        bad_keys = _FORBIDDEN_COMMAND_KEYS.intersection({str(k).lower() for k in step.keys()})
+        if bad_keys:
+            raise ValueError(f"Rejected structured action plan: arbitrary command execution keys forbidden ({sorted(bad_keys)}).")
+
+        title = sanitize_text(" ".join(str(step.get("title") or "").split()))[:120]
+        deliverable = sanitize_text(" ".join(str(step.get("deliverable") or "").split()))[:240]
+        capability = str(step.get("capability") or "").strip().lower()
+        if not title or not deliverable or not capability:
+            raise ValueError(f"Step {idx} must include non-empty title, deliverable, and capability.")
+        if _FORBIDDEN_COMMAND_RE.search(title) or _FORBIDDEN_COMMAND_RE.search(deliverable) or _FORBIDDEN_COMMAND_RE.search(capability):
+            raise ValueError("Rejected structured action plan: arbitrary command execution pattern detected.")
+        if detect_secret_in_text(title) or detect_secret_in_text(deliverable):
+            raise ValueError("Rejected structured action plan: secret detected.")
+
+        if capability not in ALLOWED_ACTION_CAPABILITIES:
+            if not allow_unsupported_for_gate:
+                raise ValueError(f"Unsupported action capability: {capability}")
+            capability = "unsupported_capability"
+
+        clean_steps.append({
+            "milestone_id": f"M{idx}",
+            "title": title,
+            "deliverable": deliverable,
+            "capability": capability,
+        })
+
+    return {
+        "recommended_option": sanitize_text(str(raw_plan.get("recommended_option") or ""))[:80],
+        "summary": sanitize_text(str(raw_plan.get("summary") or ""))[:300],
+        "steps": clean_steps,
+    }
 
 from ..antigravity import sanitize_text
 from ..security.local_credential_store import detect_secret_in_text
@@ -224,6 +310,7 @@ def evaluate_opportunity_with_council(
     confirm_save: bool = False,
     complex_decision: bool = False,
     founder_authorized: bool = False,
+    allow_ai: bool = True,
     payload_classification: Optional[str] = None,
     transport: Optional[Any] = None,
     environ: Optional[Dict[str, str]] = None,
@@ -239,9 +326,18 @@ def evaluate_opportunity_with_council(
         sanitized_summary=sanitize_text(requirement_text),
         complex_decision=complex_decision,
         founder_authorized=founder_authorized,
+        allow_ai=allow_ai,
         payload_classification=payload_classification,
         transport=transport,
         environ=environ,
     )
     base["model_reasoning"] = model_res
+    base["validated_action_plan"] = None
+    if model_res.get("status") == "COMPLETED" and model_res.get("reasoning"):
+        extracted = extract_structured_action_plan(str(model_res["reasoning"]))
+        if extracted is not None:
+            try:
+                base["validated_action_plan"] = validate_structured_action_plan(extracted)
+            except ValueError as exc:
+                base["action_plan_error"] = str(exc)
     return base

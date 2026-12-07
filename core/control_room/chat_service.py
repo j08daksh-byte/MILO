@@ -242,11 +242,19 @@ class MiloChatService:
                     0,
                     {"evaluated": False, "confirmation_required": True},
                 )
+            if not allow_ai:
+                return (
+                    "**Executive Evaluation (`SKIPPED_ALLOW_AI_DISABLED`):**\nAI invocation is disabled (`allow_ai=False`); deterministic baseline only.",
+                    "deterministic_executive_evaluation",
+                    0,
+                    {"model_reasoning": {"status": "SKIPPED_ALLOW_AI_DISABLED", "model": None, "cost_usd": 0.0}},
+                )
             res = AutonomousIntelligenceCoordinator(workspace_root=self.ws).evaluate_executive_opportunity(
                 m_exec_eval.group(2).strip(),
                 confirm_save=False,
                 complex_decision=True,
                 founder_authorized=True,
+                allow_ai=allow_ai,
                 payload_classification=p_class,
             )
             mr = res.get("model_reasoning") or {}

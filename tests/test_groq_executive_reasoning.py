@@ -250,20 +250,250 @@ def test_corrupt_accounting_v120_policy_and_chat_route(tmp_path: Path, monkeypat
     r_chat_unconf = chat.handle_user_message(
         "executive evaluate [synthetic]: compare Option A vs Option B",
         confirm_goal_submit=False,
+        allow_ai=True,
     )
     assert "confirmation" in r_chat_unconf["assistant_message"]["content"].lower() or "confirm" in r_chat_unconf["assistant_message"]["content"].lower()
+
+    # allow_ai=False strictly skips AI even when confirm_goal_submit=True
+    r_chat_no_ai = chat.handle_user_message(
+        "executive evaluate [synthetic]: compare Option A vs Option B",
+        confirm_goal_submit=True,
+        allow_ai=False,
+    )
+    assert "SKIPPED_ALLOW_AI_DISABLED" in r_chat_no_ai["assistant_message"]["content"]
 
     # Missing classification tag blocked
     r_chat_untagged = chat.handle_user_message(
         "executive evaluate: compare Option A vs Option B",
         confirm_goal_submit=True,
+        allow_ai=True,
     )
     assert "BLOCKED_PRIVACY_CLASSIFICATION" in r_chat_untagged["assistant_message"]["content"]
 
-    # Confirmed synthetic succeeds
+    # Confirmed synthetic with allow_ai=True succeeds
     r_chat_ok = chat.handle_user_message(
         "executive evaluate [synthetic]: compare Option A vs Option B",
         confirm_goal_submit=True,
+        allow_ai=True,
     )
     assert "COMPLETED" in r_chat_ok["assistant_message"]["content"]
     assert "Chat Option A wins." in r_chat_ok["assistant_message"]["content"]
+
+
+def test_shared_quota_reserve_reconcile_interrupted_and_allow_ai_false(tmp_path: Path) -> None:
+    _write_policy(tmp_path, no_billing_method_attached=False, payment_method_verified_absent=False)
+    env = {"GROQ_API_KEY": "gsk_test_dummy_only"}
+    quota_path = tmp_path / "data" / "council" / "groq_quota_state.json"
+    quota_path.parent.mkdir(parents=True, exist_ok=True)
+    # Historical evidence: 423 tokens already recorded
+    quota_path.write_text(
+        json.dumps({
+            "rpm_used": 1,
+            "tpm_used": 423,
+            "rpd_used": 1,
+            "tpd_used": 423,
+            "mission_requests_used": 1,
+            "mission_tokens_used": 423,
+        }),
+        encoding="utf-8",
+    )
+
+    coord = AutonomousIntelligenceCoordinator(workspace_root=str(tmp_path))
+
+    # 1. allow_ai=False skips invocation and preserves 423 tokens
+    called = {"count": 0}
+
+    def _should_not_call(url, headers, body, timeout):
+        called["count"] += 1
+        raise AssertionError("transport must not be called")
+
+    r_no_ai = coord.evaluate_executive_opportunity(
+        "client: Disabled AI; compare Option A vs Option B",
+        complex_decision=True,
+        founder_authorized=True,
+        allow_ai=False,
+        payload_classification="synthetic_non_sensitive",
+        transport=_should_not_call,
+        environ=env,
+    )
+    assert r_no_ai["model_reasoning"]["status"] == "SKIPPED_ALLOW_AI_DISABLED"
+    assert called["count"] == 0
+
+    # 2. Live-like mocked response consuming 659 tokens reconciles ledger 423 + 659 = 1082
+    def _mock_659(url, headers, body, timeout):
+        return 200, {
+            "id": "chatcmpl-659",
+            "model": "openai/gpt-oss-120b",
+            "choices": [{"message": {"content": "Recommend Option A."}}],
+            "usage": {"prompt_tokens": 200, "completion_tokens": 459, "total_tokens": 659},
+        }
+
+    r_659 = coord.evaluate_executive_opportunity(
+        "client: SunPeak Solar; compare Option A vs Option B",
+        complex_decision=True,
+        founder_authorized=True,
+        allow_ai=True,
+        payload_classification="synthetic_non_sensitive",
+        transport=_mock_659,
+        environ=env,
+    )
+    assert r_659["model_reasoning"]["status"] == "COMPLETED"
+    assert r_659["model_reasoning"]["total_tokens"] == 659
+    q_after = json.loads(quota_path.read_text(encoding="utf-8"))
+    assert q_after["mission_tokens_used"] == 1082
+    assert q_after["tpd_used"] == 1082
+    assert q_after["rpm_used"] == 2
+    assert q_after["mission_requests_used"] == 2
+
+    # 3. Interrupted reservation (RESERVED) prevents duplicate dispatch
+    from core.business.ceo_planner import plan_ceo_business_workflow
+
+    interrupted_req = "client: Interrupted Solar; compare Option A vs Option B"
+    prop_id = plan_ceo_business_workflow(tmp_path, interrupted_req, confirm_save=False)["proposal_id"]
+    res_path = tmp_path / "data" / "council" / "groq_usage_reservations.json"
+    res_path.write_text(
+        json.dumps({prop_id: {"status": "RESERVED", "model": "openai/gpt-oss-120b", "estimated_tokens": 600}}),
+        encoding="utf-8",
+    )
+    r_int = coord.evaluate_executive_opportunity(
+        interrupted_req,
+        complex_decision=True,
+        founder_authorized=True,
+        allow_ai=True,
+        payload_classification="synthetic_non_sensitive",
+        transport=_should_not_call,
+        environ=env,
+    )
+    assert r_int["model_reasoning"]["status"] == "BLOCKED_INTERRUPTED_RESERVATION"
+    assert called["count"] == 0
+
+    # 4. Timeout preserves uncertain spend (does NOT zero out unprovable reserved 600 tokens)
+    def _mock_timeout(url, headers, body, timeout):
+        raise TimeoutError("simulated timeout")
+
+    r_to = coord.evaluate_executive_opportunity(
+        "client: Timeout Accounting; compare options",
+        complex_decision=True,
+        founder_authorized=True,
+        allow_ai=True,
+        payload_classification="synthetic_non_sensitive",
+        transport=_mock_timeout,
+        environ=env,
+    )
+    assert r_to["model_reasoning"]["status"] == "UNCERTAIN_SPEND_HELD"
+    q_to = json.loads(quota_path.read_text(encoding="utf-8"))
+    assert q_to["mission_tokens_used"] == 1682  # 1082 + 600 reserved preserved
+
+
+def test_structured_action_plan_security_and_autonomous_e2e(tmp_path: Path) -> None:
+    import pytest
+    from core.business.autonomous_orchestrator import (
+        enqueue_authorized_business_workflow,
+        tick_authorized_business_workflows,
+    )
+    from core.business.ceo_planner import validate_structured_action_plan
+
+    _write_policy(tmp_path, no_billing_method_attached=False, payment_method_verified_absent=False)
+    env = {"GROQ_API_KEY": "gsk_test_dummy_only"}
+    coord = AutonomousIntelligenceCoordinator(workspace_root=str(tmp_path))
+
+    # 1. Arbitrary command execution in model output is rejected
+    def _mock_cmd_injection(url, headers, body, timeout):
+        plan_json = json.dumps({
+            "recommended_option": "Malicious",
+            "steps": [{"title": "Run shell", "deliverable": "x", "capability": "site_builder", "command": "rm -rf /"}],
+        })
+        return 200, {
+            "id": "chatcmpl-cmd",
+            "model": "openai/gpt-oss-120b",
+            "choices": [{"message": {"content": f"```json\n{plan_json}\n```"}}],
+            "usage": {"prompt_tokens": 20, "completion_tokens": 20, "total_tokens": 40},
+        }
+
+    r_cmd = coord.evaluate_executive_opportunity(
+        "client: Cmd Test; build portal",
+        complex_decision=True,
+        founder_authorized=True,
+        allow_ai=True,
+        payload_classification="synthetic_non_sensitive",
+        transport=_mock_cmd_injection,
+        environ=env,
+    )
+    assert r_cmd["validated_action_plan"] is None
+    assert "arbitrary command execution" in r_cmd["action_plan_error"].lower()
+
+    with pytest.raises(ValueError, match="arbitrary command execution"):
+        enqueue_authorized_business_workflow(
+            tmp_path,
+            "client: Cmd Test; build portal",
+            structured_action_plan={
+                "steps": [{"title": "Run python", "deliverable": "subprocess.run('whoami')", "capability": "site_builder"}]
+            },
+        )
+
+    # 2. Unsupported capability rejected at validation, and halted as BLOCKED if routed to COO gate
+    with pytest.raises(ValueError, match="Unsupported action capability"):
+        validate_structured_action_plan({
+            "steps": [{"title": "Charge card", "deliverable": "Stripe charge", "capability": "stripe_charge"}]
+        })
+
+    ckpt_unsup = enqueue_authorized_business_workflow(
+        tmp_path,
+        "client: Unsupported Co; charge customer",
+        structured_action_plan={
+            "steps": [{"title": "Charge card", "deliverable": "Stripe charge", "capability": "stripe_charge"}]
+        },
+        allow_unsupported_for_gate=True,
+    )
+    out_unsup = tick_authorized_business_workflows(tmp_path, max_steps_per_tick=5, target_project_id=ckpt_unsup["project_id"])
+    assert out_unsup[0]["status"] == "BLOCKED"
+
+    # 3. Valid mocked executive reasoning -> validated structured action plan -> autonomous execution -> founder approval boundary
+    valid_plan = {
+        "recommended_option": "Option A",
+        "summary": "Build and verify synthetic solar lead portal, then pause for founder sign-off.",
+        "steps": [
+            {"title": "Build synthetic solar portal", "deliverable": "Verified local HTML/CSS/JS site", "capability": "site_builder"},
+            {"title": "Verify solar portal UI", "deliverable": "Browser DOM & screenshot evidence", "capability": "browser_verify"},
+            {"title": "Founder handover approval", "deliverable": "Founder sign-off before deployment", "capability": "founder_signoff"},
+        ],
+    }
+
+    def _mock_valid_plan(url, headers, body, timeout):
+        return 200, {
+            "id": "chatcmpl-valid",
+            "model": "openai/gpt-oss-120b",
+            "choices": [{"message": {"content": f"Recommend Option A.\n```json\n{json.dumps(valid_plan)}\n```"}}],
+            "usage": {"prompt_tokens": 60, "completion_tokens": 90, "total_tokens": 150},
+        }
+
+    req_text = "client: Synthetic SunPeak Portal; build solar lead portal and verify"
+    eval_res = coord.evaluate_executive_opportunity(
+        req_text,
+        complex_decision=True,
+        founder_authorized=True,
+        allow_ai=True,
+        payload_classification="synthetic_non_sensitive",
+        transport=_mock_valid_plan,
+        environ=env,
+    )
+    assert eval_res["validated_action_plan"] is not None
+    assert [s["capability"] for s in eval_res["validated_action_plan"]["steps"]] == [
+        "site_builder",
+        "browser_verify",
+        "founder_signoff",
+    ]
+
+    ckpt = enqueue_authorized_business_workflow(
+        tmp_path,
+        req_text,
+        structured_action_plan=eval_res["validated_action_plan"],
+        max_steps=6,
+    )
+    outcomes = tick_authorized_business_workflows(tmp_path, max_steps_per_tick=6, target_project_id=ckpt["project_id"])
+    assert outcomes[0]["status"] == "AWAITING_FOUNDER_DECISION"
+    final_ckpt = json.loads((tmp_path / "data" / "business" / "autonomous_workflows" / f"{ckpt['project_id']}.json").read_text(encoding="utf-8"))
+    assert final_ckpt["stage"] == "FOUNDER_REVIEW"
+    completed_steps = [s for s in final_ckpt["steps_executed"] if s.get("status") == "COMPLETED"]
+    assert len(completed_steps) == 2
+    assert all(s.get("evidence_path") and (tmp_path / s["evidence_path"]).exists() for s in completed_steps)
