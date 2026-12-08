@@ -358,7 +358,7 @@ class IntelligenceCouncilCoordinator:
         mem = self.consult_institutional_memory(objective_id, is_simulated=is_simulated)
         hist_rate = float(mem["historical_success_rate"])
 
-        confidence = 0.90
+        confidence = 0.80 if hist_rate == 0.5 else 0.90
         if complexity_score >= 2.5:
             confidence -= 0.15
         if consequential:
@@ -599,7 +599,119 @@ class IntelligenceCouncilCoordinator:
             uncertainty_score=float(1 if success else 3),
             error_signature=error_signature[:180] if error_signature else None,
             failure_reasons=failure_reasons,
+            evidence_refs=[f"receipt:{objective_id}"] if (success and not is_simulated) else [],
+            verified=bool(success and not is_simulated),
         )
+
+    def evaluate_model_necessity_and_collaboration(
+        self,
+        *,
+        objective_id: str,
+        spec: Dict[str, Any],
+        deterministic_available: bool = False,
+        cached_verified_pattern: bool = False,
+        prior_error_signature: Optional[str] = None,
+        estimated_second_model_gain: float = 0.0,
+        consequential: bool = False,
+        is_simulated: bool = False,
+    ) -> Dict[str, Any]:
+        """
+        Enforce free-first routing, prevent unnecessary model invocation, block repetitive failed approaches,
+        and invoke a second model ONLY when its contribution materially improves the outcome.
+        """
+        if prior_error_signature:
+            is_rep, rep_count = self.learning_store.detect_repetitive_failure(
+                objective_id=objective_id,
+                error_signature=prior_error_signature,
+                threshold=2,
+            )
+            if is_rep:
+                return {
+                    "invoke_model": False,
+                    "use_second_model": False,
+                    "blocked_repetitive_failure": True,
+                    "repeat_count": rep_count,
+                    "reason": f"Blocked repetitive failed approach '{prior_error_signature}' ({rep_count} prior failures).",
+                }
+
+        if deterministic_available or cached_verified_pattern:
+            return {
+                "invoke_model": False,
+                "use_second_model": False,
+                "blocked_repetitive_failure": False,
+                "reason": "Deterministic path or verified cached pattern suffices; skipped unnecessary model call.",
+                "primary_model": None,
+                "reviewer_model": None,
+            }
+
+        plan = self.assess_confidence_and_plan(
+            objective_id=objective_id,
+            spec=spec,
+            consequential=consequential,
+            is_simulated=is_simulated,
+        )
+        material_gain = consequential or float(estimated_second_model_gain) >= 0.25
+        use_second = bool(plan.use_multi_model and material_gain)
+        return {
+            "invoke_model": True,
+            "use_second_model": use_second,
+            "blocked_repetitive_failure": False,
+            "primary_model": plan.primary_model,
+            "reviewer_model": plan.reviewer_model if use_second else None,
+            "confidence_score": plan.confidence_score,
+            "reason": (
+                f"Second model enabled (material_gain={estimated_second_model_gain:.2f}, consequential={consequential})."
+                if use_second
+                else "Single free-first model suffices; second model skipped for economic efficiency."
+            ),
+        }
+
+    @staticmethod
+    def build_economic_separation_ledger(
+        *,
+        verified_spend_usd: float = 0.0,
+        verified_tokens: int = 0,
+        estimated_calls_avoided: int = 0,
+        estimated_tokens_saved: int = 0,
+        settled_revenue_usd: float = 0.0,
+        revenue_settlement_ref: Optional[str] = None,
+        hypothetical_opportunities: Optional[List[Dict[str, Any]]] = None,
+    ) -> Dict[str, Any]:
+        """
+        Keep verified costs, estimated savings, actual settled revenue, and hypothetical business
+        opportunities strictly separated so projections can never masquerade as realized outcomes.
+        """
+        has_settlement = bool(revenue_settlement_ref and str(revenue_settlement_ref).strip())
+        actual_rev = float(settled_revenue_usd) if (has_settlement and settled_revenue_usd > 0) else 0.0
+        hypothetical_list = [
+            {
+                "title": str(h.get("title") or "opportunity"),
+                "projected_value_usd": float(h.get("projected_value_usd", 0.0) or 0.0),
+                "hypothetical": True,
+                "validated": False,
+            }
+            for h in (hypothetical_opportunities or [])
+        ]
+        return {
+            "verified_costs": {
+                "actual_spend_usd": round(float(verified_spend_usd), 4),
+                "verified_tokens": int(verified_tokens),
+                "verified": True,
+            },
+            "estimated_savings": {
+                "estimated_calls_avoided": int(estimated_calls_avoided),
+                "estimated_tokens_saved": int(estimated_tokens_saved),
+                "estimated": True,
+                "realized": False,
+            },
+            "actual_revenue": {
+                "settled_usd": round(actual_rev, 2),
+                "settlement_ref": revenue_settlement_ref if has_settlement else None,
+                "verified": has_settlement,
+            },
+            "hypothetical_opportunities": hypothetical_list,
+            "strict_separation_enforced": True,
+        }
 
     def run_independent_groq_review(
         self,

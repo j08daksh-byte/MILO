@@ -73,7 +73,11 @@ class ExecutionLearningStore:
     ) -> ExecutionLearningRecord:
         """Appends a new execution outcome record to the learning ledger."""
         refs = [str(r) for r in (evidence_refs or []) if str(r).strip()]
-        is_verified = bool(verified and (outcome != "SUCCESS" or refs))
+        is_simulated = (
+            str(execution_fidelity or "").upper().startswith("SIMULATED")
+            or str(task_type or "").upper().startswith("SIMULATED::")
+        )
+        is_verified = bool(verified and not is_simulated and (outcome != "SUCCESS" or refs))
         rec = ExecutionLearningRecord(
             objective_id=objective_id,
             task_type=task_type,
@@ -192,9 +196,77 @@ class ExecutionLearningStore:
         return records[:limit]
 
     def get_success_rate(self, task_type: str) -> float:
-        """Calculates historical success rate for a given task type."""
+        """Calculates historical success rate for a given task type (neutral 0.5 prior when no data)."""
         records = self.query_learnings(task_type=task_type, limit=50)
         if not records:
-            return 1.0  # Optimistic prior when no data
+            return 0.5  # Neutral prior avoids misleading 1.0 confidence when no verified data exists
         successes = sum(1 for r in records if r.outcome == "SUCCESS")
         return round(successes / len(records), 3)
+
+    def detect_repetitive_failure(
+        self,
+        *,
+        objective_id: str,
+        error_signature: str,
+        task_type: Optional[str] = None,
+        threshold: int = 2,
+    ) -> tuple[bool, int]:
+        """Detect repeated identical failure signatures so MILO stops repeating failed approaches."""
+        clean_sig = str(error_signature or "").strip().lower()
+        if not clean_sig:
+            return False, 0
+        recs = self.query_learnings(task_type=task_type, outcome="FAILURE", limit=50)
+        count = sum(
+            1
+            for r in recs
+            if r.objective_id == objective_id
+            and str(r.error_signature or "").strip().lower() == clean_sig
+        )
+        return count >= max(1, threshold), count
+
+    def retrieve_pre_selection_briefing(
+        self,
+        *,
+        query: str,
+        decisions_dir: Optional[Path] = None,
+        limit: int = 5,
+    ) -> Dict[str, Any]:
+        """
+        Retrieve verified past outcomes, known failure patterns, successful strategies,
+        and relevant architecture decisions before selecting future development work.
+        """
+        from ..context.decisions import DecisionLogger
+
+        verified_recs = self.query_verified_learnings(query=query, limit=limit)
+        failure_recs = self.query_learnings(outcome="FAILURE", limit=25)
+        q_tokens = {w.lower() for w in (query or "").split() if len(w) >= 3}
+
+        known_failures: List[Dict[str, Any]] = []
+        for fr in failure_recs:
+            hay = f"{fr.objective_id} {fr.task_type} {fr.error_signature or ''} {' '.join(fr.failure_reasons)}".lower()
+            if not q_tokens or any(tok in hay for tok in q_tokens):
+                known_failures.append({
+                    "objective_id": fr.objective_id,
+                    "error_signature": fr.error_signature,
+                    "failure_reasons": fr.failure_reasons[:3],
+                })
+            if len(known_failures) >= limit:
+                break
+
+        successful_strategies: List[str] = []
+        for vr in verified_recs:
+            for pat in vr.successful_patterns:
+                if pat not in successful_strategies:
+                    successful_strategies.append(pat)
+
+        dec_dir = decisions_dir or (self.workspace_root / "data" / "decisions")
+        adrs = DecisionLogger(decisions_dir=str(dec_dir)).query_relevant(query, limit=limit)
+        return {
+            "verified_outcomes": [r.to_dict() for r in verified_recs],
+            "known_failure_patterns": known_failures,
+            "successful_strategies": successful_strategies[:limit],
+            "architecture_decisions": [
+                {"decision_id": a.decision_id, "title": a.title, "decision": a.decision}
+                for a in adrs
+            ],
+        }
