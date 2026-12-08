@@ -461,6 +461,77 @@ def reconcile_stale_worker_jobs(
     }
 
 
+def _has_valid_activation_authorization(ws: Path) -> tuple[bool, str]:
+    """Read-only check whether a non-expired, approved local activation authorization exists (never consumes nonce)."""
+    auth_file = ws / "data" / "activation" / "founder_authorization.json"
+    if not auth_file.exists():
+        return False, "MISSING_FOUNDER_AUTHORIZATION"
+    try:
+        rec = json.loads(auth_file.read_text(encoding="utf-8"))
+    except Exception as exc:
+        return False, f"MALFORMED_FOUNDER_AUTHORIZATION:{exc}"
+    if not isinstance(rec, dict) or rec.get("founder_approved") is not True:
+        return False, "FOUNDER_AUTHORIZATION_NOT_APPROVED"
+    if rec.get("authorized_by") != "j08daksh-byte" or rec.get("founder_identity") != "j08daksh-byte":
+        return False, "FOUNDER_IDENTITY_MISMATCH"
+    if float(rec.get("max_spend_usd", 0.0)) > 0.0 or rec.get("auto_promote") is not False:
+        return False, "INVALID_SPEND_OR_PROMOTE_POLICY"
+    nonce = str(rec.get("nonce") or "").strip()
+    if len(nonce) < 16:
+        return False, "MISSING_VALID_NONCE"
+    exp_raw = str(rec.get("expires_at") or "").strip()
+    if not exp_raw:
+        return False, "MISSING_EXPIRES_AT"
+    try:
+        exp_dt = datetime.fromisoformat(exp_raw.replace("Z", "+00:00"))
+        if exp_dt.tzinfo is None:
+            exp_dt = exp_dt.replace(tzinfo=timezone.utc)
+        if datetime.now(timezone.utc) >= exp_dt:
+            return False, f"AUTHORIZATION_EXPIRED:{exp_raw}"
+    except Exception as exc:
+        return False, f"INVALID_EXPIRES_AT:{exc}"
+    return True, "VALID_ACTIVATION_AUTHORIZATION"
+
+
+def _count_unresolved_holds(ws: Path) -> int:
+    """Count persisted UNCERTAIN_SPEND_HELD reservations without modifying or resetting them."""
+    res_file = ws / "data" / "github_inbox" / "pilot_budget_reservations.json"
+    if not res_file.exists():
+        return 0
+    try:
+        raw = json.loads(res_file.read_text(encoding="utf-8"))
+        if isinstance(raw, dict):
+            return sum(
+                1 for v in raw.values()
+                if isinstance(v, dict) and v.get("status") == "UNCERTAIN_SPEND_HELD"
+            )
+    except Exception:
+        pass
+    return 0
+
+
+def _inspect_resource_bounds(
+    ws: Path,
+    max_memory_mb: Optional[float],
+    min_free_disk_gb: Optional[float],
+) -> tuple[bool, str, Dict[str, Any]]:
+    """Enforce working-set RAM and free-disk ceilings to protect laptop responsiveness."""
+    import shutil as _shutil
+
+    mem = get_process_memory_mb()
+    cur_ws = mem.get("working_set_mb")
+    try:
+        free_gb = round(_shutil.disk_usage(ws).free / (1024.0 ** 3), 2)
+    except Exception:
+        free_gb = None
+
+    if max_memory_mb is not None and cur_ws is not None and float(cur_ws) > float(max_memory_mb):
+        return False, f"RAM_LIMIT_EXCEEDED:{cur_ws}>{max_memory_mb}", {"working_set_mb": cur_ws, "free_disk_gb": free_gb}
+    if min_free_disk_gb is not None and free_gb is not None and float(free_gb) < float(min_free_disk_gb):
+        return False, f"DISK_SPACE_LOW:{free_gb}<{min_free_disk_gb}", {"working_set_mb": cur_ws, "free_disk_gb": free_gb}
+    return True, "RESOURCES_WITHIN_BOUNDS", {"working_set_mb": cur_ws, "free_disk_gb": free_gb}
+
+
 def run_bounded_pass(
     workspace_root: Path,
     milestone_id: Optional[str] = None,
@@ -474,6 +545,9 @@ def run_bounded_pass(
     clear_stale_stop: bool = False,
     inbox_only: bool = False,
     execute_one_authorized: bool = False,
+    max_memory_mb: Optional[float] = None,
+    min_free_disk_gb: Optional[float] = 1.0,
+    require_valid_activation_for_unrestricted: bool = True,
 ) -> Dict[str, object]:
     """
     Execute bounded (`--once` / `--max-cycles`) or resident (`--resident`) supervision passes
@@ -508,9 +582,14 @@ def run_bounded_pass(
                 run_logger.info("Applied BELOW_NORMAL process priority for background runner.")
 
         ctrl_init = read_runner_control(ws)
-        effective_inbox_only = bool(inbox_only)
+        auth_ok_init, auth_gate_reason = _has_valid_activation_authorization(ws)
+        effective_inbox_only = bool(inbox_only) or (
+            bool(require_valid_activation_for_unrestricted) and not auth_ok_init
+        )
         autodev_one_shot_done = False
         autodev_one_shot_result: Optional[Dict[str, Any]] = None
+        paused_resource_limit = False
+        resource_limit_reason: Optional[str] = None
         if clear_stale_stop and not ctrl_init.get("stopped_by_founder"):
             if ctrl_init.get("stop_requested"):
                 ctrl_init = write_runner_control(ws, stop_requested=False)
@@ -576,6 +655,11 @@ def run_bounded_pass(
                 "stopped_by_founder": bool(ctrl_data.get("stopped_by_founder", False)),
                 "control_reason": ctrl_data.get("reason"),
                 "paused_quota": paused_quota,
+                "paused_resource_limit": paused_resource_limit,
+                "resource_limit_reason": resource_limit_reason,
+                "restricted_mode": effective_inbox_only,
+                "auth_gate_reason": auth_gate_reason,
+                "unresolved_holds_count": _count_unresolved_holds(ws),
                 "economy_mode": econ.get_mode().value,
                 "sleep_wake_gap_count": sleep_wake_gap_count,
                 "last_sleep_wake_gap_seconds": last_sleep_wake_gap_seconds,
@@ -677,6 +761,7 @@ def run_bounded_pass(
                 "stale_jobs_reconciled": 0,
                 "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
                 "memory_mb": mem,
+                "restricted_mode": True,
             }
 
         _publish_health("STARTING", ctrl_init)
@@ -721,6 +806,26 @@ def run_bounded_pass(
                     break
                 _sleep_responsive(poll_interval_seconds)
                 continue
+
+            # Preserve restricted resident mode unless valid activation authorization exists (and hasn't expired)
+            if require_valid_activation_for_unrestricted and not autodev_one_shot_done:
+                auth_ok_now, auth_gate_reason = _has_valid_activation_authorization(ws)
+                if not auth_ok_now:
+                    effective_inbox_only = True
+
+            # Resource watchdog check: avoid burning CPU/RAM/disk if bounds exceeded
+            res_ok, res_reason, _res_info = _inspect_resource_bounds(ws, max_memory_mb, min_free_disk_gb)
+            if not res_ok:
+                paused_resource_limit = True
+                resource_limit_reason = res_reason
+                run_logger.warning(f"Resource watchdog paused unattended work cleanly: {res_reason}")
+                _publish_health("PAUSED_RESOURCE_LIMIT", ctrl)
+                if not resident:
+                    break
+                _sleep_responsive(poll_interval_seconds)
+                continue
+            paused_resource_limit = False
+            resource_limit_reason = None
 
             paused_by_control = False
             manifests = sorted(supervisor.state_dir.glob("*.json"))
@@ -993,6 +1098,10 @@ def run_bounded_pass(
             "elapsed_ms": elapsed_ms,
             "memory_mb": mem,
             "restricted_mode": effective_inbox_only,
+            "auth_gate_reason": auth_gate_reason,
+            "paused_resource_limit": paused_resource_limit,
+            "resource_limit_reason": resource_limit_reason,
+            "unresolved_holds_count": _count_unresolved_holds(ws),
             "single_authorized_execution": autodev_one_shot_result,
         }
 
