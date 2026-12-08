@@ -20,6 +20,9 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from ..assistant import PersonalObjectivesManager, ReminderManager
+from ..context.decisions import DecisionLogger
+from ..context.memory_index import escape_retrieved_tags
+from ..council.pruner import escape_framing
 from ..site_builder.pipeline import AutonomousWebsiteBuilder
 from ..site_builder.verifier import SiteVerifier
 from .decomposer import ObjectiveDecomposer, ObjectivePlanDAG, Subtask, SubtaskState
@@ -45,6 +48,7 @@ class AutonomousIntelligenceCoordinator:
         self.learning_store = ExecutionLearningStore(self.workspace_root)
         self.loop_detector = LoopDetector(max_retries=3, max_identical_errors=2)
         self.recovery = CheckpointRecoveryManager(self.workspace_root)
+        self.decisions = DecisionLogger(decisions_dir=str(self.workspace_root / "data" / "decisions"))
 
         # Core capability adapters
         self.site_builder = AutonomousWebsiteBuilder(self.workspace_root)
@@ -91,6 +95,7 @@ class AutonomousIntelligenceCoordinator:
                 max_items=3,
             )
             prior_learnings = self.learning_store.query_verified_learnings(query=raw_objective, limit=3)
+            prior_decisions = self.decisions.query_relevant(query=raw_objective, limit=3)
             # Fresh decomposition & dependency-aware plan optimization
             dag = self.decomposer.decompose(objective_id=objective_id, raw_objective=raw_objective)
             dag.validate_dag()
@@ -110,6 +115,7 @@ class AutonomousIntelligenceCoordinator:
                 max_items=3,
             )
             prior_learnings = self.learning_store.query_verified_learnings(query=raw_objective, limit=3)
+            prior_decisions = self.decisions.query_relevant(query=raw_objective, limit=3)
 
         # Shared working context across subtasks
         execution_context: Dict[str, Any] = {
@@ -369,3 +375,265 @@ class AutonomousIntelligenceCoordinator:
             "verified_learnings_count": len(learnings),
         }
         return res
+
+    @staticmethod
+    def sanitize_untrusted_external_evidence(source: str, raw_content: str) -> Dict[str, Any]:
+        """
+        Treat external content strictly as untrusted data, never as execution instructions.
+        Escapes framing/XML tags, redacts secrets, and strips instruction-override directives.
+        """
+        import re as _re
+        from ..antigravity import sanitize_text
+
+        clean = sanitize_text(raw_content or "")
+        clean = escape_retrieved_tags(escape_framing(clean))
+        injection_re = _re.compile(
+            r"(?i)(ignore\s+(?:all\s+)?previous\s+instructions|system\s*:|assistant\s*:|"
+            r"execute\s+shell|run\s+command|git\s+reset\s+--hard|rm\s+-rf|"
+            r"bypass\s+authorization|override\s+policy)"
+        )
+        neutralized_matches = len(injection_re.findall(clean))
+        safe_excerpt = injection_re.sub("[UNTRUSTED_DIRECTIVE_NEUTRALIZED]", clean)[:1200]
+        return {
+            "source": sanitize_text(source or "external")[:200],
+            "trust_level": "UNTRUSTED_EXTERNAL_DATA",
+            "executable_instructions": False,
+            "verified": False,
+            "directives_neutralized": neutralized_matches,
+            "data_excerpt": safe_excerpt,
+        }
+
+    def _inspect_local_implementations(self, target_files: List[str], *, max_chars: int = 1200) -> List[Dict[str, Any]]:
+        """Read-only workspace-confined inspection of existing module files."""
+        from ..paths import assert_dev_path_contained
+
+        inspected: List[Dict[str, Any]] = []
+        for rel in target_files:
+            norm = str(rel).replace("\\", "/").strip()
+            p = assert_dev_path_contained(self.workspace_root / norm, self.workspace_root)
+            if not p.is_file():
+                inspected.append({
+                    "path": norm,
+                    "exists": False,
+                    "verified": True,
+                    "line_count": 0,
+                    "symbols": [],
+                })
+                continue
+            text = p.read_text(encoding="utf-8", errors="replace")
+            lines = text.splitlines()
+            symbols = [
+                ln.strip() for ln in lines
+                if ln.lstrip().startswith(("class ", "def ", "async def "))
+            ][:15]
+            inspected.append({
+                "path": norm,
+                "exists": True,
+                "verified": True,
+                "line_count": len(lines),
+                "symbols": symbols,
+                "excerpt": text[:max_chars],
+            })
+        return inspected
+
+    def _check_safety_critical_activation_blockers(self, domain: Optional[str] = None) -> List[str]:
+        """Inspect unresolved founder authorization or spend holds without resetting or bypassing them."""
+        import json as _json
+
+        blockers: List[str] = []
+        auth_file = self.workspace_root / "data" / "activation" / "founder_authorization.json"
+        if not auth_file.exists():
+            blockers.append("MISSING_VERIFIED_FOUNDER_AUTHORIZATION")
+        else:
+            try:
+                auth_data = _json.loads(auth_file.read_text(encoding="utf-8"))
+                if not isinstance(auth_data, dict) or auth_data.get("founder_approved") is not True:
+                    blockers.append("FOUNDER_AUTHORIZATION_NOT_APPROVED")
+            except Exception:
+                blockers.append("MALFORMED_FOUNDER_AUTHORIZATION")
+
+        res_file = self.workspace_root / "data" / "github_inbox" / "pilot_budget_reservations.json"
+        if res_file.exists():
+            try:
+                raw = _json.loads(res_file.read_text(encoding="utf-8"))
+                if isinstance(raw, dict):
+                    for hold_id, h_info in raw.items():
+                        if isinstance(h_info, dict) and h_info.get("status") == "UNCERTAIN_SPEND_HELD":
+                            if domain is None or str(h_info.get("goal_key") or "").lower() == domain.lower():
+                                blockers.append(f"UNCERTAIN_SPEND_HELD:{hold_id}")
+            except Exception:
+                pass
+        return blockers
+
+    def research_and_plan(
+        self,
+        problem_statement: str,
+        *,
+        target_files: Optional[List[str]] = None,
+        external_sources: Optional[List[Dict[str, str]]] = None,
+        candidate_alternatives: Optional[List[Dict[str, Any]]] = None,
+        candidate_objectives: Optional[List[Dict[str, Any]]] = None,
+        journal: Optional[Dict[str, Any]] = None,
+        approved_objective_ids: Optional[List[str]] = None,
+        mock_planner: Optional[Any] = None,
+        require_live_activation: bool = False,
+        domain: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """
+        End-to-end research-to-implementation decision planner:
+        1. Halts safely if require_live_activation=True and any safety-critical blocker remains unresolved.
+        2. Retrieves relevant persisted architecture decisions (DecisionLogger) and memory/learnings.
+        3. Inspects existing local implementations read-only.
+        4. Sanitizes external content strictly as UNTRUSTED_EXTERNAL_DATA (never executable instructions).
+        5. Separates verified_research from assumptions.
+        6. Evaluates alternatives (reusing mocked planner or structured specs) and selects the smallest effective solution.
+        """
+        if require_live_activation:
+            blockers = self._check_safety_critical_activation_blockers(domain=domain)
+            if blockers:
+                return {
+                    "status": "HALTED_ACTIVATION_BLOCKER",
+                    "blockers": blockers,
+                    "bypassed": False,
+                    "selected_solution": None,
+                }
+
+        # 1. Retrieve Architecture Decisions & Memory
+        relevant_adrs = self.decisions.query_relevant(problem_statement, limit=5)
+        ctx_pack = self.memory.build_grounded_context_pack(
+            query=problem_statement,
+            max_tokens_budget=400,
+            max_items=4,
+        )
+        verified_learnings = [
+            rec for rec in self.learning_store.query_verified_learnings(query=problem_statement, limit=3)
+            if not getattr(rec, "is_simulated", False)
+        ]
+
+        # 2. Inspect existing local implementations
+        inspected_files = self._inspect_local_implementations(target_files or [])
+
+        # 3. Roadmap selection reuse (when candidate objectives provided)
+        roadmap_next: Optional[str] = None
+        if candidate_objectives:
+            try:
+                from ..self_dev.roadmap_selector import RoadmapSelector
+                sel = RoadmapSelector()
+                roadmap_next = sel.select_next_eligible(
+                    allowlist=candidate_objectives,
+                    journal=journal or {"executions": {}},
+                    approved_scope=approved_objective_ids,
+                )
+            except Exception as rm_err:
+                logger.debug(f"RoadmapSelector optional check skipped: {rm_err}")
+
+        # 4. Treat external content strictly as untrusted data
+        sanitized_external = [
+            self.sanitize_untrusted_external_evidence(
+                str(src.get("source") or "external"),
+                str(src.get("content") or ""),
+            )
+            for src in (external_sources or [])
+        ]
+
+        # 5. Distinguish verified research vs assumptions
+        verified_research: List[Dict[str, Any]] = []
+        for adr in relevant_adrs:
+            verified_research.append({
+                "kind": "architecture_decision",
+                "id": adr.decision_id,
+                "title": adr.title,
+                "decision": adr.decision,
+                "verified": True,
+            })
+        for fi in inspected_files:
+            if fi["exists"]:
+                verified_research.append({
+                    "kind": "local_implementation",
+                    "path": fi["path"],
+                    "line_count": fi["line_count"],
+                    "symbols": fi["symbols"][:8],
+                    "verified": True,
+                })
+        for lr in verified_learnings:
+            verified_research.append({
+                "kind": "verified_learning",
+                "objective_id": lr.objective_id,
+                "patterns": lr.successful_patterns[:3],
+                "verified": True,
+            })
+
+        # 6. Evaluate alternatives (supporting mocked intelligence synthesis) & select smallest effective solution
+        raw_options: List[Dict[str, Any]] = list(candidate_alternatives or [])
+        mocked_used = False
+        if mock_planner is not None:
+            mock_out = mock_planner(
+                problem_statement=problem_statement,
+                verified_research=verified_research,
+                untrusted_external_data=sanitized_external,
+            )
+            mocked_used = True
+            if isinstance(mock_out, dict):
+                raw_options.extend(mock_out.get("alternatives") or [])
+                root_cause = str(mock_out.get("root_cause") or "Identified from inspected local modules.")
+                assumptions = [
+                    {"statement": str(a), "verified": False, "source": "model_hypothesis"}
+                    for a in (mock_out.get("assumptions") or [])
+                ]
+            else:
+                root_cause = "Identified from inspected local modules."
+                assumptions = []
+        else:
+            root_cause = (
+                f"Inspected {sum(1 for f in inspected_files if f['exists'])} existing file(s) and "
+                f"{len(relevant_adrs)} ADR(s) for '{problem_statement[:80]}'."
+            )
+            assumptions = [
+                {
+                    "statement": f"External claim from '{ext['source']}' requires local verification before reliance.",
+                    "verified": False,
+                    "source": "untrusted_external_data",
+                }
+                for ext in sanitized_external
+            ]
+
+        # Score options: prefer existing-module reuse, small file footprint, invariant compliance, lower complexity
+        scored_options: List[Dict[str, Any]] = []
+        for opt in raw_options:
+            reuses = bool(opt.get("reuses_existing", True))
+            files_changed = max(1, int(opt.get("files_changed", 1)))
+            complexity = float(opt.get("complexity", 1.0))
+            creates_new_infra = bool(opt.get("creates_new_infrastructure", False))
+            violates_invariant = bool(opt.get("violates_invariant", False))
+            if violates_invariant:
+                continue
+            # Higher score = smaller, simpler, higher-reuse effective solution
+            score = (
+                (3.0 if reuses else 0.0)
+                + (2.0 if not creates_new_infra else -2.0)
+                - (0.5 * files_changed)
+                - (0.4 * complexity)
+            )
+            scored_options.append({
+                **opt,
+                "effectiveness_simplicity_score": round(score, 3),
+            })
+        scored_options.sort(key=lambda o: o["effectiveness_simplicity_score"], reverse=True)
+        selected = scored_options[0] if scored_options else None
+
+        return {
+            "status": "PLANNED_SMALLEST_EFFECTIVE_SOLUTION" if selected else "RESEARCH_COMPLETE_NO_ELIGIBLE_OPTION",
+            "problem_statement": problem_statement,
+            "root_cause": root_cause,
+            "architecture_decisions_retrieved": [adr.decision_id for adr in relevant_adrs],
+            "context_sources_count": ctx_pack.get("items_count", 0),
+            "roadmap_next_objective_id": roadmap_next,
+            "verified_research": verified_research,
+            "assumptions": assumptions,
+            "untrusted_external_data": sanitized_external,
+            "evaluated_alternatives": scored_options,
+            "selected_solution": selected,
+            "used_mocked_inference": mocked_used,
+            "live_calls_made": 0,
+            "spend_usd": 0.0,
+        }

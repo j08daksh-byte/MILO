@@ -137,6 +137,30 @@ class DecisionLogger:
         all_decs = self.list_decisions()
         return all_decs[-limit:]
 
+    def query_relevant(self, query: str, limit: int = 5) -> List[DecisionRecord]:
+        """Retrieve relevant persisted Architecture & Business Decision Records by keyword relevance."""
+        import re as _re
+
+        tokens = {t.lower() for t in _re.findall(r"[A-Za-z0-9_]{3,}", query or "")}
+        scored: List[tuple[int, DecisionRecord]] = []
+        for summary in self.list_decisions():
+            did = str(summary.get("decision_id") or "")
+            rec = self.get_decision(did)
+            if rec is None:
+                continue
+            haystack = " ".join([
+                rec.title,
+                rec.decision,
+                rec.rationale,
+                rec.context,
+                rec.category.value if hasattr(rec.category, "value") else str(rec.category),
+            ]).lower()
+            score = sum(1 for tok in tokens if tok in haystack) if tokens else 1
+            if score > 0:
+                scored.append((score, rec))
+        scored.sort(key=lambda pair: (pair[0], pair[1].timestamp), reverse=True)
+        return [rec for _, rec in scored[: max(1, limit)]]
+
     def _read_index(self) -> Dict[str, Any]:
         try:
             with open(self.index_path, "r", encoding="utf-8") as f:
