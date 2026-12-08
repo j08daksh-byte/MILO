@@ -64,8 +64,13 @@ def test_hinglish_greeting_reminders_memory_business_and_ai_routing(tmp_path: Pa
     assert "theek" in g["assistant_message"]["content"].lower()
     assert len(ai_calls) == 0
 
-    # 2. With allow_ai=True, Hinglish greeting MUST route to AI intelligence (no canned greeting substitution!)
-    g_ai = chat.handle_user_message("hello kase ho", allow_ai=True)
+    # 2. Even with allow_ai=True, ordinary greetings stay local at 0 model calls; genuine reasoning calls AI
+    g_local = chat.handle_user_message("hello kase ho", allow_ai=True)
+    assert g_local["assistant_message"]["mode"] == "deterministic_greeting"
+    assert g_local["assistant_message"]["tokens_used"] == 0
+    assert len(ai_calls) == 0
+
+    g_ai = chat.handle_user_message("explain why keeping infra at $0 first helps a solo founder", allow_ai=True)
     assert g_ai["assistant_message"]["mode"] == "ai_read_only"
     assert g_ai["assistant_message"]["tokens_used"] == 42
     assert len(ai_calls) == 1

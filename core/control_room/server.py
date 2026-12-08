@@ -91,6 +91,22 @@ class ChatMessageBody(BaseModel):
     text: str = Field(..., min_length=1, max_length=2000)
     confirm_goal_submit: bool = False
     allow_ai: bool = False
+    thread_id: Optional[str] = Field(default=None, max_length=64)
+    lane: Optional[str] = Field(default=None, pattern="^(personal|dev_synthetic)$")
+
+
+class ChatThreadCreateBody(BaseModel):
+    title: str = Field(default="New conversation", min_length=1, max_length=80)
+    lane: str = Field(default="personal", pattern="^(personal|dev_synthetic)$")
+
+
+class CompanionTaskCreateBody(BaseModel):
+    title: str = Field(..., min_length=1, max_length=200)
+    deadline_hint: Optional[str] = Field(default=None, max_length=120)
+
+
+class VoicePrefsBody(BaseModel):
+    cloud_stt_opt_in: bool
 
 
 class VoiceSpeakBody(BaseModel):
@@ -448,9 +464,35 @@ def create_app(
             raise _map_domain_error(exc)
 
     @app.get("/api/chat")
-    def api_chat_history(limit: int = Query(default=80, ge=1, le=200)):
+    def api_chat_history(
+        limit: int = Query(default=80, ge=1, le=200),
+        thread_id: Optional[str] = Query(default=None, max_length=64),
+        lane: Optional[str] = Query(default=None, max_length=24),
+    ):
         try:
-            return {"messages": service.chat_service.list_messages(limit=limit)}
+            threads_info = service.chat_service.list_threads(lane=lane)
+            eff_tid = thread_id or threads_info["active_thread_id"]
+            return {
+                "messages": service.chat_service.list_messages(limit=limit, thread_id=eff_tid, lane=lane),
+                "active_thread_id": threads_info["active_thread_id"],
+                "thread_id": eff_tid,
+                "threads": threads_info["threads"],
+                "archive_counts": threads_info["archive_counts"],
+            }
+        except Exception as exc:
+            raise _map_domain_error(exc)
+
+    @app.get("/api/chat/threads")
+    def api_chat_threads(lane: Optional[str] = Query(default=None, max_length=24)):
+        try:
+            return service.chat_service.list_threads(lane=lane)
+        except Exception as exc:
+            raise _map_domain_error(exc)
+
+    @app.post("/api/chat/threads")
+    def api_chat_threads_create(body: ChatThreadCreateBody):
+        try:
+            return service.chat_service.create_thread(title=body.title, lane=body.lane)
         except Exception as exc:
             raise _map_domain_error(exc)
 
@@ -461,7 +503,69 @@ def create_app(
                 body.text,
                 confirm_goal_submit=body.confirm_goal_submit,
                 allow_ai=body.allow_ai,
+                thread_id=body.thread_id,
+                lane=body.lane,
             )
+        except Exception as exc:
+            raise _map_domain_error(exc)
+
+    @app.get("/api/companion/day")
+    def api_companion_day():
+        try:
+            return service.chat_service.get_my_day_overview()
+        except Exception as exc:
+            raise _map_domain_error(exc)
+
+    @app.post("/api/companion/tasks")
+    def api_companion_add_task(body: CompanionTaskCreateBody):
+        try:
+            raw = f"add task {body.title} {body.deadline_hint or ''}".strip()
+            msg = service.chat_service.handle_user_message(raw, allow_ai=False)
+            return {"created": msg["assistant_message"], "day": service.chat_service.get_my_day_overview()}
+        except Exception as exc:
+            raise _map_domain_error(exc)
+
+    @app.post("/api/companion/tasks/{objective_id}/complete")
+    def api_companion_complete_task(objective_id: str):
+        try:
+            from ..assistant import PersonalObjectivesManager
+            from ..assistant.models import ObjectiveStatus
+
+            updated = None
+            for store_path in (
+                service.ws / "data" / "assistant" / "objectives.json",
+                service.ws / "data" / "personal_assistant" / "objectives.json",
+            ):
+                pm = PersonalObjectivesManager(service.ws, store_path)
+                if pm.get_objective(objective_id) is not None:
+                    updated = pm.update_status(objective_id, ObjectiveStatus.COMPLETED)
+            if updated is None:
+                raise KeyError(f"Task '{objective_id}' not found.")
+            return {"objective": updated.to_dict(), "day": service.chat_service.get_my_day_overview()}
+        except Exception as exc:
+            raise _map_domain_error(exc)
+
+    @app.post("/api/companion/reminders")
+    def api_companion_add_reminder(body: CompanionTaskCreateBody):
+        try:
+            raw = f"remind me {body.deadline_hint or ''} to {body.title}".strip()
+            msg = service.chat_service.handle_user_message(raw, allow_ai=False)
+            return {"created": msg["assistant_message"], "day": service.chat_service.get_my_day_overview()}
+        except Exception as exc:
+            raise _map_domain_error(exc)
+
+    @app.get("/api/companion/business")
+    def api_companion_business():
+        try:
+            from ..business.executive_snapshot import build_executive_snapshot, format_executive_snapshot
+
+            snap = build_executive_snapshot(service.ws)
+            return {
+                "snapshot": snap,
+                "narrative": format_executive_snapshot(snap),
+                "sites": service.list_sites(),
+                "briefings": service.list_briefings(limit=4),
+            }
         except Exception as exc:
             raise _map_domain_error(exc)
 
@@ -818,11 +922,22 @@ loadState();"""
 
     from .voice import LocalVoiceController
 
-    voice_ctrl = LocalVoiceController()
+    voice_ctrl = LocalVoiceController(workspace_root=service.ws)
 
     @app.get("/api/voice/capabilities")
     def api_voice_capabilities():
         return voice_ctrl.get_capabilities()
+
+    @app.get("/api/voice/preferences")
+    def api_voice_preferences_get():
+        return voice_ctrl.get_preferences()
+
+    @app.post("/api/voice/preferences")
+    def api_voice_preferences_set(body: VoicePrefsBody):
+        try:
+            return voice_ctrl.update_preferences(cloud_stt_opt_in=body.cloud_stt_opt_in)
+        except Exception as exc:
+            raise _map_domain_error(exc)
 
     @app.post("/api/voice/speak")
     def api_voice_speak(body: VoiceSpeakBody):

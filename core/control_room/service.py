@@ -364,17 +364,20 @@ class ControlRoomService:
             else:
                 sys_part = (
                     "You are MILO, Daksh's warm personal AI companion. Reply naturally in English, Hindi, or Hinglish matching the user, "
-                    "using conversation history when relevant. No shell/E:\\MILO/secrets. "
+                    "using conversation history when relevant. Ground any factual claim about Daksh's tasks, reminders, schedule, or saved "
+                    "preferences ONLY in PersonalRecords/Recent below; if none are saved, say so instead of guessing. No shell/E:\\MILO/secrets. "
                     'Reply ONLY JSON: {"response_type":"chat_reply","reply":"<concise natural reply>"}'
                 )
             bounded_hist = _sanitize_public_text(snapshot.get("bounded_history") or "", limit=420)
             hist_line = f"\nRecent:\n{compactor.compact_prompt(bounded_hist, max_chars=360)}" if bounded_hist else ""
+            personal_line = _sanitize_public_text(snapshot.get("personal_records_summary") or "", limit=260)
+            p_block = f"\nPersonalRecords: {personal_line}" if personal_line else ""
             compact_q = compactor.compact_prompt(safe_prompt, max_chars=900)
             state_line = (
                 f"State: {(snapshot.get('runner_health') or {}).get('state')}/{snapshot.get('economy_mode')}, "
-                f"pending={len(snapshot.get('pending_proposals') or [])}, route={provider}:{model_id}"
+                f"route={provider}:{model_id}"
             )
-            ctx_part = f"{state_line}{hist_line}\nQ: {compact_q}"
+            ctx_part = f"{state_line}{p_block}{hist_line}\nQ: {compact_q}"
 
         serialized_prompt = compactor.compact_prompt(f"{sys_part}\n{ctx_part}", max_chars=1800)
         serialized_bytes = len(serialized_prompt.encode("utf-8"))

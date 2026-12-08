@@ -10,19 +10,19 @@
 </head>
 <body>
   <div id="app-shell" class="app-shell">
-    <!-- Collapsible Quiet Rail Sidebar -->
+    <!-- Minimal Companion Rail -->
     <aside class="sidebar" id="sidebar" aria-label="Primary Navigation">
       <div class="sidebar-top">
-        <button class="brand-lockup" id="btn-home-brand" type="button" title="Return to MILO Home (1)">
+        <button class="brand-lockup" id="btn-home-brand" type="button" title="Return to MILO Chat (1)">
           <div class="milo-sigil" aria-hidden="true">
             <svg viewBox="0 0 28 28" width="22" height="22" fill="none">
-              <polygon points="14,2.5 23,7.7 23,20.3 14,25.5 5,20.3 5,7.7" stroke="currentColor" stroke-opacity="0.28" stroke-width="1.4"/>
+              <polygon points="14,2.5 23,7.7 23,20.3 14,25.5 5,20.3 5,7.7" stroke="currentColor" stroke-opacity="0.32" stroke-width="1.4"/>
               <path d="M9.2 17V11l4.8 3.9L18.8 11v6" stroke="#2dd4bf" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
             </svg>
           </div>
           <div class="brand-copy">
             <span class="brand-name">MILO</span>
-            <span class="brand-tag">Companion</span>
+            <span class="brand-tag">Personal AI</span>
           </div>
         </button>
 
@@ -34,13 +34,11 @@
         </button>
       </div>
 
-      <button class="palette-trigger" id="btn-open-palette" type="button" title="Command Palette (Ctrl+K)">
-        <svg viewBox="0 0 20 20" width="14" height="14" fill="none" aria-hidden="true">
-          <circle cx="8.8" cy="8.8" r="5.2" stroke="currentColor" stroke-width="1.5"/>
-          <path d="m13 13 4 4" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
+      <button class="new-chat-btn" id="btn-new-chat" type="button" title="Start a new personal conversation">
+        <svg viewBox="0 0 20 20" width="15" height="15" fill="none" aria-hidden="true">
+          <path d="M10 4.5v11M4.5 10h11" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/>
         </svg>
-        <span class="palette-trigger-text">Search or run...</span>
-        <kbd class="kbd">Ctrl K</kbd>
+        <span class="new-chat-label">New conversation</span>
       </button>
 
       <nav class="nav-list" id="nav-list">
@@ -52,88 +50,73 @@
           <span class="nav-label">Chat</span>
         </button>
 
-        <button class="nav-item" data-view="home" type="button" title="Daily Overview (2)">
+        <button class="nav-item" data-view="day" type="button" title="My Day — Tasks, Reminders & Memory (2)">
           <span class="nav-active-bar" aria-hidden="true"></span>
           <svg class="nav-icon" viewBox="0 0 20 20" width="16" height="16" fill="none">
-            <polygon points="10,2.6 16.4,6.3 16.4,13.7 10,17.4 3.6,13.7 3.6,6.3" stroke="currentColor" stroke-width="1.45"/>
-            <circle cx="10" cy="10" r="2.1" fill="currentColor"/>
+            <circle cx="10" cy="10" r="5.5" stroke="currentColor" stroke-width="1.45"/>
+            <path d="M10 7v3.3l2.2 1.4" stroke="currentColor" stroke-width="1.45" stroke-linecap="round"/>
           </svg>
-          <span class="nav-label">Overview</span>
+          <span class="nav-label">My Day</span>
+          <span class="nav-count hidden" id="badge-day">0</span>
         </button>
 
-        <button class="nav-item" data-view="missions" type="button" title="Tasks & Reminders (3)">
+        <button class="nav-item" data-view="business" type="button" title="Business Overview & Previews (3)">
           <span class="nav-active-bar" aria-hidden="true"></span>
           <svg class="nav-icon" viewBox="0 0 20 20" width="16" height="16" fill="none">
-            <path d="M4 5.5h12M4 10h9.5M4 14.5h6.5" stroke="currentColor" stroke-width="1.45" stroke-linecap="round"/>
+            <rect x="3.2" y="5.5" width="13.6" height="10.5" rx="2" stroke="currentColor" stroke-width="1.45"/>
+            <path d="M7.5 5.5V4.2A1.2 1.2 0 0 1 8.7 3h2.6a1.2 1.2 0 0 1 1.2 1.2v1.3" stroke="currentColor" stroke-width="1.45"/>
           </svg>
-          <span class="nav-label">Tasks</span>
-          <span class="nav-count hidden" id="badge-missions">0</span>
+          <span class="nav-label">Business</span>
         </button>
 
-        <button class="nav-item" data-view="approvals" type="button" title="Approvals (4)">
-          <span class="nav-active-bar" aria-hidden="true"></span>
-          <svg class="nav-icon" viewBox="0 0 20 20" width="16" height="16" fill="none">
-            <path d="M10 2.8 16 5.2v4.6c0 3.6-2.4 6.5-6 7.4-3.6-.9-6-3.8-6-7.4V5.2L10 2.8Z" stroke="currentColor" stroke-width="1.45" stroke-linejoin="round"/>
-            <path d="m7.5 10.2 1.8 1.8 3.4-3.5" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"/>
-          </svg>
-          <span class="nav-label">Approvals</span>
-          <span class="nav-count warn hidden" id="badge-approvals">0</span>
-        </button>
-
-        <button class="nav-item" data-view="workspaces" type="button" title="Memory & Context (5)">
-          <span class="nav-active-bar" aria-hidden="true"></span>
-          <svg class="nav-icon" viewBox="0 0 20 20" width="16" height="16" fill="none">
-            <ellipse cx="10" cy="5.2" rx="5.8" ry="2.2" stroke="currentColor" stroke-width="1.45"/>
-            <path d="M4.2 5.2v4.6c0 1.2 2.6 2.2 5.8 2.2s5.8-1 5.8-2.2V5.2M4.2 9.8v4.8c0 1.2 2.6 2.2 5.8 2.2s5.8-1 5.8-2.2V9.8" stroke="currentColor" stroke-width="1.45"/>
-          </svg>
-          <span class="nav-label">Memory</span>
-        </button>
-
-        <button class="nav-item" data-view="notifications" type="button" title="Background Activity (6)">
+        <button class="nav-item" data-view="activity" type="button" title="Activity & Approvals (4)">
           <span class="nav-active-bar" aria-hidden="true"></span>
           <svg class="nav-icon" viewBox="0 0 20 20" width="16" height="16" fill="none">
             <path d="M10 3.2a4.3 4.3 0 0 0-4.3 4.3v2.5L4.2 12.6v1h11.6v-1l-1.5-2.6V7.5A4.3 4.3 0 0 0 10 3.2Z" stroke="currentColor" stroke-width="1.45" stroke-linejoin="round"/>
             <path d="M8.3 15.8a1.9 1.9 0 0 0 3.4 0" stroke="currentColor" stroke-width="1.45" stroke-linecap="round"/>
           </svg>
           <span class="nav-label">Activity</span>
-          <span class="nav-count hidden" id="badge-notifications">0</span>
-        </button>
-
-        <button class="nav-item" data-view="system" type="button" title="Advanced Settings & Diagnostics (7)">
-          <span class="nav-active-bar" aria-hidden="true"></span>
-          <svg class="nav-icon" viewBox="0 0 20 20" width="16" height="16" fill="none">
-            <circle cx="10" cy="10" r="2.7" stroke="currentColor" stroke-width="1.45"/>
-            <path d="M10 2.8v2M10 15.2v2M2.8 10h2M15.2 10h2M4.9 4.9l1.4 1.4M13.7 13.7l1.4 1.4M15.1 4.9l-1.4 1.4M6.3 13.7l-1.4 1.4" stroke="currentColor" stroke-width="1.45" stroke-linecap="round"/>
-          </svg>
-          <span class="nav-label">Settings</span>
+          <span class="nav-count warn hidden" id="badge-activity">0</span>
         </button>
       </nav>
 
+      <!-- Personal Conversation Threads (strictly separated from dev/synthetic history) -->
+      <div class="sidebar-threads-section" id="sidebar-threads-section">
+        <div class="sidebar-section-label">Conversations</div>
+        <div class="sidebar-threads-list" id="sidebar-threads"></div>
+      </div>
+
       <div class="sidebar-footer">
+        <button class="nav-item nav-item-subtle" data-view="system" type="button" title="Advanced Settings & Engineering Diagnostics (5)">
+          <span class="nav-active-bar" aria-hidden="true"></span>
+          <svg class="nav-icon" viewBox="0 0 20 20" width="16" height="16" fill="none">
+            <circle cx="10" cy="10" r="2.6" stroke="currentColor" stroke-width="1.45"/>
+            <path d="M10 2.8v2M10 15.2v2M2.8 10h2M15.2 10h2M4.9 4.9l1.4 1.4M13.7 13.7l1.4 1.4M15.1 4.9l-1.4 1.4M6.3 13.7l-1.4 1.4" stroke="currentColor" stroke-width="1.45" stroke-linecap="round"/>
+          </svg>
+          <span class="nav-label">Advanced Settings</span>
+        </button>
+
         <div class="guardrail-chip" title="Local-first private companion workspace">
           <span class="guardrail-dot"></span>
-          <span class="guardrail-label" id="guardrail-label">Private · Local Companion</span>
+          <span class="guardrail-label" id="guardrail-label">Private · Local First</span>
         </div>
       </div>
     </aside>
 
-    <!-- Primary Workspace Stage -->
+    <!-- Primary Companion Stage (ONE Primary Scrolling Area) -->
     <div class="workspace-stage">
       <header class="ambient-header">
         <div class="header-context">
-          <span class="header-crumb" id="header-crumb">Companion Chat</span>
+          <span class="header-crumb" id="header-crumb">Chat</span>
           <span class="focus-badge hidden" id="focus-badge">Focus Mode · <kbd class="kbd">F</kbd> to exit</span>
         </div>
 
         <div class="header-controls">
-          <div class="presence-pill" id="top-presence-pill" title="Live background supervisor status">
+          <button class="presence-pill" id="top-presence-pill" type="button" title="Companion & background status">
             <span class="status-dot" id="top-status-dot"></span>
-            <span id="top-status-label">Syncing</span>
-          </div>
+            <span id="top-status-label">Ready</span>
+          </button>
           <button class="btn btn-subtle btn-sm" id="btn-focus-mode" type="button" title="Toggle Focus Mode (F)">Focus</button>
-          <button class="btn btn-subtle btn-sm" id="btn-quick-pause" type="button">Pause</button>
-          <button class="btn btn-subtle btn-sm" id="btn-refresh-now" type="button" title="Refresh workspace state (R)">Refresh</button>
-          <button class="btn btn-subtle btn-sm mobile-palette-btn" id="btn-mobile-palette" type="button" title="Command Palette">Ctrl+K</button>
         </div>
       </header>
 
@@ -141,17 +124,15 @@
 
       <main class="stage-scroll" id="stage-scroll">
         <section id="view-chat" class="view-pane active"></section>
-        <section id="view-home" class="view-pane"></section>
-        <section id="view-missions" class="view-pane"></section>
-        <section id="view-approvals" class="view-pane"></section>
-        <section id="view-notifications" class="view-pane"></section>
+        <section id="view-day" class="view-pane"></section>
+        <section id="view-business" class="view-pane"></section>
+        <section id="view-activity" class="view-pane"></section>
         <section id="view-system" class="view-pane"></section>
-        <section id="view-workspaces" class="view-pane"></section>
       </main>
     </div>
   </div>
 
-  <!-- Slide-Over Proposal Review Drawer -->
+  <!-- Slide-Over Approval Review Drawer -->
   <div id="drawer-backdrop" class="drawer-backdrop hidden" aria-hidden="true">
     <aside id="review-drawer" class="review-drawer" role="dialog" aria-modal="true" aria-labelledby="drawer-title">
       <div class="drawer-header">
@@ -170,7 +151,7 @@
     </aside>
   </div>
 
-  <!-- Ctrl+K Raycast-Style Command Palette -->
+  <!-- Quick Command Palette (Ctrl+K) -->
   <div id="palette-backdrop" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="palette-input">
     <div class="palette-card">
       <div class="palette-search-row">
@@ -178,7 +159,7 @@
           <circle cx="8.8" cy="8.8" r="5.3" stroke="currentColor" stroke-width="1.6"/>
           <path d="m13 13 4 4" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
         </svg>
-        <input id="palette-input" class="palette-input" type="text" autocomplete="off" placeholder="Jump to view, review proposal, ask MILO, or toggle focus...">
+        <input id="palette-input" class="palette-input" type="text" autocomplete="off" placeholder="Jump to Chat, My Day, Business, Activity, or Advanced Settings...">
         <kbd class="kbd">Esc</kbd>
       </div>
       <div class="palette-results" id="palette-results" role="listbox"></div>
@@ -186,7 +167,7 @@
         <span><kbd class="kbd">↑</kbd> <kbd class="kbd">↓</kbd> Select</span>
         <span><kbd class="kbd">Enter</kbd> Execute</span>
         <span><kbd class="kbd">F</kbd> Focus</span>
-        <span><kbd class="kbd">1–7</kbd> Views</span>
+        <span><kbd class="kbd">1–5</kbd> Views</span>
       </div>
     </div>
   </div>

@@ -75,8 +75,9 @@ html, body {
 /* App Shell & Focus Mode */
 .app-shell {
   display: grid;
-  grid-template-columns: 212px minmax(0, 1fr);
-  min-height: 100vh;
+  grid-template-columns: 236px minmax(0, 1fr);
+  height: 100vh;
+  overflow: hidden;
   transition: grid-template-columns 200ms var(--ease-ui);
 }
 
@@ -253,7 +254,89 @@ body.focus-mode .focus-hide {
   display: flex;
   flex-direction: column;
   gap: 3px;
-  flex: 1;
+  flex: 0 0 auto;
+}
+
+.new-chat-btn {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  width: 100%;
+  padding: 9px 12px;
+  border-radius: 12px;
+  background: linear-gradient(135deg, rgba(45, 212, 191, 0.14), rgba(56, 189, 248, 0.09));
+  border: 1px solid rgba(45, 212, 191, 0.34);
+  color: var(--text-primary);
+  font-family: inherit;
+  font-size: 13px;
+  font-weight: 550;
+  cursor: pointer;
+  transition: transform 120ms ease, background 150ms ease, border-color 150ms ease;
+}
+
+.new-chat-btn:hover {
+  background: linear-gradient(135deg, rgba(45, 212, 191, 0.22), rgba(56, 189, 248, 0.14));
+  border-color: var(--accent);
+}
+
+.app-shell.sidebar-collapsed .new-chat-label,
+.app-shell.sidebar-collapsed .sidebar-threads-section {
+  display: none;
+}
+
+.sidebar-threads-section {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  flex: 1 1 auto;
+  min-height: 0;
+  margin-top: 6px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border-hairline);
+  overflow-y: auto;
+}
+
+.sidebar-section-label {
+  font-size: 10.5px;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  color: var(--text-tertiary);
+  padding: 0 8px 3px;
+}
+
+.sidebar-threads-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.thread-nav-btn {
+  width: 100%;
+  text-align: left;
+  background: transparent;
+  border: 1px solid transparent;
+  color: var(--text-secondary);
+  padding: 6px 9px;
+  border-radius: 8px;
+  font-family: inherit;
+  font-size: 12.5px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  cursor: pointer;
+  transition: background 130ms ease, color 130ms ease;
+}
+
+.thread-nav-btn:hover {
+  background: rgba(255, 255, 255, 0.04);
+  color: var(--text-primary);
+}
+
+.thread-nav-btn.active {
+  background: rgba(45, 212, 191, 0.1);
+  border-color: rgba(45, 212, 191, 0.24);
+  color: var(--text-primary);
 }
 
 .nav-item {
@@ -365,12 +448,13 @@ body.focus-mode .focus-hide {
   padding: 0 4px;
 }
 
-/* Main Workspace Stage */
+/* Main Workspace Stage (Single Scroll Surface) */
 .workspace-stage {
   display: flex;
   flex-direction: column;
   min-width: 0;
-  min-height: 100vh;
+  height: 100vh;
+  overflow: hidden;
 }
 
 .ambient-header {
@@ -444,21 +528,32 @@ body.focus-mode .focus-hide {
 .status-dot.danger { background: var(--danger); }
 
 .stage-scroll {
-  padding: 28px 28px 56px;
-  max-width: 1160px;
+  flex: 1 1 auto;
+  overflow-y: auto;
+  padding: 20px 28px 28px;
   width: 100%;
-  margin: 0 auto;
+  display: flex;
+  flex-direction: column;
 }
 
 .view-pane {
   display: none;
+  width: 100%;
+  max-width: 1040px;
+  margin: 0 auto;
 }
 
 .view-pane.active {
   display: flex;
   flex-direction: column;
   gap: 20px;
+  flex: 1 0 auto;
   animation: fadeSlideUp 200ms var(--ease-ui);
+}
+
+#view-chat.active {
+  max-width: 780px;
+  gap: 0;
 }
 
 @keyframes fadeSlideUp {
@@ -812,14 +907,12 @@ body.focus-mode .focus-hide {
 .thread-list {
   display: flex;
   flex-direction: column;
-  gap: 14px;
-  max-height: 460px;
-  overflow-y: auto;
-  padding-right: 4px;
+  gap: 16px;
+  padding: 4px 2px 18px;
 }
 
 .thread-list.full-height {
-  max-height: 60vh;
+  flex: 1 0 auto;
 }
 
 .turn {
@@ -1624,18 +1717,39 @@ body.focus-mode .focus-hide {
   .app-shell,
   .app-shell.sidebar-collapsed {
     grid-template-columns: 1fr;
+    height: auto;
+    min-height: 100vh;
+    overflow: visible;
+  }
+  .workspace-stage {
+    height: auto;
+    min-height: calc(100vh - 96px);
+    overflow: visible;
+  }
+  .stage-scroll {
+    overflow-y: visible;
+    padding: 16px 16px 24px;
   }
   .sidebar {
-    position: static;
+    position: sticky;
+    top: 0;
+    z-index: 30;
     height: auto;
     border-right: none;
     border-bottom: 1px solid var(--border-hairline);
     padding: 9px 12px;
   }
   .sidebar-collapse-btn,
-  .palette-trigger,
-  .sidebar-footer {
+  .sidebar-threads-section,
+  .guardrail-chip {
     display: none;
+  }
+  .sidebar-footer {
+    padding-top: 4px;
+    border-top: none;
+    flex-direction: row;
+    align-items: center;
+    justify-content: space-between;
   }
   .mobile-palette-btn {
     display: inline-flex;
@@ -2070,4 +2184,81 @@ body.focus-mode .focus-hide {
   border-color: var(--accent-line);
   color: var(--accent);
   box-shadow: 0 0 0 2px rgba(45, 212, 191, 0.14);
+}
+
+.chat-welcome {
+  margin: auto;
+  width: 100%;
+  max-width: 680px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  gap: 18px;
+  padding: 28px 6px 36px;
+}
+
+.welcome-subtitle {
+  margin: 0;
+  font-size: 14.5px;
+  color: var(--text-secondary);
+  max-width: 480px;
+}
+
+.composer-dock {
+  position: sticky;
+  bottom: 0;
+  width: 100%;
+  margin-top: auto;
+  padding: 12px 0 4px;
+  background: linear-gradient(180deg, rgba(8, 10, 13, 0) 0%, rgba(8, 10, 13, 0.9) 28%, rgba(8, 10, 13, 0.98) 100%);
+  z-index: 8;
+}
+
+.composer-hint {
+  font-size: 12px;
+  color: var(--accent);
+  padding: 2px 4px;
+}
+
+.starter-chips {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 8px;
+}
+
+.starter-chip {
+  background: rgba(255, 255, 255, 0.035);
+  border: 1px solid var(--border-hairline);
+  color: var(--text-secondary);
+  padding: 7px 14px;
+  border-radius: 999px;
+  font-family: inherit;
+  font-size: 13px;
+  cursor: pointer;
+  transition: background 140ms ease, color 140ms ease, border-color 140ms ease;
+}
+
+.starter-chip:hover {
+  background: var(--bg-interactive);
+  border-color: var(--border-strong);
+  color: var(--text-primary);
+}
+
+.day-quick-add {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.day-quick-add .select {
+  width: auto;
+  min-width: 120px;
+  flex: 0 0 auto;
+}
+
+.day-quick-add .input {
+  flex: 1 1 240px;
 }

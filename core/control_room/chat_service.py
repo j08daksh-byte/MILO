@@ -184,6 +184,37 @@ def _is_safe_rel_path(raw: str) -> bool:
     return bool(parts) and not any(p in (".", "..") for p in parts)
 
 
+_DEV_SYNTHETIC_MARKERS = (
+    "select self-dev backlog",
+    "udev3",
+    "synthetic",
+    "test solar",
+    "live smoke",
+    "feedback loop",
+    "sunpeak",
+    "fictitious",
+    "aurelia",
+    "nova horology",
+    "website_builder",
+    "free-first baseline is $0.00",
+    "inspect solar portal",
+    "prop-ms-gh-",
+)
+_DEV_SYNTHETIC_MODES = frozenset({
+    "deterministic_self_dev_backlog",
+    "deterministic_ceo_business_preview",
+    "deterministic_autonomous_business_queued",
+    "deterministic_executive_evaluation",
+    "deterministic_unified_proposal",
+    "deterministic_unified_executed",
+    "deterministic_goal_preview",
+    "deterministic_goal_submitted",
+    "deterministic_task_memory",
+    "deterministic_integrated_digest",
+    "unsupported_capability",
+})
+
+
 class MiloChatService:
     """Manages local persistent MILO Chat transcripts and deterministic/quota-gated replies."""
 
@@ -201,6 +232,9 @@ class MiloChatService:
         self.history_path = assert_dev_path_contained(
             self.ws / "data" / "control_room" / "chat_history.jsonl", self.ws
         )
+        self.threads_path = assert_dev_path_contained(
+            self.ws / "data" / "control_room" / "chat_threads.json", self.ws
+        )
         self.lock_path = assert_dev_path_contained(
             self.ws / "data" / "control_room" / ".chat.lock", self.ws
         )
@@ -210,20 +244,195 @@ class MiloChatService:
         self._submit_goal = goal_submitter
         self._ai_responder = ai_responder
 
-    def list_messages(self, limit: int = 80) -> List[Dict[str, Any]]:
+    def _read_all_raw_entries(self) -> List[Dict[str, Any]]:
         if not self.history_path.exists():
             return []
         entries: List[Dict[str, Any]] = []
+        for ln in self.history_path.read_text(encoding="utf-8").splitlines():
+            ln = ln.strip()
+            if not ln:
+                continue
+            try:
+                entries.append(json.loads(ln))
+            except json.JSONDecodeError:
+                continue
+        return entries
+
+    @staticmethod
+    def _is_dev_synthetic_pair(user_msg: Optional[Dict[str, Any]], bot_msg: Optional[Dict[str, Any]]) -> bool:
+        for m in (user_msg, bot_msg):
+            if not m:
+                continue
+            mode = str(m.get("mode") or "")
+            if mode in _DEV_SYNTHETIC_MODES:
+                return True
+            txt = str(m.get("content") or "").lower()
+            if any(marker in txt for marker in _DEV_SYNTHETIC_MARKERS):
+                return True
+        return False
+
+    def _assign_legacy_thread(self, entries: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        """Tag untagged legacy entries deterministically without altering chat_history.jsonl."""
+        tagged: List[Dict[str, Any]] = []
+        i = 0
+        while i < len(entries):
+            cur = dict(entries[i])
+            if cur.get("thread_id") and cur.get("lane"):
+                tagged.append(cur)
+                i += 1
+                continue
+            nxt = dict(entries[i + 1]) if (i + 1 < len(entries) and entries[i].get("role") == "founder" and entries[i + 1].get("role") != "founder") else None
+            is_dev = self._is_dev_synthetic_pair(cur, nxt)
+            tid = "THR-ARCHIVE-DEV-TEST" if is_dev else "THR-LEGACY-PERSONAL"
+            lane = "dev_synthetic" if is_dev else "personal"
+            cur["thread_id"] = tid
+            cur["lane"] = lane
+            tagged.append(cur)
+            if nxt is not None and not (nxt.get("thread_id") and nxt.get("lane")):
+                nxt["thread_id"] = tid
+                nxt["lane"] = lane
+                tagged.append(nxt)
+                i += 2
+            else:
+                i += 1
+        return tagged
+
+    def _load_thread_registry(self, entries: Optional[List[Dict[str, Any]]] = None) -> Dict[str, Any]:
+        """Load or bootstrap non-destructive conversation thread registry."""
+        raw_entries = entries if entries is not None else self._assign_legacy_thread(self._read_all_raw_entries())
+        now_iso = datetime.now(timezone.utc).isoformat()
+        reg: Dict[str, Any] = {"active_thread_id": None, "threads": {}}
+        if self.threads_path.exists():
+            try:
+                loaded = json.loads(self.threads_path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    reg["active_thread_id"] = loaded.get("active_thread_id")
+                    reg["threads"] = dict(loaded.get("threads") or {})
+            except Exception:
+                pass
+
+        # Ensure preserved archive & legacy threads exist for any historical entries (never deleted!)
+        has_dev = any(m.get("thread_id") == "THR-ARCHIVE-DEV-TEST" for m in raw_entries)
+        has_legacy_pers = any(m.get("thread_id") == "THR-LEGACY-PERSONAL" for m in raw_entries)
+        changed = False
+        if has_dev and "THR-ARCHIVE-DEV-TEST" not in reg["threads"]:
+            reg["threads"]["THR-ARCHIVE-DEV-TEST"] = {
+                "thread_id": "THR-ARCHIVE-DEV-TEST",
+                "title": "Dev & Synthetic Test History",
+                "lane": "dev_synthetic",
+                "archived": True,
+                "created_at": raw_entries[0].get("created_at") or now_iso,
+                "updated_at": now_iso,
+            }
+            changed = True
+        if has_legacy_pers and "THR-LEGACY-PERSONAL" not in reg["threads"]:
+            reg["threads"]["THR-LEGACY-PERSONAL"] = {
+                "thread_id": "THR-LEGACY-PERSONAL",
+                "title": "Earlier Personal Chat",
+                "lane": "personal",
+                "archived": False,
+                "created_at": now_iso,
+                "updated_at": now_iso,
+            }
+            changed = True
+
+        # Determine active clean personal thread cleanly
+        active = reg.get("active_thread_id")
+        if not active or active not in reg["threads"] or reg["threads"][active].get("lane") != "personal":
+            # Fresh workspace starts with THR-PERSONAL-MAIN; workspaces with legacy mixed archive start clean
+            if not raw_entries:
+                tid = "THR-PERSONAL-MAIN"
+                reg["threads"][tid] = {
+                    "thread_id": tid,
+                    "title": "Personal Companion",
+                    "lane": "personal",
+                    "archived": False,
+                    "created_at": now_iso,
+                    "updated_at": now_iso,
+                }
+            else:
+                tid = f"THR-{uuid.uuid4().hex[:8].upper()}"
+                reg["threads"][tid] = {
+                    "thread_id": tid,
+                    "title": "New conversation",
+                    "lane": "personal",
+                    "archived": False,
+                    "created_at": now_iso,
+                    "updated_at": now_iso,
+                }
+            reg["active_thread_id"] = tid
+            changed = True
+
+        if changed:
+            self.threads_path.parent.mkdir(parents=True, exist_ok=True)
+            self.threads_path.write_text(json.dumps(reg, indent=2, ensure_ascii=False), encoding="utf-8")
+        return reg
+
+    def list_threads(self, lane: Optional[str] = None) -> Dict[str, Any]:
         with cross_process_file_lock(self.lock_path):
-            for ln in self.history_path.read_text(encoding="utf-8").splitlines():
-                ln = ln.strip()
-                if not ln:
-                    continue
-                try:
-                    entries.append(json.loads(ln))
-                except json.JSONDecodeError:
-                    continue
-        return entries[-max(1, min(limit, 200)) :]
+            tagged = self._assign_legacy_thread(self._read_all_raw_entries())
+            reg = self._load_thread_registry(tagged)
+        counts: Dict[str, int] = {}
+        for m in tagged:
+            tid = str(m.get("thread_id") or "")
+            counts[tid] = counts.get(tid, 0) + 1
+        threads = []
+        for tid, info in reg["threads"].items():
+            if lane and info.get("lane") != lane:
+                continue
+            threads.append({**info, "message_count": counts.get(tid, 0)})
+        threads.sort(key=lambda t: str(t.get("updated_at") or ""), reverse=True)
+        return {
+            "active_thread_id": reg["active_thread_id"],
+            "threads": threads,
+            "archive_counts": {
+                "personal_threads": sum(1 for t in reg["threads"].values() if t.get("lane") == "personal"),
+                "dev_synthetic_threads": sum(1 for t in reg["threads"].values() if t.get("lane") == "dev_synthetic"),
+            },
+        }
+
+    def create_thread(self, *, title: str = "New conversation", lane: str = "personal") -> Dict[str, Any]:
+        safe_lane = "dev_synthetic" if lane == "dev_synthetic" else "personal"
+        safe_title = sanitize_text(" ".join(str(title or "New conversation").split()))[:80] or "New conversation"
+        now_iso = datetime.now(timezone.utc).isoformat()
+        with cross_process_file_lock(self.lock_path):
+            tagged = self._assign_legacy_thread(self._read_all_raw_entries())
+            reg = self._load_thread_registry(tagged)
+            tid = f"THR-{uuid.uuid4().hex[:8].upper()}"
+            thread = {
+                "thread_id": tid,
+                "title": safe_title,
+                "lane": safe_lane,
+                "archived": safe_lane == "dev_synthetic",
+                "created_at": now_iso,
+                "updated_at": now_iso,
+            }
+            reg["threads"][tid] = thread
+            if safe_lane == "personal":
+                reg["active_thread_id"] = tid
+            self.threads_path.write_text(json.dumps(reg, indent=2, ensure_ascii=False), encoding="utf-8")
+        return {"thread": thread, "active_thread_id": reg["active_thread_id"]}
+
+    def list_messages(
+        self,
+        limit: int = 80,
+        *,
+        thread_id: Optional[str] = None,
+        lane: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        if not self.history_path.exists():
+            return []
+        with cross_process_file_lock(self.lock_path):
+            tagged = self._assign_legacy_thread(self._read_all_raw_entries())
+            reg = self._load_thread_registry(tagged)
+        target_tid = thread_id or reg.get("active_thread_id")
+        if thread_id:
+            filtered = [m for m in tagged if m.get("thread_id") == target_tid]
+        elif lane:
+            filtered = [m for m in tagged if m.get("lane") == lane]
+        else:
+            filtered = [m for m in tagged if m.get("thread_id") == target_tid]
+        return filtered[-max(1, min(limit, 200)) :]
 
     def _append_message(
         self,
@@ -233,21 +442,42 @@ class MiloChatService:
         mode: str = "deterministic",
         tokens_used: int = 0,
         metadata: Optional[Dict[str, Any]] = None,
+        thread_id: Optional[str] = None,
+        lane: str = "personal",
     ) -> Dict[str, Any]:
-        msg = {
-            "message_id": f"MSG-{uuid.uuid4().hex[:12]}",
-            "role": role,
-            "content": sanitize_text(content),
-            "mode": mode,
-            "tokens_used": int(tokens_used),
-            "metadata": metadata or {},
-            "created_at": datetime.now(timezone.utc).isoformat(),
-        }
         with cross_process_file_lock(self.lock_path):
+            tagged = self._assign_legacy_thread(self._read_all_raw_entries())
+            reg = self._load_thread_registry(tagged)
+            tid = thread_id or reg["active_thread_id"]
+            if tid not in reg["threads"]:
+                tid = reg["active_thread_id"]
+            eff_lane = reg["threads"].get(tid, {}).get("lane") or lane
+            now_iso = datetime.now(timezone.utc).isoformat()
+            msg = {
+                "message_id": f"MSG-{uuid.uuid4().hex[:12]}",
+                "thread_id": tid,
+                "lane": eff_lane,
+                "role": role,
+                "content": sanitize_text(content),
+                "mode": mode,
+                "tokens_used": int(tokens_used),
+                "metadata": metadata or {},
+                "created_at": now_iso,
+            }
             with open(self.history_path, "a", encoding="utf-8") as f:
                 f.write(json.dumps(msg, ensure_ascii=False) + "\n")
                 f.flush()
                 os.fsync(f.fileno())
+            t_rec = reg["threads"].get(tid)
+            if t_rec is not None:
+                t_rec["updated_at"] = now_iso
+                if role == "founder" and t_rec.get("title") in ("New conversation", "Personal Companion"):
+                    snippet = sanitize_text(" ".join(content.split()))
+                    if snippet and not detect_secret_in_text(snippet):
+                        t_rec["title"] = snippet[:44] + ("..." if len(snippet) > 44 else "")
+                if eff_lane == "personal":
+                    reg["active_thread_id"] = tid
+                self.threads_path.write_text(json.dumps(reg, indent=2, ensure_ascii=False), encoding="utf-8")
         return msg
 
     def handle_user_message(
@@ -256,12 +486,20 @@ class MiloChatService:
         *,
         confirm_goal_submit: bool = False,
         allow_ai: bool = False,
+        thread_id: Optional[str] = None,
+        lane: Optional[str] = None,
     ) -> Dict[str, Any]:
         cleaned = " ".join(str(text or "").strip().split())
         if not cleaned:
             raise ValueError("Chat message must not be empty.")
         if len(cleaned) > 2000:
             raise ValueError("Chat message exceeds 2000 character limit.")
+
+        with cross_process_file_lock(self.lock_path):
+            tagged = self._assign_legacy_thread(self._read_all_raw_entries())
+            reg = self._load_thread_registry(tagged)
+        active_tid = thread_id or reg["active_thread_id"]
+        eff_lane = lane or reg["threads"].get(active_tid, {}).get("lane") or "personal"
 
         if detect_secret_in_text(cleaned):
             user_msg = self._append_message(
@@ -270,26 +508,35 @@ class MiloChatService:
                 mode="user_input",
                 tokens_used=0,
                 metadata={"secret_redacted": True},
+                thread_id=active_tid,
+                lane=eff_lane,
             )
             assistant_msg = self._append_message(
                 "milo",
                 "Blocked & redacted: API keys or secrets must never be sent in chat or GitHub. "
-                "Please add keys only through **System -> Credentials & Model Intelligence** "
+                "Please add keys only through **Advanced Settings -> Credentials & Model Intelligence** "
                 "or loopback `POST /api/credentials/onboard` (stored locally via Windows DPAPI).",
                 mode="safety_refusal",
                 tokens_used=0,
                 metadata={"supported": False, "rejected_reason": "secret_in_chat"},
+                thread_id=active_tid,
+                lane=eff_lane,
             )
             return {
                 "user_message": user_msg,
                 "assistant_message": assistant_msg,
+                "thread_id": active_tid,
             }
 
-        user_msg = self._append_message("founder", cleaned, mode="user_input", tokens_used=0)
+        user_msg = self._append_message(
+            "founder", cleaned, mode="user_input", tokens_used=0, thread_id=active_tid, lane=eff_lane
+        )
         reply_text, reply_mode, tokens, meta = self._route_reply(
             cleaned,
             confirm_goal_submit=confirm_goal_submit,
             allow_ai=allow_ai,
+            thread_id=active_tid,
+            lane=eff_lane,
         )
         assistant_msg = self._append_message(
             "milo",
@@ -297,10 +544,13 @@ class MiloChatService:
             mode=reply_mode,
             tokens_used=tokens,
             metadata=meta,
+            thread_id=active_tid,
+            lane=eff_lane,
         )
         return {
             "user_message": user_msg,
             "assistant_message": assistant_msg,
+            "thread_id": active_tid,
         }
 
     def _route_reply(
@@ -309,6 +559,8 @@ class MiloChatService:
         *,
         confirm_goal_submit: bool,
         allow_ai: bool,
+        thread_id: Optional[str] = None,
+        lane: str = "personal",
     ) -> tuple[str, str, int, Dict[str, Any]]:
         lower = cleaned.lower()
         snapshot = self._get_state()
@@ -377,7 +629,7 @@ class MiloChatService:
             )
 
         if re.search(r"\b(reminders?|yaad\s+dilana|yaad\s+rakhna)\b", lower) and any(
-            k in lower for k in ("show", "list", "my", "mere", "dikhao", "batao", "check", "what", "kya")
+            k in lower for k in ("show", "list", "my", "mere", "dikhao", "batao", "check", "what", "kya", "any", "pending", "active", "upcoming", "hai")
         ):
             from ..assistant import ReminderManager
 
@@ -455,7 +707,7 @@ class MiloChatService:
             q = sanitize_text((m_mem_recall.group(1) or "").strip() or "Founder preference")
             pack = MultiTierMemoryManager(self.ws).build_grounded_context_pack(query=q, max_tokens_budget=500, max_items=4)
             prior_hits = [
-                m for m in self.list_messages(limit=40)
+                m for m in self.list_messages(limit=40, thread_id=thread_id, lane=lane)
                 if q.lower() in str(m.get("content") or "").lower() and m.get("mode") != "user_input"
             ][-3:]
             if not pack.get("items_count") and not prior_hits:
@@ -467,19 +719,66 @@ class MiloChatService:
                 parts.append("**Recent Conversations:**\n" + "\n".join(f"- {sanitize_text(str(h.get('content') or ''))[:140]}" for h in prior_hits))
             return ("\n\n".join(parts), "deterministic_memory_recall", 0, {**pack, "chat_hits": len(prior_hits)})
 
-        # Daily tasks, completion, and schedule optimization (PersonalObjectivesManager + ReminderManager + DailyScheduleOptimizer)
-        if re.fullmatch(
-            r"(?:(?:what(?:'s|\s+is)\s+my|show|build|plan)\s+(?:daily\s+)?(?:schedule|agenda|day)|plan\s+my\s+day|aaj\s+ka\s+schedule)[.?!]*",
-            lower,
-        ):
-            from ..assistant import PersonalObjectivesManager, ReminderManager
-            from ..assistant.daily_schedule_optimizer import DailyScheduleOptimizer, TaskCategory as SchedCategory, WorkTask
-            from ..assistant.models import ObjectiveStatus
+        # Natural personal task listing & grounded status queries (EN + Hinglish) BEFORE engineering proposal routing
+        is_personal_task_query = bool(
+            re.search(
+                r"(?:(?:mere|my|show|list|what(?:\s+are|\s+do\s+i\s+have)?|kya)\s+(?:all\s+)?"
+                r"(?:pending\s+|active\s+|today(?:'s)?\s+|aaj\s+ke\s+)?tasks?(?:\s+(?:batao|dikhao|kya\s+hain|pending\s+hain|hain|to\s+do))?"
+                r"|what\s+do\s+i\s+have\s+(?:to\s+do|pending)"
+                r"|mere\s+pending\s+tasks\s+batao"
+                r"|kya\s+kaam\s+pending\s+hai"
+                r"|(?:show|list|check)\s+pending\s+tasks)",
+                lower,
+            )
+        ) and not any(w in lower for w in ("prioritize", "rank", "personal task organizer", "backlog", "milestone", "mission", "approval", "proposal"))
+        if is_personal_task_query:
+            records = self._load_personal_records()
+            tasks = records["tasks"]
+            rems = records["reminders"]
+            if not tasks and not rems:
+                return (
+                    "You have **0 active personal tasks** and **0 upcoming reminders** saved right now, Daksh. Say *\"add task ...\"* or *\"remind me tomorrow at 9am to ...\"* anytime.",
+                    "deterministic_personal_tasks_list",
+                    0,
+                    {"tasks_count": 0, "reminders_count": 0},
+                )
+            sections: List[str] = []
+            if tasks:
+                t_lines = [
+                    f"- **{t['title']}** (due `{t['due_label']}`)"
+                    for t in tasks[:8]
+                ]
+                sections.append(f"**Your active tasks ({len(tasks)}):**\n" + "\n".join(t_lines))
+            if rems:
+                r_lines = [
+                    f"- **{r['title']}** (reminder due `{r['due_label']}`)"
+                    for r in rems[:6]
+                ]
+                sections.append(f"**Upcoming reminders ({len(rems)}):**\n" + "\n".join(r_lines))
+            return (
+                "\n\n".join(sections),
+                "deterministic_personal_tasks_list",
+                0,
+                {"tasks_count": len(tasks), "reminders_count": len(rems), "tasks": tasks[:8], "reminders": rems[:6]},
+            )
 
-            pm = PersonalObjectivesManager(self.ws, self.ws / "data" / "assistant" / "objectives.json")
-            rm = ReminderManager(self.ws, self.ws / "data" / "assistant" / "reminders.json")
-            active_objs = pm.list_objectives(status=ObjectiveStatus.ACTIVE)
-            active_rems = rm.update_all_severities()
+        # Daily tasks, completion, and grounded schedule retrieval (PersonalObjectivesManager + ReminderManager + DailyScheduleOptimizer)
+        is_schedule_query = bool(
+            re.fullmatch(
+                r"(?:(?:what(?:'s|\s+is|\s+on)\s+my|show|build|plan|check)\s+(?:daily\s+)?(?:schedule|agenda|day)"
+                r"|plan\s+my\s+day"
+                r"|today(?:'s)?\s+(?:schedule|agenda)"
+                r"|do\s+i\s+have\s+anything\s+scheduled(?:\s+today)?"
+                r"|(?:aaj\s+(?:mera\s+)?kya\s+schedule(?:\s+hai)?|mera\s+aaj\s+ka\s+schedule(?:\s+batao|\s+kya\s+hai)?|aaj\s+ka\s+schedule(?:\s+batao|\s+dikhao)?|kal\s+ka\s+schedule(?:\s+batao|\s+kya\s+hai)?))[.?!]*",
+                lower,
+            )
+        )
+        if is_schedule_query:
+            from ..assistant.daily_schedule_optimizer import DailyScheduleOptimizer, TaskCategory as SchedCategory, WorkTask
+
+            records = self._load_personal_records()
+            active_objs = records["raw_objectives"]
+            active_rems = records["raw_reminders"]
             work_tasks = [
                 WorkTask(
                     task_id=o.objective_id,
@@ -502,17 +801,42 @@ class MiloChatService:
             ]
             if not work_tasks:
                 return (
-                    "Your schedule is open right now — add a task (*\"add task ...\"*) or reminder (*\"remind me tomorrow at 9am to ...\"*) anytime!",
+                    "Your stored schedule is open right now, Daksh — **0 active tasks** and **0 active reminders** are saved. Add one anytime (*\"add task ...\"* or *\"remind me tomorrow at 9am to ...\"*).",
                     "deterministic_daily_schedule",
                     0,
-                    {"scheduled_count": 0},
+                    {"scheduled_count": 0, "tasks_count": 0, "reminders_count": 0},
                 )
             sched = DailyScheduleOptimizer().optimize(tasks=work_tasks, commitments=[])
+            today_str = datetime.now().astimezone().strftime("%Y-%m-%d")
+            due_today_lines = []
+            upcoming_lines = []
+            for item in records["tasks"] + records["reminders"]:
+                lbl = f"- **{item['title']}** (`{item['kind']}`, due `{item['due_label']}`)"
+                if str(item.get("target_deadline") or "").startswith(today_str):
+                    due_today_lines.append(lbl)
+                else:
+                    upcoming_lines.append(lbl)
+            header = (
+                f"Here is your schedule based on stored records (**{len(records['tasks'])} task(s)**, **{len(records['reminders'])} reminder(s)**):"
+            )
+            details = []
+            if due_today_lines:
+                details.append("**Due Today:**\n" + "\n".join(due_today_lines))
+            else:
+                details.append("**Due Today:** Nothing due today in your saved records.")
+            if upcoming_lines:
+                details.append("**Upcoming Saved Items:**\n" + "\n".join(upcoming_lines[:6]))
+            details.append(sched.format_agenda())
             return (
-                sched.format_agenda(),
+                header + "\n\n" + "\n\n".join(details),
                 "deterministic_daily_schedule",
                 0,
-                {"scheduled_count": len(sched.blocks), "report": sched.to_dict()},
+                {
+                    "scheduled_count": len(sched.blocks),
+                    "tasks_count": len(records["tasks"]),
+                    "reminders_count": len(records["reminders"]),
+                    "report": sched.to_dict(),
+                },
             )
 
         m_nat_task_add = re.match(
@@ -1296,8 +1620,8 @@ class MiloChatService:
                 },
             )
 
-        # 4. Deterministic approval / M4 proposal / blocker queries
-        if any(k in lower for k in ("approval", "approve", "reject", "proposal", "m4", "get_stats", "blocked", "blocker", "pending", "decision", "review")):
+        # 4. Deterministic engineering approval / M4 proposal / blocker queries
+        if any(k in lower for k in ("approval", "approve", "reject", "proposal", "m4", "get_stats", "blocked", "blocker", "decision", "gate", "pending code", "pending dev")):
             act_props = [p for p in pending_props if "DEMO" not in str(p.get("proposal_id") or "").upper()]
             demo_props = [p for p in pending_props if "DEMO" in str(p.get("proposal_id") or "").upper()]
             gates = snapshot.get("pending_subtask_gates", [])
@@ -1311,16 +1635,16 @@ class MiloChatService:
                 f"You currently have **{len(act_props)} actionable proposal(s)** and **{len(gates)} milestone gate(s)** waiting for sign-off:\n\n"
                 + "\n".join(prop_lines)
                 + "\n\n**Why it is paused at the gate:**\n"
-                "- Modifying trusted workspace files requires explicit founder confirmation (`Approve` / `Reject`) in Approvals.\n"
+                "- Modifying trusted workspace files requires explicit founder confirmation (`Approve` / `Reject`) in Activity.\n"
                 "- Staged patch testing runs inside an isolated disposable Win32 AppContainer snapshot without altering live files.",
                 "deterministic_approvals",
                 0,
                 {"pending_proposals_count": len(pending_props), "actionable_proposals_count": len(act_props)},
             )
 
-        # Contextual follow-up handling (references previous assistant turn)
+        # Contextual follow-up handling (references previous assistant turn within same thread/lane)
         if _FOLLOWUP_RE.match(lower) and not (allow_ai and self._ai_responder is not None):
-            prior_msgs = self.list_messages(limit=6)
+            prior_msgs = self.list_messages(limit=6, thread_id=thread_id, lane=lane)
             last_milo = next((m for m in reversed(prior_msgs) if m.get("role") == "milo"), None)
             if last_milo:
                 prev_mode = str(last_milo.get("mode") or "")
@@ -1339,14 +1663,14 @@ class MiloChatService:
                     report = build_executive_snapshot(self.ws)
                     return format_executive_snapshot(report), "deterministic_contextual_followup", 0, {"followup_mode": prev_mode}
                 return (
-                    "Here's where things stand right now: you can open **Tasks & Reminders**, **Approvals**, or ask me to set a reminder or check business status.",
+                    "Here's where things stand right now: you can open **My Day**, **Business**, or **Activity**, or ask me to set a reminder or check your schedule.",
                     "deterministic_contextual_followup",
                     0,
                     {"followup_mode": prev_mode},
                 )
 
-        # 5. Deterministic summary / recent tasks / results queries (English + Hinglish)
-        if any(k in lower for k in ("summary", "task", "milestone", "recent", "result", "progress", "history", "accomplish", "kaam", "kya pending", "aaj ka plan")):
+        # 5. Deterministic engineering summary / milestone / recent task results queries
+        if any(k in lower for k in ("summary", "milestone", "mission", "task result", "recent result", "execution ledger", "accomplish", "engineering progress")):
             sdata = self._get_summary(None)
             comp = ", ".join(sdata.get("completed_autonomously") or ["none recorded"])
             blk = ", ".join(sdata.get("remains_blocked") or ["none"])
@@ -1365,10 +1689,9 @@ class MiloChatService:
                 {"milestone_id": sdata.get("milestone_id")},
             )
 
-        # 6. Deterministic status / doing / health / quota / friendly greeting queries (0 tokens when AI is off)
+        # 6. Ordinary greetings ALWAYS handled locally at 0 model calls (no unnecessary AI dispatch)
         is_short_greeting = bool(_SIMPLE_GREETING_RE.match(lower))
-        if is_short_greeting and not (allow_ai and self._ai_responder is not None):
-            act_props = [p for p in pending_props if "DEMO" not in str(p.get("proposal_id") or "").upper()]
+        if is_short_greeting:
             is_hinglish = any(m in lower for m in _HINGLISH_GREETING_MARKERS)
             is_thanks = any(w in lower for w in ("thanks", "thank you", "shukriya", "dhanyawad"))
             if is_thanks:
@@ -1378,30 +1701,22 @@ class MiloChatService:
                     else "Anytime, Daksh! Just let me know whenever you need a hand."
                 )
             else:
-                pending_note = (
-                    f" Abhi **{len(act_props)} approval(s)** review ke liye ready hain. "
-                    if (is_hinglish and act_props)
-                    else f" You have **{len(act_props)} item(s)** waiting for your review. "
-                    if act_props
-                    else " "
-                )
                 reply = (
-                    f"Hey Daksh! Main bilkul theek hoon, shukriya puchne ke liye.{pending_note}Aaj kis cheez pe kaam karein — reminders, tasks, business, ya kuch aur?"
+                    "Hey Daksh! Main bilkul theek hoon — batao aaj kis cheez mein madad karun? Aap reminders, schedule, business, ya koi bhi sawaal pooch sakte ho."
                     if is_hinglish
-                    else f"Hey Daksh! I'm doing great and ready to help.{pending_note}What would you like to work on today — reminders, tasks, business, or a quick question?"
+                    else "Hey Daksh! I'm doing well and ready to help. What's on your mind today — your schedule, a reminder, business, or thinking something through?"
                 )
             return (
                 reply,
                 "deterministic_greeting",
                 0,
-                {"greeting_language": "hinglish" if is_hinglish else "en", "pending_approvals": len(act_props)},
+                {"greeting_language": "hinglish" if is_hinglish else "en"},
             )
 
         is_open_ended_ai_query = bool(
             allow_ai
             and (
-                is_short_greeting
-                or _FOLLOWUP_RE.match(lower)
+                _FOLLOWUP_RE.match(lower)
                 or re.search(
                     r"\b(explain|plan|compare|suggest|recommend|strategy|roadmap|analyze|analyse|write|design|prioritize|why does|how does)\b",
                     lower,
@@ -1429,12 +1744,9 @@ class MiloChatService:
                 )
             except Exception:
                 pass
-        if not is_open_ended_ai_query and (
-            is_short_greeting
-            or re.search(
-                r"\b(status|doing|health|runner|quota|pause|paused|stop|stopped|idle|working|alive)\b",
-                lower,
-            )
+        if not is_open_ended_ai_query and re.search(
+            r"\b(status|doing|health|runner|quota|pause|paused|stop|stopped|idle|working|alive)\b",
+            lower,
         ):
             runner_state = health.get("state", "STOPPED")
             active_ms = health.get("active_milestone_id")
@@ -1476,7 +1788,8 @@ class MiloChatService:
                 )
             try:
                 ai_snapshot = dict(snapshot)
-                ai_snapshot["bounded_history"] = self._get_bounded_history_snippet()
+                ai_snapshot["bounded_history"] = self._get_bounded_history_snippet(thread_id=thread_id, lane=lane)
+                ai_snapshot["personal_records_summary"] = self._build_personal_records_ai_summary()
                 ai_res = self._ai_responder(cleaned, ai_snapshot)
                 raw_text = str(ai_res.get("raw_reply") or ai_res.get("text") or ai_res.get("reply") or "")
                 tokens = int(ai_res.get("tokens_used", 0))
@@ -1540,10 +1853,135 @@ class MiloChatService:
             {"supported": True, "ai_enabled": False},
         )
 
-    def _get_bounded_history_snippet(self, *, max_turns: int = 2, max_chars: int = 420) -> str:
-        """Return compact recent non-secret conversation turns via ContextCompactor."""
+    def _load_personal_records(self) -> Dict[str, Any]:
+        """Load actual stored personal tasks, reminders, and preferences across local assistant stores."""
+        from ..assistant import PersonalObjectivesManager, ReminderManager
+        from ..assistant.models import ObjectiveStatus
+
+        seen: Dict[str, Any] = {}
+        for store_path in (
+            self.ws / "data" / "assistant" / "objectives.json",
+            self.ws / "data" / "personal_assistant" / "objectives.json",
+        ):
+            try:
+                pm = PersonalObjectivesManager(self.ws, store_path)
+                for obj in pm.list_objectives(status=ObjectiveStatus.ACTIVE):
+                    if obj.objective_id not in seen:
+                        seen[obj.objective_id] = obj
+            except Exception:
+                continue
+
+        raw_objectives = list(seen.values())
+        rm = ReminderManager(self.ws, self.ws / "data" / "assistant" / "reminders.json")
         try:
-            recent_msgs = self.list_messages(limit=max_turns * 2 + 1)
+            raw_reminders = rm.update_all_severities()
+        except Exception:
+            raw_reminders = []
+
+        tasks = [
+            {
+                "id": o.objective_id,
+                "kind": "task",
+                "title": o.title,
+                "priority": str(o.priority.value if hasattr(o.priority, "value") else o.priority),
+                "target_deadline": o.target_deadline or "",
+                "due_label": (o.target_deadline or "")[:16].replace("T", " ") or "Unscheduled",
+            }
+            for o in raw_objectives
+        ]
+        reminders = [
+            {
+                "id": r.reminder_id,
+                "kind": "reminder",
+                "title": r.title,
+                "severity": str(r.severity.value if hasattr(r.severity, "value") else r.severity),
+                "target_deadline": r.target_deadline or "",
+                "due_label": (r.target_deadline or "")[:16].replace("T", " ") or "Unscheduled",
+            }
+            for r in raw_reminders
+        ]
+        prefs: List[str] = []
+        try:
+            from ..intelligence.memory_manager import MemoryTier, MultiTierMemoryManager
+            mm = MultiTierMemoryManager(self.ws)
+            for p_item in mm.retrieve_context(query="preference", tier=MemoryTier.LONG_TERM, top_k=6, min_score=0.05):
+                if not detect_secret_in_text(p_item.content):
+                    prefs.append(sanitize_text(p_item.content))
+        except Exception:
+            pass
+        return {
+            "tasks": tasks,
+            "reminders": reminders,
+            "preferences": prefs,
+            "raw_objectives": raw_objectives,
+            "raw_reminders": raw_reminders,
+        }
+
+    def _build_personal_records_ai_summary(self) -> str:
+        """Compact factual personal records string injected into AI context to prevent guessing."""
+        try:
+            rec = self._load_personal_records()
+            t_txt = "; ".join(f"{t['title']} ({t['due_label']})" for t in rec["tasks"][:4]) or "none"
+            r_txt = "; ".join(f"{r['title']} ({r['due_label']})" for r in rec["reminders"][:4]) or "none"
+            return (
+                f"ActiveTasks({len(rec['tasks'])}): {t_txt} | "
+                f"ActiveReminders({len(rec['reminders'])}): {r_txt}"
+            )[:320]
+        except Exception:
+            return "ActiveTasks(0): none | ActiveReminders(0): none"
+
+    def get_my_day_overview(self) -> Dict[str, Any]:
+        """Structured real stored data powering the My Day companion view."""
+        from ..assistant.daily_schedule_optimizer import DailyScheduleOptimizer, TaskCategory as SchedCategory, WorkTask
+
+        rec = self._load_personal_records()
+        work_tasks = [
+            WorkTask(
+                task_id=o.objective_id,
+                title=o.title,
+                duration_minutes=45,
+                category=SchedCategory.DEEP_WORK,
+                priority=1 if "P1" in str(o.priority) else 2,
+            )
+            for o in rec["raw_objectives"][:6]
+        ] + [
+            WorkTask(
+                task_id=r.reminder_id,
+                title=f"Reminder: {r.title}",
+                duration_minutes=20,
+                min_block_minutes=20,
+                category=SchedCategory.SHALLOW,
+                priority=2,
+            )
+            for r in rec["raw_reminders"][:6]
+        ]
+        blocks = []
+        if work_tasks:
+            sched = DailyScheduleOptimizer().optimize(tasks=work_tasks, commitments=[])
+            blocks = sched.to_dict().get("blocks", [])
+        return {
+            "tasks": rec["tasks"],
+            "reminders": rec["reminders"],
+            "schedule_blocks": blocks,
+            "preferences": rec["preferences"],
+            "counts": {
+                "tasks": len(rec["tasks"]),
+                "reminders": len(rec["reminders"]),
+                "preferences": len(rec["preferences"]),
+            },
+        }
+
+    def _get_bounded_history_snippet(
+        self,
+        *,
+        max_turns: int = 2,
+        max_chars: int = 420,
+        thread_id: Optional[str] = None,
+        lane: Optional[str] = "personal",
+    ) -> str:
+        """Return compact recent non-secret conversation turns strictly scoped to the same thread/lane."""
+        try:
+            recent_msgs = self.list_messages(limit=max_turns * 2 + 1, thread_id=thread_id, lane=lane)
         except Exception:
             return ""
         # Exclude the just-appended current user prompt (last item) and format prior turns tightly
