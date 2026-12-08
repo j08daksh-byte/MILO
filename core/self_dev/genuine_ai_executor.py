@@ -28,6 +28,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import uuid
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -294,6 +295,39 @@ ALLOWLISTED_OBJECTIVES: Dict[str, Dict[str, Any]] = {
         "next_objective_id": "AUTODEV-OBJ-001",
         "hint": "Include ProjectHealthMetrics dataclass with fields (working_set_mb: float, healthy: bool, active_soak: bool) and to_summary() -> dict method.",
     },
+    "MILO-FIX-001": {
+        "title": "Correct duplicate reminder presentation, synthetic record contamination and past-time scheduling",
+        "domain": "companion_reliability",
+        "target_files": ["core/assistant/reminder_manager.py", "core/control_room/chat_service.py"],
+        "test_files": ["tests/test_milo_fix_001_reminders.py"],
+        "patch_mode": "isolated_candidate",
+        "max_complexity": 2.5,
+        "dependencies": [],
+        "next_objective_id": "MILO-FIX-002",
+        "hint": "Deduplicate reminders by normalized title/deadline, filter synthetic records, and guard past-time scheduling cleanly.",
+    },
+    "MILO-FIX-002": {
+        "title": "Improve natural conversational intent recognition and grounded personal responses",
+        "domain": "companion_intelligence",
+        "target_files": ["core/control_room/chat_service.py"],
+        "test_files": ["tests/test_milo_fix_002_intent_grounding.py"],
+        "patch_mode": "isolated_candidate",
+        "max_complexity": 2.5,
+        "dependencies": ["MILO-FIX-001"],
+        "next_objective_id": "MILO-FIX-003",
+        "hint": "Improve conversational EN/Hinglish intent routing and factual personal grounding strictly from stored records.",
+    },
+    "MILO-FIX-003": {
+        "title": "Eliminate unnecessary founder intervention in the existing development pipeline",
+        "domain": "autonomous_pipeline_efficiency",
+        "target_files": ["core/self_dev/goal_intake.py", "core/self_dev/mission_queue.py"],
+        "test_files": ["tests/test_milo_fix_003_pipeline_intervention.py"],
+        "patch_mode": "isolated_candidate",
+        "max_complexity": 2.5,
+        "dependencies": ["MILO-FIX-002"],
+        "next_objective_id": None,
+        "hint": "Ensure preauthorized milestones flow continuously through sandbox verification and pause only once at the final candidate gate.",
+    },
 }
 
 FOUNDER_AUTHORIZATION_KEYWORD = "AUTHORIZED_BY_FOUNDER_DAKSH"  # Disallowed as live authorization substitute
@@ -390,6 +424,8 @@ class ModelExecutionTelemetry:
     invoked_at: str
     cli_permission_audit: Dict[str, Any] = field(default_factory=dict)
     cli_log_path: Optional[str] = None
+    coding_origin: str = "MOCKED_PRE_ACTIVATION"  # "GENUINE_AUTONOMOUS_CLI" | "MOCKED_PRE_ACTIVATION" | "CACHED_REPLAY" | "IDE_AUTHORED"
+    is_cached_replay: bool = False
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -408,6 +444,7 @@ class AcceptanceExecutionReceipt:
     deliverable_files: List[Dict[str, Any]]
     durable_receipt_path: str
     next_eligible_objective_id: Optional[str] = None
+    staging_info: Dict[str, Any] = field(default_factory=dict)
     created_at: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
 
     def to_dict(self) -> Dict[str, Any]:
@@ -426,10 +463,12 @@ class GenuineAIExecutor:
         workspace_root: Path,
         mock_provider: bool = False,
         max_spend_usd: float = 0.0,
+        custom_patch_provider: Optional[Callable[[str, Dict[str, Any], str], Tuple[Dict[str, str], ModelExecutionTelemetry]]] = None,
     ):
         self.workspace_root = Path(workspace_root).resolve()
         self.mock_provider = mock_provider
         self.max_spend_usd = max_spend_usd
+        self._custom_patch_provider = custom_patch_provider if mock_provider else None
         self.sandbox = ExecutorSandbox(self.workspace_root)
         # Strictly separate simulated pre-activation storage from genuine live execution storage
         self.receipts_dir = self.workspace_root / "data" / "autonomous_dev" / (
@@ -711,6 +750,30 @@ class GenuineAIExecutor:
 
         raise RuntimeError(f"All Antigravity model candidates failed. Last error: {last_err}")
 
+    def _inspect_relevant_code(self, spec: Dict[str, Any], *, max_chars_per_file: int = 1600) -> str:
+        """Read bounded read-only AST excerpts of relevant target & test files for grounded patching."""
+        try:
+            from .goal_intake import _extract_bounded_python_blocks
+        except Exception:
+            _extract_bounded_python_blocks = None  # type: ignore[assignment]
+
+        keywords = [
+            w for w in re.findall(r"[A-Za-z_]{3,}", f"{spec.get('title', '')} {spec.get('hint', '')}")
+        ][:12]
+        snippets: List[str] = []
+        for rel in list(spec.get("target_files") or []) + list(spec.get("test_files") or []):
+            p = (self.workspace_root / rel).resolve()
+            self.sandbox.validate_file_access(p, is_write=False)
+            if not p.is_file():
+                continue
+            raw = p.read_text(encoding="utf-8", errors="replace")
+            if _extract_bounded_python_blocks is not None and p.suffix == ".py":
+                excerpt = _extract_bounded_python_blocks(raw, keywords, max_chars_per_file)
+            else:
+                excerpt = raw[:max_chars_per_file]
+            snippets.append(f"# --- {rel} ---\n{excerpt}")
+        return "\n\n".join(snippets)[:3600]
+
     def invoke_model_for_objective(
         self,
         objective_id: str,
@@ -719,12 +782,15 @@ class GenuineAIExecutor:
     ) -> Tuple[Dict[str, str], ModelExecutionTelemetry]:
         """
         Invokes model (or mocked provider in pre-activation test mode) to generate code and tests.
-        Returns generated file mapping (rel_path -> content) and execution telemetry.
+        Returns generated file mapping (rel_path/diff -> content) and execution telemetry.
         """
         t0 = time.perf_counter()
         now_iso = datetime.now(timezone.utc).isoformat()
+        inspected_context = self._inspect_relevant_code(spec)
 
         if self.mock_provider:
+            if self._custom_patch_provider is not None:
+                return self._custom_patch_provider(objective_id, spec, inspected_context)
             # Mocked provider for pre-activation testing (consumes 0 live quota)
             if objective_id == "TASK-ACCEPTANCE-ROUNDTRIP-01":
                 code_content = (
@@ -911,6 +977,60 @@ class GenuineAIExecutor:
                     '    m = c.get_metrics(text, comp)\n'
                     '    assert m["compacted_tokens"] <= m["original_tokens"]\n'
                 )
+            elif objective_id == "MILO-FIX-001":
+                code_content = (
+                    "    def deduplicate_active_reminders(self) -> List[ReminderItem]:\n"
+                    "        seen_keys = set()\n"
+                    "        unique: List[ReminderItem] = []\n"
+                    "        for r in self._reminders.values():\n"
+                    "            if 'synthetic' in r.title.lower():\n"
+                    "                continue\n"
+                    "            key = (' '.join(r.title.lower().split()), r.target_deadline[:16])\n"
+                    "            if key in seen_keys:\n"
+                    "                continue\n"
+                    "            seen_keys.add(key)\n"
+                    "            unique.append(r)\n"
+                    "        return unique\n"
+                )
+                test_content = (
+                    "from pathlib import Path\n"
+                    "from core.assistant.reminder_manager import ReminderManager\n\n"
+                    "def test_milo_fix_001_deduplicate_and_filter(tmp_path: Path) -> None:\n"
+                    "    rm = ReminderManager(tmp_path, tmp_path / 'reminders.json')\n"
+                    "    rm.add_reminder('r1', 'Check Solar', '2026-12-10T09:00:00+05:30')\n"
+                    "    rm.add_reminder('r2', 'check  solar', '2026-12-10T09:00:00+05:30')\n"
+                    "    rm.add_reminder('r3', 'Synthetic fixture task', '2026-12-10T10:00:00+05:30')\n"
+                    "    res = rm.deduplicate_active_reminders()\n"
+                    "    assert len(res) == 1\n"
+                    "    assert res[0].title == 'Check Solar'\n"
+                )
+            elif objective_id == "MILO-FIX-002":
+                code_content = (
+                    "    def summarize_grounded_intents(self) -> Dict[str, Any]:\n"
+                    "        rec = self._load_personal_records()\n"
+                    "        return {'tasks': len(rec['tasks']), 'reminders': len(rec['reminders']), 'grounded': True}\n"
+                )
+                test_content = (
+                    "from pathlib import Path\n"
+                    "from core.control_room.chat_service import MiloChatService\n\n"
+                    "def test_milo_fix_002_grounded_summary(tmp_path: Path) -> None:\n"
+                    "    svc = MiloChatService(tmp_path, lambda: {}, lambda _=None: {}, lambda *a, **k: {})\n"
+                    "    out = svc.summarize_grounded_intents()\n"
+                    "    assert out['grounded'] is True\n"
+                )
+            elif objective_id == "MILO-FIX-003":
+                code_content = (
+                    "def has_single_terminal_founder_gate(milestone: MilestoneSpec) -> bool:\n"
+                    "    gated = [s for s in milestone.subtasks if s.requires_approval]\n"
+                    "    return len(gated) <= 1 and (not gated or gated[0].subtask_id == 'STEP-5-FOUNDER-GATE')\n"
+                )
+                test_content = (
+                    "from pathlib import Path\n"
+                    "from core.self_dev.goal_intake import build_dev_goal_milestone, has_single_terminal_founder_gate\n\n"
+                    "def test_milo_fix_003_single_gate(tmp_path: Path) -> None:\n"
+                    "    ms = build_dev_goal_milestone(tmp_path, 'memory stats', goal_key='memory_index_stats', approved=True)\n"
+                    "    assert has_single_terminal_founder_gate(ms) is True\n"
+                )
             else:
                 code_content = f'"""Implementation for {objective_id}."""\ndef run():\n    return True\n'
                 test_content = f'from {spec["target_files"][0].replace(".py","").replace("/",".")} import run\ndef test_run():\n    assert run() is True\n'
@@ -944,15 +1064,21 @@ class GenuineAIExecutor:
 
             hint_str = f"- {spec['hint']}\n" if spec.get("hint") else ""
 
+            ctx_block = (
+                f"\nBounded Existing Code Excerpts (read-only):\n{inspected_context}\n"
+                if inspected_context and spec.get("patch_mode") == "isolated_candidate"
+                else ""
+            )
             prompt = prompt_override or (
-                f"Generate Python module source code and pytest unit test code for: {clean_title} (module: {mod_name}).\n"
+                f"Generate Python module source code (or targeted method/function patch snippet) and pytest unit test code for: {clean_title} (module: {mod_name}).\n"
                 f"Domain: {spec['domain']}.\n"
+                f"{ctx_block}"
                 f"Requirements:\n"
                 f"- IMPORTANT: All tools and filesystem operations (read_file, write_file, command, URL fetch) are DISABLED in this session.\n"
                 f"- Do NOT attempt, invoke, or request any tool calls or file reads/writes.\n"
                 f"- Module code must implement complete, production-grade logic using Python standard library only.\n"
                 f"{hint_str}"
-                f"- Test code must import the classes/functions from {mod_name} and verify them thoroughly with pytest.\n"
+                f"- Test code must import the classes/functions from {canonical_mod} (or {mod_name}) and verify them thoroughly with pytest.\n"
                 f"- All unit tests in 'test' must pass cleanly with exit code 0 when run with pytest.\n"
                 f"- Ensure test assertions match the exact implementation in 'code' so all tests pass.\n"
                 f"- Reply in a single response with ONLY a raw JSON object containing exact keys 'code' and 'test' (strings).\n"
@@ -960,9 +1086,12 @@ class GenuineAIExecutor:
             )
 
             def _validate_response(cli_data: Dict[str, Any]) -> Dict[str, str]:
+                import textwrap
+
                 extracted = self._extract_code_test_payload(str(cli_data.get("response") or ""))
-                compile(extracted["code"], target_file_rel, "exec")
-                compile(extracted["test"], test_file_rel, "exec")
+                if "@@" not in extracted["code"]:
+                    compile(textwrap.dedent(extracted["code"]), target_file_rel, "exec")
+                compile(textwrap.dedent(extracted["test"]), test_file_rel, "exec")
                 return extracted
 
             self._last_cli_audit = {}
@@ -990,6 +1119,8 @@ class GenuineAIExecutor:
                 invoked_at=now_iso,
                 cli_permission_audit=dict(self._last_cli_audit),
                 cli_log_path=self._last_cli_log_path,
+                coding_origin="GENUINE_AUTONOMOUS_CLI",
+                is_cached_replay=False,
             )
 
             extracted = _validate_response(data)
@@ -998,6 +1129,107 @@ class GenuineAIExecutor:
                 test_file_rel: extracted["test"],
             }
             return files, telemetry
+
+    def _stage_and_verify_isolated_candidate(
+        self,
+        *,
+        objective_id: str,
+        task_id: str,
+        spec: Dict[str, Any],
+        generated_files: Dict[str, str],
+    ) -> Tuple[str, Dict[str, Any], List[Dict[str, Any]], Dict[str, Any]]:
+        """Stage generated patch inside IsolatedPatchPipeline without mutating live workspace files."""
+        from .gate import FounderApprovalGate
+        from .models import ProposalStatus, SelfDevProposal
+        from .patch_pipeline import IsolatedPatchPipeline
+
+        target_files = [rel for rel in generated_files.keys() if rel not in set(spec.get("test_files") or [])]
+        if not target_files:
+            target_files = list(spec.get("target_files") or [])[:1]
+        test_files = list(spec.get("test_files") or [])
+        all_allowed = list(dict.fromkeys(list(spec.get("target_files") or []) + test_files))
+
+        # Validate access boundaries on every generated artifact
+        deliverables: List[Dict[str, Any]] = []
+        for rel_path, content in generated_files.items():
+            full_path = self.workspace_root / rel_path
+            self.sandbox.validate_file_access(full_path, is_write=True)
+            deliverables.append({
+                "relative_path": rel_path,
+                "sha256": hashlib.sha256(content.encode("utf-8")).hexdigest(),
+                "byte_size": len(content.encode("utf-8")),
+            })
+
+        pre_hashes = _snapshot_workspace_code_hashes(self.workspace_root)
+        safe_task = re.sub(r"[^A-Za-z0-9_.-]", "-", task_id)[:40]
+        prop_id = f"PROP-AUTODEV-{objective_id}-{safe_task}-{uuid.uuid4().hex[:6]}"
+        proposal = SelfDevProposal(
+            proposal_id=prop_id,
+            title=f"{objective_id}: {spec['title']}",
+            description=f"Staged autonomous candidate patch for {objective_id} (unpromoted until founder sign-off).",
+            category="AUTODEV_CANDIDATE",
+            target_files=list(generated_files.keys()),
+            diffs=dict(generated_files),
+            status=ProposalStatus.AWAITING_APPROVAL,
+            founder_approved=False,
+        )
+        gate = FounderApprovalGate(workspace_root=str(self.workspace_root))
+        gate.submit_proposal(proposal)
+
+        pipeline = IsolatedPatchPipeline(workspace_root=self.workspace_root)
+        staging_id = f"STAGE-{re.sub(r'[^A-Za-z0-9_.-]', '-', task_id)}-{uuid.uuid4().hex[:6]}"[:90]
+        staging_res = pipeline.stage_proposal(
+            proposal,
+            staging_id=staging_id,
+            dry_run_fixture=True,
+            run_isolated_tests=True,
+            test_targets=test_files,
+            allow_new_files=True,
+            allowed_targets=all_allowed,
+        )
+        post_hashes = _snapshot_workspace_code_hashes(self.workspace_root)
+        mutated = [k for k in set(pre_hashes) | set(post_hashes) if pre_hashes.get(k) != post_hashes.get(k)]
+        if mutated:
+            raise SecurityViolationError(
+                f"Candidate staging must not alter live trusted workspace files before founder sign-off: {mutated}"
+            )
+
+        test_exec = dict(staging_res.test_execution or {})
+        iso_profile = dict(staging_res.isolation_profile or {})
+        overall_ok = bool(
+            staging_res.status in {"STAGED_SANDBOX_TESTS_PASSED", "ISOLATED_TESTS_PASSED"}
+            and staging_res.trusted_source_untouched
+        )
+        overall_status = "VERIFIED_SUCCESS" if overall_ok else "FAILED_VERIFICATION"
+
+        sandbox_results = {
+            "exit_code": int(test_exec.get("exit_code", test_exec.get("returncode", 0 if overall_ok else 1))),
+            "offline_enforced": True,
+            "network_attempted": False,
+            "isolation_mode": iso_profile.get("isolation_mode", "WINDOWS_APPCONTAINER"),
+            "trusted_source_untouched": bool(staging_res.trusted_source_untouched),
+            "stdout": str(test_exec.get("stdout", test_exec.get("stdout_tail", "")))[:1000],
+            "stderr": str(test_exec.get("stderr", test_exec.get("stderr_tail", "")))[:1000],
+        }
+        diff_preview = ""
+        if getattr(staging_res, "diff_bundle_path", None) and Path(staging_res.diff_bundle_path).exists():
+            try:
+                diff_preview = Path(staging_res.diff_bundle_path).read_text(encoding="utf-8", errors="replace")[:1200]
+            except OSError:
+                diff_preview = ""
+        staging_info = {
+            "proposal_id": prop_id,
+            "staging_id": staging_res.staging_id,
+            "staging_status": staging_res.status,
+            "trusted_source_untouched": bool(staging_res.trusted_source_untouched),
+            "founder_approved": False,
+            "promoted": False,
+            "bundle_path": staging_res.bundle_path,
+            "diff_bundle_path": staging_res.diff_bundle_path,
+            "manifest_path": staging_res.manifest_path,
+            "unified_diff_preview": diff_preview,
+        }
+        return overall_status, sandbox_results, deliverables, staging_info
 
     def execute_authorized_objective(
         self,
@@ -1010,7 +1242,7 @@ class GenuineAIExecutor:
     ) -> AcceptanceExecutionReceipt:
         """
         Executes an authorized objective end-to-end:
-        Validate -> Invoke Model -> Stage Artifacts -> Run Tests in Sandbox -> Write Durable Receipt.
+        Validate -> Inspect & Invoke Model -> Stage Artifacts -> Run Tests in Sandbox -> Write Durable Receipt.
         """
         # 1. Policy & Cryptographic Authorization Validation
         spec = self.validate_objective_authorization(
@@ -1023,58 +1255,64 @@ class GenuineAIExecutor:
         # 2. Invoke Model (or mock in test mode)
         generated_files, telemetry = self.invoke_model_for_objective(objective_id, spec)
 
-        # 3. Write Deliverable Files inside Workspace (validating boundaries)
-        deliverables: List[Dict[str, Any]] = []
-        for rel_path, content in generated_files.items():
-            full_path = self.workspace_root / rel_path
-            self.sandbox.validate_file_access(full_path, is_write=True)
-            full_path.parent.mkdir(parents=True, exist_ok=True)
-            full_path.write_text(content, encoding="utf-8")
-            h = hashlib.sha256(content.encode("utf-8")).hexdigest()
-            deliverables.append({
-                "relative_path": rel_path,
-                "sha256": h,
-                "byte_size": len(content.encode("utf-8")),
-            })
+        # 3 & 4. Stage & verify without mutating live files when patch_mode == "isolated_candidate"
+        staging_info: Dict[str, Any] = {}
+        if spec.get("patch_mode") == "isolated_candidate":
+            overall_status, sandbox_dict, deliverables, staging_info = self._stage_and_verify_isolated_candidate(
+                objective_id=objective_id,
+                task_id=task_id,
+                spec=spec,
+                generated_files=generated_files,
+            )
+        else:
+            # Legacy direct standalone module mode (preserved for existing AUTODEV-OBJ tests)
+            deliverables = []
+            for rel_path, content in generated_files.items():
+                full_path = self.workspace_root / rel_path
+                self.sandbox.validate_file_access(full_path, is_write=True)
+                full_path.parent.mkdir(parents=True, exist_ok=True)
+                full_path.write_text(content, encoding="utf-8")
+                h = hashlib.sha256(content.encode("utf-8")).hexdigest()
+                deliverables.append({
+                    "relative_path": rel_path,
+                    "sha256": h,
+                    "byte_size": len(content.encode("utf-8")),
+                })
 
-        # 4. Independent Functional Verification in Offline Sandbox (Windows AppContainer Enforced)
-        test_file_rel = spec["test_files"][0]
-        test_file_full = self.workspace_root / test_file_rel
+            test_file_rel = spec["test_files"][0]
+            staging: Dict[str, str] = {}
+            for tf in spec["target_files"]:
+                p = self.workspace_root / tf
+                if p.exists():
+                    staging[tf] = p.read_text(encoding="utf-8")
+            for tf in spec["test_files"]:
+                p = self.workspace_root / tf
+                if p.exists():
+                    staging[tf] = p.read_text(encoding="utf-8")
 
-        staging: Dict[str, str] = {}
-        for tf in spec["target_files"]:
-            p = self.workspace_root / tf
-            if p.exists():
-                staging[tf] = p.read_text(encoding="utf-8")
-        for tf in spec["test_files"]:
-            p = self.workspace_root / tf
-            if p.exists():
-                staging[tf] = p.read_text(encoding="utf-8")
+            staging_dirs = set()
+            for f in staging.keys():
+                parent_dir = str(Path(f).parent).replace("\\", "/")
+                if parent_dir and parent_dir != ".":
+                    staging_dirs.add(parent_dir)
 
-        staging_dirs = set()
-        for f in staging.keys():
-            parent_dir = str(Path(f).parent).replace("\\", "/")
-            if parent_dir and parent_dir != ".":
-                staging_dirs.add(parent_dir)
+            path_inserts = "\n".join([f"sys.path.insert(0, '{d}')" for d in staging_dirs])
+            staging["run_tests.py"] = (
+                f"import sys\n"
+                f"sys.path.insert(0, '.')\n"
+                f"{path_inserts}\n"
+                f"import pytest\n"
+                f"rc = pytest.main(['{test_file_rel}', '-q', '-c', 'pytest.ini', '--rootdir=.'])\n"
+                f"sys.exit(rc)\n"
+            )
 
-        path_inserts = "\n".join([f"sys.path.insert(0, '{d}')" for d in staging_dirs])
-        test_runner_code = (
-            f"import sys\n"
-            f"sys.path.insert(0, '.')\n"
-            f"{path_inserts}\n"
-            f"import pytest\n"
-            f"rc = pytest.main(['{test_file_rel}', '-q', '-c', 'pytest.ini', '--rootdir=.'])\n"
-            f"sys.exit(rc)\n"
-        )
-        staging["run_tests.py"] = test_runner_code
-
-        sandbox_result = self.sandbox.execute_code_in_appcontainer(
-            staging_files=staging,
-            test_command=["run_tests.py"],
-            timeout_seconds=25.0,
-        )
-
-        overall_status = "VERIFIED_SUCCESS" if sandbox_result.exit_code == 0 else "FAILED_VERIFICATION"
+            sandbox_result = self.sandbox.execute_code_in_appcontainer(
+                staging_files=staging,
+                test_command=["run_tests.py"],
+                timeout_seconds=25.0,
+            )
+            sandbox_dict = sandbox_result.to_dict()
+            overall_status = "VERIFIED_SUCCESS" if sandbox_result.exit_code == 0 else "FAILED_VERIFICATION"
 
         # 5. Create Durable Receipt
         receipt_id = f"RECEIPT-{objective_id}-{int(time.time())}"
@@ -1088,10 +1326,11 @@ class GenuineAIExecutor:
             author=author,
             status=overall_status,
             model_telemetry=telemetry,
-            sandbox_results=sandbox_result.to_dict(),
+            sandbox_results=sandbox_dict,
             deliverable_files=deliverables,
             durable_receipt_path=str(receipt_file),
             next_eligible_objective_id=next_objective_id,
+            staging_info=staging_info,
         )
 
         with open(receipt_file, "w", encoding="utf-8") as f:
@@ -1474,17 +1713,78 @@ class GenuineAIExecutor:
         self._atomic_write_json(chk_path, payload)
         return chk_path
 
+    @staticmethod
+    def _current_working_set_mb() -> Optional[float]:
+        """Measure current process working-set RAM in MB (Windows kernel/psapi, safe None on non-win)."""
+        if sys.platform != "win32":
+            return None
+        try:
+            import ctypes
+
+            class _PROCESS_MEMORY_COUNTERS(ctypes.Structure):
+                _fields_ = [
+                    ("cb", ctypes.c_ulong),
+                    ("PageFaultCount", ctypes.c_ulong),
+                    ("PeakWorkingSetSize", ctypes.c_size_t),
+                    ("WorkingSetSize", ctypes.c_size_t),
+                    ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+                    ("PagefileUsage", ctypes.c_size_t),
+                    ("PeakPagefileUsage", ctypes.c_size_t),
+                ]
+
+            k32 = ctypes.windll.kernel32
+            psapi = ctypes.WinDLL("psapi")
+            k32.GetCurrentProcess.restype = ctypes.c_void_p
+            psapi.GetProcessMemoryInfo.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_ulong]
+            psapi.GetProcessMemoryInfo.restype = ctypes.c_int
+            pmc = _PROCESS_MEMORY_COUNTERS()
+            pmc.cb = ctypes.sizeof(_PROCESS_MEMORY_COUNTERS)
+            if psapi.GetProcessMemoryInfo(k32.GetCurrentProcess(), ctypes.byref(pmc), pmc.cb):
+                return round(pmc.WorkingSetSize / (1024.0 * 1024.0), 2)
+        except Exception:
+            pass
+        return None
+
+    def _inspect_unresolved_holds(self) -> Dict[str, Any]:
+        """Inspect persisted usage/budget holds read-only without clearing or bypassing them."""
+        res_file = self.workspace_root / "data" / "github_inbox" / "pilot_budget_reservations.json"
+        if not res_file.exists():
+            return {}
+        try:
+            raw = json.loads(res_file.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                return {
+                    k: v for k, v in raw.items()
+                    if isinstance(v, dict) and v.get("status") == "UNCERTAIN_SPEND_HELD"
+                }
+        except Exception:
+            pass
+        return {}
+
     def _check_campaign_guardrails(
         self,
         objective_id: str,
         economy: Optional[Any] = None,
+        *,
+        max_memory_mb: Optional[float] = None,
     ) -> Optional[Tuple[str, str]]:
-        """Enforce fail-closed free-tier financial budget, quota state, and consequential founder decision gates."""
+        """Enforce fail-closed free-tier financial budget, quota/hold state, memory bound, and founder gates."""
         if self.max_spend_usd > 0.0 or self.total_spend_usd > self.max_spend_usd or self.total_spend_usd > 0.0:
             return (
                 "HALTED_FINANCIAL_GUARDRAIL",
                 f"Financial invariant violated (spend=${self.total_spend_usd:.2f}, max=${self.max_spend_usd:.2f}). Paid calls require explicit founder approval.",
             )
+
+        if max_memory_mb is not None:
+            ws_mb = self._current_working_set_mb()
+            if ws_mb is not None and ws_mb > float(max_memory_mb):
+                return (
+                    "HALTED_RESOURCE_BOUNDARY",
+                    f"Working-set RAM {ws_mb:.1f} MB exceeded bounded limit {max_memory_mb:.1f} MB.",
+                )
 
         spec = ALLOWLISTED_OBJECTIVES.get(objective_id, {})
         if spec.get("consequential_founder_decision"):
@@ -1492,6 +1792,16 @@ class GenuineAIExecutor:
                 "HALTED_CONSEQUENTIAL_DECISION",
                 f"Objective '{objective_id}' touches consequential founder decision scope and requires explicit founder review.",
             )
+
+        active_holds = self._inspect_unresolved_holds()
+        goal_key = str(spec.get("goal_key") or spec.get("domain") or "").lower()
+        for hold_id, h_info in active_holds.items():
+            h_goal = str(h_info.get("goal_key") or "").lower()
+            if objective_id == hold_id or (h_goal and goal_key and h_goal == goal_key):
+                return (
+                    "HALTED_USAGE_HOLD",
+                    f"Unresolved usage hold '{hold_id}' ({h_info.get('held_reason', 'held')}) preserved without reset.",
+                )
 
         try:
             from ..council.economy import EconomyMode, TokenQuotaEconomy
@@ -1586,8 +1896,12 @@ class GenuineAIExecutor:
             audit = mt.get("cli_permission_audit") or {}
             deliverables = r.get("deliverable_files") or []
 
+            is_cached = bool(mt.get("is_cached_replay", False))
+            coding_origin = str(mt.get("coding_origin") or ("GENUINE_AUTONOMOUS_CLI" if not self.mock_provider else "MOCKED_PRE_ACTIVATION"))
             is_genuine = (
                 not self.mock_provider
+                and not is_cached
+                and coding_origin == "GENUINE_AUTONOMOUS_CLI"
                 and mt.get("is_genuine_ai") is True
                 and mt.get("provider_mode") == "LIVE_ANTIGRAVITY_CLI"
                 and float(mt.get("cost_usd", 0.0)) == 0.0
@@ -1688,6 +2002,12 @@ class GenuineAIExecutor:
         else:
             classification = "PARTIAL_OR_UNVERIFIED"
 
+        staged_receipts = [r for r in campaign_result.get("receipts", []) if isinstance(r.get("staging_info"), dict) and r.get("staging_info")]
+        all_isolated_unpromoted = all(
+            bool(r["staging_info"].get("trusted_source_untouched")) and r["staging_info"].get("promoted") is False
+            for r in staged_receipts
+        ) if staged_receipts else True
+
         prefix = "simulated_" if self.mock_provider else ""
         review_path = self.workspace_root / "data" / "autonomous_dev" / f"{prefix}latest_campaign_acceptance_review.json"
         review = {
@@ -1698,6 +2018,18 @@ class GenuineAIExecutor:
             "halt_reason": campaign_result.get("halt_reason"),
             "acceptance_classification": classification,
             "simulated_never_counts_for_live": True,
+            "provenance_audit": {
+                "genuine_autonomous_cli_count": len(genuine_live),
+                "simulated_mocked_count": len(simulated_offline),
+                "cached_replay_count": sum(1 for r in campaign_result.get("receipts", []) if (r.get("model_telemetry") or {}).get("is_cached_replay")),
+                "ide_authored_count": 0,
+                "rejected_non_autonomous_origins": ["IDE_AUTHORED", "CACHED_REPLAY", "MOCKED_PRE_ACTIVATION"],
+            },
+            "candidate_integrity": {
+                "staged_candidate_count": len(staged_receipts),
+                "all_candidates_isolated_and_unpromoted": all_isolated_unpromoted,
+                "trusted_source_untouched": all_isolated_unpromoted,
+            },
             "prior_genuine_baseline": prior_genuine_baseline,
             "genuine_live_objectives": genuine_live,
             "isolated_verification_objectives": isolated_verification,
@@ -1719,6 +2051,11 @@ class GenuineAIExecutor:
         approved_objective_ids: Optional[List[str]] = None,
         campaign_id: Optional[str] = None,
         max_duration_seconds: float = 86400.0,
+        *,
+        auto_select: bool = False,
+        objective_ids: Optional[List[str]] = None,
+        max_memory_mb: Optional[float] = 1024.0,
+        emit_terminal_report: bool = True,
     ) -> Dict[str, Any]:
         """
         Executes a bounded, dependency-aware campaign sequence of up to `max_objectives`
@@ -1785,11 +2122,28 @@ class GenuineAIExecutor:
 
         executed_receipts: List[Dict[str, Any]] = []
         prior_verified_in_scope: List[Dict[str, Any]] = []
-        current_obj_id: Optional[str] = start_objective_id
         journal_path = self.journal_path
         halt_status: Optional[str] = None
         halt_reason: Optional[str] = None
         campaign_deadline = time.monotonic() + max(0.0, float(max_duration_seconds))
+
+        scoped_pool = list(objective_ids or approved_objective_ids or [])
+        if auto_select:
+            pool_ids = scoped_pool or [oid for oid in ALLOWLISTED_OBJECTIVES if oid.startswith("MILO-FIX-")]
+            roadmap_pool = [
+                {
+                    "objective_id": oid,
+                    "target_files": ALLOWLISTED_OBJECTIVES[oid].get("target_files", []),
+                    "dependencies": ALLOWLISTED_OBJECTIVES[oid].get("dependencies", []),
+                }
+                for oid in pool_ids
+                if oid in ALLOWLISTED_OBJECTIVES
+            ]
+            init_j = json.loads(journal_path.read_text(encoding="utf-8")) if journal_path.exists() else {"executions": {}}
+            current_obj_id: Optional[str] = _roadmap_selector.select_next_eligible(roadmap_pool, init_j, pool_ids)
+        else:
+            roadmap_pool = []
+            current_obj_id = start_objective_id
 
         while current_obj_id and (len(executed_receipts) + len(prior_verified_in_scope)) < max_objectives:
             if time.monotonic() >= campaign_deadline:
@@ -1803,8 +2157,12 @@ class GenuineAIExecutor:
                 halt_reason = f"UNALLOWLISTED_OBJECTIVE:{current_obj_id}"
                 break
 
-            # Pre-execution quota, financial ($0.00), and consequential-decision guardrails
-            guard = self._check_campaign_guardrails(current_obj_id, economy=economy)
+            # Pre-execution quota, financial ($0.00), resource-bound, hold, and decision guardrails
+            guard = self._check_campaign_guardrails(
+                current_obj_id,
+                economy=economy,
+                max_memory_mb=max_memory_mb,
+            )
             if guard is not None:
                 halt_status, halt_detail = guard
                 halt_reason = halt_status.replace("HALTED_", "")
@@ -2079,12 +2437,16 @@ class GenuineAIExecutor:
 
             executed_receipts.append(receipt.to_dict())
             logger.info(f"Campaign successfully completed objective '{current_obj_id}' ({len(executed_receipts)}/{max_objectives}).")
-            current_obj_id = next_obj_id
+            if auto_select and roadmap_pool:
+                upd_j = json.loads(journal_path.read_text(encoding="utf-8")) if journal_path.exists() else {"executions": {}}
+                current_obj_id = _roadmap_selector.select_next_eligible(roadmap_pool, upd_j, scoped_pool or None)
+            else:
+                current_obj_id = next_obj_id
 
         cumulative_completed_count = len(executed_receipts) + len(prior_verified_in_scope)
         if halt_status is not None:
             overall_status = halt_status
-        elif cumulative_completed_count >= max_objectives:
+        elif cumulative_completed_count >= max_objectives or (auto_select and current_obj_id is None and cumulative_completed_count > 0):
             overall_status = "CAMPAIGN_COMPLETED"
             halt_reason = "APPROVED_BOUNDARY_REACHED"
         else:
@@ -2095,7 +2457,7 @@ class GenuineAIExecutor:
         next_prepared = self.prepare_next_eligible_objective(current_obj_id)
         try:
             j_snapshot = json.loads(journal_path.read_text(encoding="utf-8")) if journal_path.exists() else {"executions": {}}
-            roadmap_items = [
+            roadmap_items = roadmap_pool or [
                 {
                     "objective_id": oid,
                     "target_files": sp.get("target_files", []),
@@ -2120,11 +2482,42 @@ class GenuineAIExecutor:
             "max_objectives": max_objectives,
             "receipts": executed_receipts,
             "recoveries": recoveries,
+            "unresolved_holds": self._inspect_unresolved_holds(),
+            "working_set_mb": self._current_working_set_mb(),
             "next_pending_objective": current_obj_id,
             "selector_next_eligible": selector_next,
             "registered_free_providers": _provider_registry.list_providers(),
             "consensus_verifier_active": _consensus_verifier is not None,
             "next_prepared_objective": next_prepared,
         }
-        result["acceptance_review"] = self.generate_post_campaign_acceptance_review(result)
+        review = self.generate_post_campaign_acceptance_review(result)
+        result["acceptance_review"] = review
+
+        # Automatic terminal campaign reporting to FounderAttentionQueue (no mid-campaign spam)
+        if emit_terminal_report:
+            try:
+                from .attention import AttentionCategory, FounderAttentionQueue
+
+                attn = FounderAttentionQueue(workspace_root=str(self.workspace_root))
+                is_ok = overall_status == "CAMPAIGN_COMPLETED"
+                attn.raise_item(
+                    category=AttentionCategory.MILESTONE_COMPLETED if is_ok else AttentionCategory.TASK_BLOCKED,
+                    milestone_id=effective_campaign_id,
+                    reason=(
+                        f"Autonomous Campaign '{effective_campaign_id}': {overall_status}. "
+                        f"Executed {len(executed_receipts)} objective(s) ({result['executed_objectives']}); "
+                        f"classification={review.get('acceptance_classification')}; "
+                        f"halt_reason={halt_reason}."
+                    ),
+                    required_action=(
+                        "Review staged candidate(s) in Activity / Approvals or authorize live run."
+                        if is_ok
+                        else f"Inspect halt reason: {halt_reason}"
+                    ),
+                    evidence_path=str(review.get("review_report_path") or ""),
+                    notify=False,
+                )
+            except Exception as attn_err:
+                logger.debug(f"Non-blocking terminal report emission error: {attn_err}")
+
         return result

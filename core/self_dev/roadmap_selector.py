@@ -239,6 +239,9 @@ class RoadmapSelector:
                             locked_ids.add(str(item))
                     elif k_lower == "entries":
                         self._ingest_journal_iterable(value, verified_ids, blocked_ids, locked_ids)
+                elif isinstance(value, Mapping) and str(key).lower() in {"executions", "objectives", "entries"}:
+                    for obj_k, obj_v in value.items():
+                        self._ingest_journal_entry(str(obj_k), obj_v, verified_ids, blocked_ids, locked_ids)
                 else:
                     self._ingest_journal_entry(str(key), value, verified_ids, blocked_ids, locked_ids)
             return _JournalState(verified_ids, blocked_ids, locked_ids)
@@ -284,7 +287,7 @@ class RoadmapSelector:
 
         if isinstance(value, Mapping):
             status = str(value.get("status", "")).lower()
-            if status in {"verified", "completed"} or value.get("verified") is True:
+            if status in {"verified", "completed", "verified_success", "chain_completed"} or value.get("verified") is True:
                 verified_ids.add(objective_id)
             elif status in self._ACTIVE_OR_BLOCKED_STATUSES:
                 blocked_ids.add(objective_id)

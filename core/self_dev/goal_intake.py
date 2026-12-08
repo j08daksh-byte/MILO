@@ -223,6 +223,74 @@ ALLOWED_DEV_GOAL_TEMPLATES: Dict[str, AllowedDevGoalTemplate] = {
         token_budget=15000,
         preferred_proposal_id=None,
     ),
+    "reminder_hygiene_and_schedule": AllowedDevGoalTemplate(
+        goal_key="reminder_hygiene_and_schedule",
+        title="Correct duplicate reminder presentation, synthetic record contamination and past-time scheduling",
+        description=(
+            "Inspect ReminderManager and MiloChatService, deduplicate repeated reminders, filter synthetic records "
+            "from personal schedules, guard past-time scheduling, verify in Win32 AppContainer, and stage candidate."
+        ),
+        allowed_target_files=(
+            "core/assistant/reminder_manager.py",
+            "core/control_room/chat_service.py",
+            "tests/test_milo_fix_001_reminders.py",
+        ),
+        required_keywords=(
+            ("reminder", "reminders", "duplicate", "schedule"),
+            ("hygiene", "dedup", "synthetic", "past-time", "correct"),
+        ),
+        execution_policy="READ_ONLY",
+        model="gemini-4-hydrogen-medium",
+        worker_timeout_seconds=120.0,
+        max_retries=0,
+        token_budget=15000,
+        preferred_proposal_id=None,
+    ),
+    "conversational_grounding_and_intent": AllowedDevGoalTemplate(
+        goal_key="conversational_grounding_and_intent",
+        title="Improve natural conversational intent recognition and grounded personal responses",
+        description=(
+            "Inspect MiloChatService intent routing and personal record helpers, improve natural EN/Hinglish "
+            "recognition, enforce stored-record grounding, verify in sandbox, and stage candidate."
+        ),
+        allowed_target_files=(
+            "core/control_room/chat_service.py",
+            "tests/test_milo_fix_002_intent_grounding.py",
+        ),
+        required_keywords=(
+            ("intent", "conversational", "grounding", "grounded"),
+            ("personal", "response", "responses", "recognition", "improve"),
+        ),
+        execution_policy="READ_ONLY",
+        model="gemini-4-hydrogen-medium",
+        worker_timeout_seconds=120.0,
+        max_retries=0,
+        token_budget=15000,
+        preferred_proposal_id=None,
+    ),
+    "pipeline_unnecessary_intervention_removal": AllowedDevGoalTemplate(
+        goal_key="pipeline_unnecessary_intervention_removal",
+        title="Eliminate unnecessary founder intervention in the existing development pipeline",
+        description=(
+            "Inspect goal_intake and MissionQueueManager, ensure preauthorized campaigns progress through "
+            "isolated sandbox verification continuously and pause only at consequential promotion gates."
+        ),
+        allowed_target_files=(
+            "core/self_dev/goal_intake.py",
+            "core/self_dev/mission_queue.py",
+            "tests/test_milo_fix_003_pipeline_intervention.py",
+        ),
+        required_keywords=(
+            ("founder", "intervention", "pipeline"),
+            ("eliminate", "unnecessary", "development", "reduce"),
+        ),
+        execution_policy="READ_ONLY",
+        model="gemini-4-hydrogen-medium",
+        worker_timeout_seconds=120.0,
+        max_retries=0,
+        token_budget=15000,
+        preferred_proposal_id=None,
+    ),
 }
 
 _FORBIDDEN_GOAL_PATTERN = re.compile(

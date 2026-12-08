@@ -177,6 +177,40 @@ class MissionQueueManager:
         self.save_queue(items)
         return item
 
+    def auto_enqueue_next_eligible(
+        self,
+        *,
+        candidate_objectives: Sequence[Dict[str, Any]],
+        goal_key_map: Dict[str, str],
+        journal: Any,
+        approved_objective_ids: Optional[Sequence[str]] = None,
+        issue_number: Optional[int] = None,
+    ) -> Optional[MissionGoalItem]:
+        """Use RoadmapSelector to automatically enqueue the next eligible authorized improvement."""
+        from .roadmap_selector import RoadmapSelector
+
+        selector = RoadmapSelector()
+        next_id = selector.select_next_eligible(candidate_objectives, journal, approved_objective_ids)
+        if not next_id or next_id not in goal_key_map:
+            return None
+        items = self.load_queue()
+        for existing in items:
+            if existing.goal_id == f"MQ-{next_id}" and existing.status in (
+                MissionGoalStatus.PENDING,
+                MissionGoalStatus.READY,
+                MissionGoalStatus.RUNNING,
+                MissionGoalStatus.STAGED,
+                MissionGoalStatus.COMPLETED,
+            ):
+                return None
+        spec_match = next((c for c in candidate_objectives if c.get("objective_id") == next_id), {})
+        return self.enqueue_goal(
+            goal_key=goal_key_map[next_id],
+            title=str(spec_match.get("title") or next_id),
+            issue_number=issue_number,
+            goal_id=f"MQ-{next_id}",
+        )
+
     def get_next_runnable_goal(self) -> Optional[MissionGoalItem]:
         items = self.load_queue()
         for it in items:
