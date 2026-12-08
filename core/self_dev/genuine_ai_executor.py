@@ -1552,6 +1552,213 @@ class GenuineAIExecutor:
             files = _validate_response(data)
             return files, telemetry
 
+    @staticmethod
+    def verify_receipt_truthfulness(receipt: Any) -> Tuple[bool, str]:
+        """Reject misleading completion claims that lack real sandbox, frozen acceptance, or integrity evidence."""
+        d = receipt.to_dict() if hasattr(receipt, "to_dict") else dict(receipt or {})
+        status = str(d.get("status") or "")
+        if status != "VERIFIED_SUCCESS":
+            return True, f"NON_SUCCESS_STATUS:{status}"
+
+        sb = d.get("sandbox_results") or {}
+        st = d.get("staging_info") or {}
+        if sb.get("exit_code") != 0:
+            return False, "MISLEADING_CLAIM:exit_code!=0"
+        if sb.get("real_sandbox_verified") is not True:
+            return False, "MISLEADING_CLAIM:missing_real_sandbox_verified"
+        if sb.get("trusted_source_untouched") is not True:
+            return False, "MISLEADING_CLAIM:trusted_source_not_untouched"
+        if sb.get("frozen_acceptance_verified") is not True:
+            return False, "MISLEADING_CLAIM:model_tests_only_frozen_acceptance_not_verified"
+        art = sb.get("artifact_evaluation")
+        if isinstance(art, dict) and art.get("passed") is not True:
+            return False, "MISLEADING_CLAIM:artifact_evaluation_failed"
+        if st.get("promoted") is True and st.get("founder_approved") is not True:
+            return False, "MISLEADING_CLAIM:promoted_without_founder_approval"
+        return True, "RECEIPT_EVIDENCE_VERIFIED"
+
+    def evaluate_generated_artifacts(
+        self,
+        *,
+        objective_id: str,
+        spec: Dict[str, Any],
+        generated_files: Dict[str, str],
+    ) -> Dict[str, Any]:
+        """
+        Independently evaluate generated patches for:
+        1. Required target file completeness & scope adherence
+        2. Incomplete implementations (NotImplementedError, TODO/FIXME, pass/...-only stubs)
+        3. Local module import dependency resolution inside workspace_root
+        """
+        import ast as _ast
+        import textwrap as _textwrap
+
+        incomplete_issues: List[str] = []
+        dependency_issues: List[str] = []
+        scope_issues: List[str] = []
+
+        required_targets = list(spec.get("required_target_files") or [])
+        for req in required_targets:
+            if req not in generated_files:
+                scope_issues.append(f"missing_required_target:{req}")
+
+        frozen_set = set(spec.get("frozen_test_files") or []) | set(spec.get("trusted_regression_tests") or [])
+        allowed_set = set(spec.get("target_files") or []) | set(spec.get("test_files") or [])
+        for raw_rel, content in generated_files.items():
+            rel = str(raw_rel).replace("\\", "/").strip()
+            if rel in frozen_set:
+                scope_issues.append(f"attempted_modification_of_frozen_test:{rel}")
+                continue
+            if rel not in allowed_set:
+                scope_issues.append(f"out_of_scope_file:{rel}")
+                continue
+
+            is_test = rel.startswith("tests/")
+            if not is_test:
+                if re.search(r"#\s*(?:TODO|FIXME|XXX)\b", content, re.IGNORECASE):
+                    incomplete_issues.append(f"stub_marker_comment:{rel}")
+                if re.search(r"\braise\s+NotImplementedError\b", content):
+                    incomplete_issues.append(f"not_implemented_error:{rel}")
+
+            if rel.endswith(".py") and "@@" not in content and not content.lstrip().startswith("{"):
+                try:
+                    tree = _ast.parse(_textwrap.dedent(content), filename=rel)
+                except SyntaxError as syn_err:
+                    incomplete_issues.append(f"syntax_error:{rel}:{syn_err.msg}")
+                    continue
+
+                if not is_test:
+                    for node in _ast.walk(tree):
+                        if isinstance(node, (_ast.FunctionDef, _ast.AsyncFunctionDef)):
+                            body = [
+                                stmt for stmt in node.body
+                                if not (
+                                    isinstance(stmt, _ast.Expr)
+                                    and isinstance(getattr(stmt, "value", None), _ast.Constant)
+                                    and isinstance(stmt.value.value, str)
+                                )
+                            ]
+                            if len(body) == 1 and (
+                                isinstance(body[0], _ast.Pass)
+                                or (
+                                    isinstance(body[0], _ast.Expr)
+                                    and isinstance(body[0].value, _ast.Constant)
+                                    and body[0].value.value is ...
+                                )
+                            ):
+                                incomplete_issues.append(f"stub_empty_body:{rel}:{node.name}")
+
+                # Validate local core.* import dependencies resolve inside workspace_root
+                for node in _ast.walk(tree):
+                    mod_name: Optional[str] = None
+                    if isinstance(node, _ast.Import):
+                        for alias in node.names:
+                            if alias.name.startswith("core."):
+                                mod_name = alias.name
+                    elif isinstance(node, _ast.ImportFrom) and node.module and node.module.startswith("core."):
+                        mod_name = node.module
+                    if mod_name:
+                        parts = mod_name.split(".")
+                        mod_py = self.workspace_root.joinpath(*parts).with_suffix(".py")
+                        mod_pkg = self.workspace_root.joinpath(*parts) / "__init__.py"
+                        if not mod_py.exists() and not mod_pkg.exists():
+                            dependency_issues.append(f"unresolved_local_import:{rel}:{mod_name}")
+
+        passed = not (incomplete_issues or dependency_issues or scope_issues)
+        return {
+            "passed": passed,
+            "objective_id": objective_id,
+            "incomplete_issues": incomplete_issues,
+            "dependency_issues": dependency_issues,
+            "scope_issues": scope_issues,
+            "checked_files": sorted(generated_files.keys()),
+        }
+
+    def execute_authorized_correction(
+        self,
+        *,
+        staging_id: str,
+        objective_id: str,
+        repair_diffs: Dict[str, str],
+        correction_auth: Optional[Dict[str, Any]],
+        author: str = "j08daksh-byte",
+    ) -> Dict[str, Any]:
+        """
+        Execute a bounded correction pass inside an existing isolated snapshot ONLY when
+        separately authorized, non-expired, within quota limits, and never auto-promoted.
+        """
+        from .founder_auth import FounderAuthorizationValidator, ReplayAttackDetectedError
+        from .patch_pipeline import IsolatedPatchPipeline
+
+        if author != "j08daksh-byte":
+            raise UntrustedPromptRejectedError(f"Unauthorized correction author '{author}'.")
+        if objective_id not in ALLOWLISTED_OBJECTIVES:
+            raise UntrustedPromptRejectedError(f"Unknown objective '{objective_id}'.")
+        if not isinstance(correction_auth, dict) or correction_auth.get("correction_authorized") is not True:
+            raise UntrustedPromptRejectedError("Bounded correction blocked: separate correction_authorized=True required.")
+        if correction_auth.get("founder_approved") is not True or correction_auth.get("authorized_by") != "j08daksh-byte":
+            raise UntrustedPromptRejectedError("Bounded correction blocked: explicit founder approval required.")
+        if int(correction_auth.get("max_correction_calls", 0)) != 1:
+            raise UntrustedPromptRejectedError("Bounded correction blocked: max_correction_calls must equal 1.")
+        if float(correction_auth.get("max_spend_usd", 0.0)) > 0.0 or correction_auth.get("auto_promote") is not False:
+            raise UntrustedPromptRejectedError("Bounded correction blocked: $0.00 spend and auto_promote=False mandatory.")
+
+        exp_raw = str(correction_auth.get("expires_at") or "").strip()
+        if not exp_raw:
+            raise UntrustedPromptRejectedError("Bounded correction blocked: missing expires_at.")
+        exp_dt = datetime.fromisoformat(exp_raw.replace("Z", "+00:00"))
+        if exp_dt.tzinfo is None:
+            exp_dt = exp_dt.replace(tzinfo=timezone.utc)
+        if datetime.now(timezone.utc) >= exp_dt:
+            raise UntrustedPromptRejectedError(f"Bounded correction blocked: authorization expired at '{exp_raw}'.")
+
+        nonce = str(correction_auth.get("nonce") or "").strip()
+        if len(nonce) < 16:
+            raise UntrustedPromptRejectedError("Bounded correction blocked: valid single-use nonce required.")
+
+        # Enforce unresolved hold and quota guardrails before any correction
+        guard = self._check_campaign_guardrails(objective_id)
+        if guard is not None:
+            raise ModelQuotaExhaustedError(f"{guard[0]}: {guard[1]}")
+
+        validator = FounderAuthorizationValidator(workspace_root=self.workspace_root)
+        try:
+            validator.consume_nonce(nonce, metadata={"action": "BOUNDED_CORRECTION", "objective_id": objective_id, "staging_id": staging_id})
+        except ReplayAttackDetectedError as rep_err:
+            raise UntrustedPromptRejectedError(str(rep_err)) from rep_err
+
+        spec = ALLOWLISTED_OBJECTIVES[objective_id]
+        art_eval = self.evaluate_generated_artifacts(
+            objective_id=objective_id,
+            spec={**spec, "required_target_files": []},
+            generated_files=repair_diffs,
+        )
+        if not art_eval["passed"]:
+            return {
+                "status": "FAILED_CORRECTION_ARTIFACT_VALIDATION",
+                "artifact_evaluation": art_eval,
+                "promoted": False,
+                "trusted_source_untouched": True,
+            }
+
+        pipeline = IsolatedPatchPipeline(workspace_root=self.workspace_root)
+        pipeline.apply_repair_diffs(staging_id, repair_diffs)
+        all_tests = list(dict.fromkeys(
+            list(spec.get("test_files") or [])
+            + list(spec.get("frozen_test_files") or [])
+            + [t for t in (spec.get("trusted_regression_tests") or []) if (self.workspace_root / t).exists()]
+        ))
+        res = pipeline.execute_isolated_tests(staging_id, test_targets=all_tests, timeout_seconds=180.0)
+        return {
+            "status": "CORRECTION_VERIFIED" if res.status == "STAGED_SANDBOX_TESTS_PASSED" and res.trusted_source_untouched else "CORRECTION_FAILED",
+            "staging_id": res.staging_id,
+            "staging_status": res.status,
+            "trusted_source_untouched": bool(res.trusted_source_untouched),
+            "promoted": False,
+            "artifact_evaluation": art_eval,
+            "test_execution": res.test_execution,
+        }
+
     def _stage_and_verify_isolated_candidate(
         self,
         *,
@@ -1572,9 +1779,64 @@ class GenuineAIExecutor:
 
         model_test_files = list(spec.get("test_files") or [])
         frozen_test_files = list(spec.get("frozen_test_files") or [])
-        # Model patches may ONLY write declared target_files and model test_files; frozen_test_files are read-only acceptance tests!
+        trusted_reg_tests = [
+            t for t in (spec.get("trusted_regression_tests") or [])
+            if (self.workspace_root / t).exists()
+        ]
+        # Independent artifact evaluation (incomplete code, stub detection, local dependency resolution, scope)
+        artifact_eval = self.evaluate_generated_artifacts(
+            objective_id=objective_id,
+            spec=spec,
+            generated_files=generated_files,
+        )
+        if not artifact_eval["passed"]:
+            return (
+                "FAILED_VERIFICATION",
+                {
+                    "exit_code": 1,
+                    "offline_enforced": False,
+                    "network_attempted": None,
+                    "real_sandbox_verified": False,
+                    "frozen_acceptance_verified": False,
+                    "trusted_source_untouched": True,
+                    "artifact_evaluation": artifact_eval,
+                    "stderr": f"Artifact evaluation failed: {artifact_eval}",
+                },
+                [],
+                {
+                    "staging_status": "REJECTED_INCOMPLETE_OR_BROKEN_ARTIFACT",
+                    "trusted_source_untouched": True,
+                    "founder_approved": False,
+                    "promoted": False,
+                },
+            )
+
+        # Prevent model-generated tests from becoming the sole basis for declaring success
+        if not frozen_test_files and not trusted_reg_tests:
+            return (
+                "FAILED_VERIFICATION",
+                {
+                    "exit_code": 1,
+                    "offline_enforced": False,
+                    "network_attempted": None,
+                    "real_sandbox_verified": False,
+                    "frozen_acceptance_verified": False,
+                    "trusted_source_untouched": True,
+                    "artifact_evaluation": artifact_eval,
+                    "stderr": "Missing independent frozen acceptance criteria or trusted regression tests; model tests alone cannot declare success.",
+                },
+                [],
+                {
+                    "staging_status": "REJECTED_MODEL_TESTS_ONLY",
+                    "trusted_source_untouched": True,
+                    "founder_approved": False,
+                    "promoted": False,
+                },
+            )
+
+        # Model patches may ONLY write declared target_files and model test_files; frozen/regression tests are read-only!
         writable_allowed = list(dict.fromkeys(list(spec.get("target_files") or []) + model_test_files))
-        all_test_targets = list(dict.fromkeys(model_test_files + frozen_test_files))
+        all_test_targets = list(dict.fromkeys(model_test_files + frozen_test_files + trusted_reg_tests))
 
         # Validate access boundaries on every generated artifact
         deliverables: List[Dict[str, Any]] = []
@@ -1632,7 +1894,8 @@ class GenuineAIExecutor:
 
         # Validate REAL sandbox evidence rather than assumed isolation flags
         executed_targets = [str(t).replace("\\", "/") for t in (test_exec.get("test_targets") or [])]
-        frozen_verified = all(ft in executed_targets for ft in frozen_test_files)
+        required_independent_tests = list(dict.fromkeys(frozen_test_files + trusted_reg_tests))
+        frozen_verified = bool(required_independent_tests) and all(ft in executed_targets for ft in required_independent_tests)
         real_appcontainer = (
             str(test_exec.get("isolation_mode") or "") == "WINDOWS_APPCONTAINER"
             and bool(test_exec.get("appcontainer_profile"))
@@ -1650,6 +1913,7 @@ class GenuineAIExecutor:
         overall_ok = bool(
             staging_res.status in {"STAGED_SANDBOX_TESTS_PASSED", "ISOLATED_TESTS_PASSED"}
             and bool(staging_res.trusted_source_untouched) is True
+            and artifact_eval["passed"] is True
             and real_appcontainer
             and real_test_pass
             and frozen_verified
@@ -1667,7 +1931,9 @@ class GenuineAIExecutor:
             "acl_revoked": bool(test_exec.get("acl_revoked")),
             "real_sandbox_verified": bool(real_appcontainer),
             "frozen_acceptance_verified": bool(frozen_verified),
+            "artifact_evaluation": artifact_eval,
             "frozen_test_files": frozen_test_files,
+            "trusted_regression_tests": trusted_reg_tests,
             "test_targets": executed_targets,
             "trusted_source_untouched": bool(staging_res.trusted_source_untouched),
             "stdout": str(test_exec.get("output_excerpt", ""))[:1000],
