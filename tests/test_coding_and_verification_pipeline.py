@@ -185,3 +185,34 @@ def test_bounded_correction_requires_separate_auth_respects_holds_and_recovers(t
             repair_diffs=repair_diffs,
             correction_auth=valid_corr_auth,
         )
+
+
+def test_corrupted_quota_ledger_and_reservations_fail_closed_preserving_files(tmp_path: Path) -> None:
+    ws = _seed_ws(tmp_path)
+    ex = GenuineAIExecutor(workspace_root=ws, mock_provider=False, max_spend_usd=0.0)
+
+    # 1. Corrupted pilot_budget_reservations.json fails closed and is NOT overwritten
+    res_file = ws / "data" / "github_inbox" / "pilot_budget_reservations.json"
+    res_file.parent.mkdir(parents=True, exist_ok=True)
+    corrupt_bytes = "{corrupt-json-preserve-me"
+    res_file.write_text(corrupt_bytes, encoding="utf-8")
+
+    guard = ex._check_campaign_guardrails("MILO-FIX-001")
+    assert guard is not None and guard[0] == "HALTED_QUOTA_LEDGER_CORRUPTED"
+    with pytest.raises(ModelQuotaExhaustedError, match="HALTED_QUOTA_LEDGER_CORRUPTED"):
+        ex._reserve_live_call_quota(
+            reservation_key="K1",
+            goal_key="companion_reliability",
+            reserved_tokens=15000,
+            provider="antigravity",
+            model="gemini-4-hydrogen-medium",
+        )
+    assert res_file.read_text(encoding="utf-8") == corrupt_bytes
+
+    # 2. Corrupted council_usage_ledger.jsonl fails closed
+    res_file.write_text("{}", encoding="utf-8")
+    ledger_file = ws / "data" / "council_usage_ledger.jsonl"
+    ledger_file.write_text("{not-valid-jsonl\n", encoding="utf-8")
+    guard2 = ex._check_campaign_guardrails("MILO-FIX-001")
+    assert guard2 is not None and guard2[0] == "HALTED_QUOTA_LEDGER_CORRUPTED"
+

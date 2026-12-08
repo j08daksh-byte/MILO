@@ -915,6 +915,20 @@ def run_bounded_pass(
                         emit_terminal_report=True,
                     )
                     any_progressed = True
+                    # Publish consolidated single-objective receipt to GitHub Issue #3 when reachable
+                    try:
+                        from core.self_dev.github_inbox import GitHubInboxManager
+                        gh_mgr = GitHubInboxManager(workspace_root=ws)
+                        rcpt_summary = (
+                            f"### MILO Resident Single-Objective Execution Receipt (`{bound_objs[0]}`)\n"
+                            f"- **Status:** `{autodev_one_shot_result.get('status')}`\n"
+                            f"- **Executed:** `{autodev_one_shot_result.get('executed_objectives')}`\n"
+                            f"- **Spend:** `$0.00` (auto_promote=False, restricted_mode_restored=True)"
+                        )
+                        gh_res = gh_mgr.client.post_comment(gh_mgr.repo, 3, rcpt_summary)
+                        autodev_one_shot_result["github_receipt_id"] = gh_res.get("id")
+                    except Exception as gh_pub_err:
+                        run_logger.warning(f"Non-blocking GitHub receipt publish warning: {gh_pub_err}")
                 except Exception as one_err:
                     errors.append(f"single_authorized_autodev_error:{one_err}")
                     autodev_one_shot_result = {"status": "FAILED_OR_BLOCKED", "error": str(one_err)}

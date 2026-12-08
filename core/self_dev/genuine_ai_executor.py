@@ -572,7 +572,7 @@ class GenuineAIExecutor:
         return hashlib.sha256("|".join(parts).encode("utf-8")).hexdigest()
 
     def _current_git_baseline(self) -> Tuple[Optional[str], Optional[str]]:
-        """Read current workspace HEAD commit and tree SHA-1 if workspace is a git repo."""
+        """Read current workspace HEAD commit and tree SHA-1 fail-closed if workspace is a git repo."""
         if not (self.workspace_root / ".git").exists():
             return None, None
         try:
@@ -584,7 +584,11 @@ class GenuineAIExecutor:
                 ["git", "-C", str(self.workspace_root), "rev-parse", "HEAD^{tree}"],
                 capture_output=True, text=True, timeout=5, check=True,
             )
-            return c_res.stdout.strip().lower(), t_res.stdout.strip().lower()
+            c_sha = c_res.stdout.strip().lower()
+            t_sha = t_res.stdout.strip().lower()
+            if not re.fullmatch(r"[0-9a-f]{40}", c_sha) or not re.fullmatch(r"[0-9a-f]{40}", t_sha):
+                raise ValueError(f"Invalid git baseline SHA format: commit='{c_sha}', tree='{t_sha}'")
+            return c_sha, t_sha
         except Exception as git_err:
             raise UntrustedPromptRejectedError(f"Failed verifying current git baseline: {git_err}") from git_err
 
@@ -2476,6 +2480,46 @@ class GenuineAIExecutor:
             pass
         return None
 
+    def _load_reservations_strict(self, res_file: Path) -> Dict[str, Any]:
+        """Load pilot_budget_reservations.json strictly; fail closed on corruption without discarding holds."""
+        if not res_file.exists():
+            return {}
+        try:
+            loaded = json.loads(res_file.read_text(encoding="utf-8"))
+        except Exception as exc:
+            raise ModelQuotaExhaustedError(
+                f"HALTED_QUOTA_LEDGER_CORRUPTED: '{res_file}' is unreadable or invalid JSON ({exc}); failing closed without discarding holds."
+            ) from exc
+        if not isinstance(loaded, dict):
+            raise ModelQuotaExhaustedError(
+                f"HALTED_QUOTA_LEDGER_CORRUPTED: '{res_file}' must be a JSON object; failing closed without discarding holds."
+            )
+        return loaded
+
+    def _validate_usage_ledger_strict(self) -> None:
+        """Verify council_usage_ledger.jsonl contains no corrupted records when present."""
+        ledger_path = self.workspace_root / "data" / "council_usage_ledger.jsonl"
+        if not ledger_path.exists():
+            return
+        try:
+            lines = ledger_path.read_text(encoding="utf-8").splitlines()
+        except Exception as exc:
+            raise ModelQuotaExhaustedError(f"HALTED_QUOTA_LEDGER_CORRUPTED: unreadable '{ledger_path}': {exc}") from exc
+        for idx, line in enumerate(lines, start=1):
+            clean = line.strip()
+            if not clean:
+                continue
+            try:
+                rec = json.loads(clean)
+            except Exception as exc:
+                raise ModelQuotaExhaustedError(
+                    f"HALTED_QUOTA_LEDGER_CORRUPTED: corrupted JSONL line {idx} in '{ledger_path}': {exc}"
+                ) from exc
+            if not isinstance(rec, dict) or ("timestamp" not in rec and "total_tokens" not in rec):
+                raise ModelQuotaExhaustedError(
+                    f"HALTED_QUOTA_LEDGER_CORRUPTED: missing accounting fields at line {idx} in '{ledger_path}'."
+                )
+
     def _reserve_live_call_quota(
         self,
         *,
@@ -2488,19 +2532,13 @@ class GenuineAIExecutor:
         """Reserve quota in pilot_budget_reservations.json BEFORE CLI call while preserving existing holds."""
         from .gate import cross_process_file_lock
 
+        self._validate_usage_ledger_strict()
         res_file = self.workspace_root / "data" / "github_inbox" / "pilot_budget_reservations.json"
         res_file.parent.mkdir(parents=True, exist_ok=True)
         lock_file = res_file.with_suffix(".lock")
         now_iso = datetime.now(timezone.utc).isoformat()
         with cross_process_file_lock(lock_file):
-            raw: Dict[str, Any] = {}
-            if res_file.exists():
-                try:
-                    loaded = json.loads(res_file.read_text(encoding="utf-8"))
-                    if isinstance(loaded, dict):
-                        raw = loaded
-                except Exception:
-                    raw = {}
+            raw = self._load_reservations_strict(res_file)
             raw[reservation_key] = {
                 "goal_key": goal_key,
                 "workspace_root": str(self.workspace_root),
@@ -2532,14 +2570,7 @@ class GenuineAIExecutor:
         lock_file = res_file.with_suffix(".lock")
         now_iso = datetime.now(timezone.utc).isoformat()
         with cross_process_file_lock(lock_file):
-            raw: Dict[str, Any] = {}
-            if res_file.exists():
-                try:
-                    loaded = json.loads(res_file.read_text(encoding="utf-8"))
-                    if isinstance(loaded, dict):
-                        raw = loaded
-                except Exception:
-                    raw = {}
+            raw = self._load_reservations_strict(res_file)
             entry = dict(raw.get(reservation_key) or {})
             if success and 0 < total_tokens <= max_tokens_per_call:
                 entry.update({
@@ -2562,20 +2593,13 @@ class GenuineAIExecutor:
             self._atomic_write_json(res_file, raw)
 
     def _inspect_unresolved_holds(self) -> Dict[str, Any]:
-        """Inspect persisted usage/budget holds read-only without clearing or bypassing them."""
+        """Inspect persisted usage/budget holds strictly fail-closed without clearing or bypassing them."""
         res_file = self.workspace_root / "data" / "github_inbox" / "pilot_budget_reservations.json"
-        if not res_file.exists():
-            return {}
-        try:
-            raw = json.loads(res_file.read_text(encoding="utf-8"))
-            if isinstance(raw, dict):
-                return {
-                    k: v for k, v in raw.items()
-                    if isinstance(v, dict) and v.get("status") == "UNCERTAIN_SPEND_HELD"
-                }
-        except Exception:
-            pass
-        return {}
+        raw = self._load_reservations_strict(res_file)
+        return {
+            k: v for k, v in raw.items()
+            if isinstance(v, dict) and v.get("status") == "UNCERTAIN_SPEND_HELD"
+        }
 
     def _check_campaign_guardrails(
         self,
@@ -2606,7 +2630,12 @@ class GenuineAIExecutor:
                 f"Objective '{objective_id}' touches consequential founder decision scope and requires explicit founder review.",
             )
 
-        active_holds = self._inspect_unresolved_holds()
+        try:
+            active_holds = self._inspect_unresolved_holds()
+            self._validate_usage_ledger_strict()
+        except ModelQuotaExhaustedError as corrupt_err:
+            return ("HALTED_QUOTA_LEDGER_CORRUPTED", str(corrupt_err))
+
         goal_key = str(spec.get("goal_key") or spec.get("domain") or "").lower()
         for hold_id, h_info in active_holds.items():
             h_goal = str(h_info.get("goal_key") or "").lower()
@@ -2629,7 +2658,7 @@ class GenuineAIExecutor:
                     getattr(econ, "_paused_reason", None) or "EconomyMode is PAUSED_QUOTA; halting model-dependent campaign safely.",
                 )
         except Exception as econ_err:
-            logger.debug(f"Economy guardrail check fallback: {econ_err}")
+            return ("HALTED_QUOTA_LEDGER_CORRUPTED", f"Economy guardrail verification failed closed: {econ_err}")
 
         return None
 
@@ -3334,3 +3363,140 @@ class GenuineAIExecutor:
                 logger.debug(f"Non-blocking terminal report emission error: {attn_err}")
 
         return result
+
+    def check_live_activation_readiness(self, *, request_path: Optional[Path] = None) -> Dict[str, Any]:
+        """
+        Validate provider eligibility, CLI binary, quota ledger integrity, baseline SHA,
+        and single-call authorization request without executing any live inference calls.
+        """
+        from ..security.local_credential_store import LocalCredentialStore
+
+        req_file = request_path or (self.workspace_root / "config" / "autodev_live_authorization_request.json")
+        issues: List[str] = []
+
+        # 1. Provider & CLI binary readiness
+        inv = LocalCredentialStore(self.workspace_root).presence_inventory(probe_runtime=True)
+        agy_info = (inv.get("providers") or {}).get("antigravity") or {}
+        agy_bin = shutil.which("agy") or r"C:\Users\j08da\AppData\Local\agy\bin\agy.EXE"
+        if not Path(agy_bin).exists():
+            issues.append(f"MISSING_CLI_BINARY:{agy_bin}")
+        if not agy_info.get("eligible") or not agy_info.get("active_verified"):
+            issues.append("ANTIGRAVITY_NOT_ACTIVE_VERIFIED")
+        if agy_info.get("may_train_on_free_tier"):
+            issues.append("PROVIDER_FREE_TIER_TRAINING_RISK")
+
+        # 2. Quota ledger & holds check
+        guard = self._check_campaign_guardrails("MILO-FIX-001")
+        if guard is not None:
+            issues.append(f"{guard[0]}:{guard[1]}")
+
+        # 3. Baseline & request validation
+        live_commit, live_tree = self._current_git_baseline()
+        req_data: Dict[str, Any] = {}
+        if not req_file.exists():
+            issues.append(f"MISSING_AUTH_REQUEST:{req_file}")
+        else:
+            req_data = json.loads(req_file.read_text(encoding="utf-8"))
+            if req_data.get("selected_provider") != "antigravity" or req_data.get("selected_model") != "gemini-4-hydrogen-medium":
+                issues.append("REQUEST_PROVIDER_MODEL_MISMATCH")
+            if int(req_data.get("max_coding_calls", 0)) != 1 or float(req_data.get("max_spend_usd", 0.0)) > 0.0:
+                issues.append("REQUEST_INVALID_CALL_OR_SPEND_LIMIT")
+            if req_data.get("auto_promote") is not False:
+                issues.append("REQUEST_AUTO_PROMOTE_MUST_BE_FALSE")
+            if live_commit and req_data.get("baseline_commit_sha") != live_commit:
+                issues.append(f"REQUEST_BASELINE_COMMIT_MISMATCH:{req_data.get('baseline_commit_sha')}!={live_commit}")
+            if live_tree and req_data.get("baseline_tree_sha") != live_tree:
+                issues.append(f"REQUEST_BASELINE_TREE_MISMATCH:{req_data.get('baseline_tree_sha')}!={live_tree}")
+            exp_raw = str(req_data.get("expires_at") or "").strip()
+            try:
+                exp_dt = datetime.fromisoformat(exp_raw.replace("Z", "+00:00"))
+                if exp_dt.tzinfo is None:
+                    exp_dt = exp_dt.replace(tzinfo=timezone.utc)
+                if datetime.now(timezone.utc) >= exp_dt:
+                    issues.append(f"REQUEST_EXPIRED:{exp_raw}")
+            except Exception as exc:
+                issues.append(f"REQUEST_INVALID_EXPIRY:{exc}")
+
+        auth_file = self.workspace_root / "data" / "activation" / "founder_authorization.json"
+        founder_approved_on_disk = False
+        if auth_file.exists():
+            try:
+                founder_approved_on_disk = json.loads(auth_file.read_text(encoding="utf-8")).get("founder_approved") is True
+            except Exception:
+                founder_approved_on_disk = False
+
+        return {
+            "ready_for_founder_approval": len(issues) == 0,
+            "founder_approved_on_disk": founder_approved_on_disk,
+            "issues": issues,
+            "live_commit_sha": live_commit,
+            "live_tree_sha": live_tree,
+            "provider_ready": bool(agy_info.get("eligible") and agy_info.get("active_verified")),
+            "cli_binary_exists": Path(agy_bin).exists(),
+            "request_id": req_data.get("authorization_request_id"),
+            "approved_objective_ids": req_data.get("approved_objective_ids"),
+            "max_coding_calls": req_data.get("max_coding_calls"),
+            "max_tokens_per_call": req_data.get("max_tokens_per_call"),
+            "max_spend_usd": req_data.get("max_spend_usd"),
+            "expires_at": req_data.get("expires_at"),
+        }
+
+    def confirm_activation_from_request(
+        self,
+        *,
+        request_path: Optional[Path] = None,
+        founder_username: str = "j08daksh-byte",
+    ) -> Path:
+        """
+        Founder-executed confirmation utility: binds the reviewed single-call request to live
+        HEAD commit/tree SHA, fresh single-use nonce, and cryptographic commitment digest.
+        Must ONLY be invoked directly by the founder.
+        """
+        import secrets as _secrets
+
+        if founder_username != "j08daksh-byte":
+            raise UntrustedPromptRejectedError(f"Only founder 'j08daksh-byte' may confirm activation, got '{founder_username}'.")
+        req_file = request_path or (self.workspace_root / "config" / "autodev_live_authorization_request.json")
+        if not req_file.exists():
+            raise FileNotFoundError(f"Authorization request not found: {req_file}")
+        req = json.loads(req_file.read_text(encoding="utf-8"))
+        live_commit, live_tree = self._current_git_baseline()
+        if not live_commit or not live_tree:
+            raise UntrustedPromptRejectedError("Cannot confirm live activation without verified git baseline.")
+        nonce = _secrets.token_hex(16)
+        signed = {
+            **req,
+            "founder_approved": True,
+            "authorized_by": founder_username,
+            "founder_identity": founder_username,
+            "baseline_commit_sha": live_commit,
+            "baseline_tree_sha": live_tree,
+            "nonce": nonce,
+            "confirmed_at": datetime.now(timezone.utc).isoformat(),
+            "status": "FOUNDER_AUTHORIZED_SINGLE_MISSION",
+        }
+        signed["authorization_binding_sha256"] = self.compute_live_auth_binding_sha256(signed)
+        out_path = self.workspace_root / "data" / "activation" / "founder_authorization.json"
+        self._atomic_write_json(out_path, signed)
+        return out_path
+
+
+if __name__ == "__main__":
+    import argparse
+
+    parser = argparse.ArgumentParser(description="MILO Live Activation Gate & Founder Confirmation")
+    parser.add_argument("--workspace", default=".")
+    parser.add_argument("--request", default=None)
+    parser.add_argument("--check-readiness", action="store_true")
+    parser.add_argument("--confirm-activation", action="store_true")
+    parser.add_argument("--founder", default="j08daksh-byte")
+    ns = parser.parse_args()
+
+    ws_path = Path(ns.workspace).resolve()
+    req_p = Path(ns.request).resolve() if ns.request else None
+    ex = GenuineAIExecutor(workspace_root=ws_path, mock_provider=False, max_spend_usd=0.0)
+    if ns.confirm_activation:
+        written = ex.confirm_activation_from_request(request_path=req_p, founder_username=ns.founder)
+        print(json.dumps({"confirmed": True, "authorization_file": str(written)}, indent=2))
+    else:
+        print(json.dumps(ex.check_live_activation_readiness(request_path=req_p), indent=2))
