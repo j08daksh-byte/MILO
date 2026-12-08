@@ -1,52 +1,55 @@
 {
-  "authorization_request_id": "AUTODEV-LIVE-ACTIVATE-20261208-01",
+  "authorization_request_id": "AUTODEV-LIVE-ACTIVATE-20261208-02",
   "status": "AWAITING_EXPLICIT_FOUNDER_AUTHORIZATION",
   "founder_approved": false,
   "authorized_by": "j08daksh-byte",
+  "founder_identity": "j08daksh-byte",
   "repository": "j08daksh-byte/MILO",
   "authorized_workspace_root": "E:\\MILO\\dev_workspaces\\_tmp_unified_dev",
-  "baseline_commit_sha": "f0d4b9fbf60a03b03852113c3eda53cee9d2e266",
-  "baseline_tree_sha": "e77744c64767ba81135efb192118087c54167fba",
+  "baseline_commit_sha": "1fbe9dd2215702d9a529dbfe8e5e5ebf6d226c3e",
+  "baseline_tree_sha": "67140e7011c689236e60a69aa257b81ccb58c526",
   "candidate_id": "RC_MILO_AUTODEV_ACTIVATION_20261208",
   "campaign_id": "MILO-AUTODEV-PRODUCT-DEFECTS-01",
   "permitted_action": "CAMPAIGN_ACTIVATION",
   "approved_objective_ids": [
     "MILO-FIX-001"
   ],
-  "queued_roadmap_after_review": [
-    "MILO-FIX-001",
-    "MILO-FIX-002",
-    "MILO-FIX-003"
+  "permitted_files": [
+    "core/assistant/reminder_manager.py",
+    "core/control_room/chat_service.py",
+    "tests/test_milo_fix_001_reminders.py"
   ],
-  "scoped_objective": {
-    "objective_id": "MILO-FIX-001",
-    "goal_key": "reminder_hygiene_and_schedule",
-    "title": "Correct duplicate reminder presentation, synthetic record contamination and past-time scheduling",
-    "target_files": [
-      "core/assistant/reminder_manager.py",
-      "core/control_room/chat_service.py"
-    ],
-    "test_files": [
-      "tests/test_milo_fix_001_reminders.py"
-    ],
-    "patch_mode": "isolated_candidate"
-  },
-  "provider_policy": {
-    "selected_provider": "antigravity",
-    "selected_model": "gemini-4-hydrogen-medium",
-    "execution_policy": "DOCUMENTATION_ONLY",
-    "max_coding_calls": 1,
-    "max_tokens_per_call": 15000,
-    "max_spend_usd": 0.0,
-    "groq_allowed": false,
-    "codex_allowed": false,
-    "paid_fallback_allowed": false
-  },
+  "required_target_files": [
+    "core/assistant/reminder_manager.py",
+    "core/control_room/chat_service.py"
+  ],
+  "frozen_acceptance_tests": [
+    "tests/test_frozen_milo_fix_001.py"
+  ],
+  "selected_provider": "antigravity",
+  "selected_model": "gemini-4-hydrogen-medium",
+  "execution_policy": "DOCUMENTATION_ONLY",
+  "max_coding_calls": 1,
+  "disable_retries": true,
+  "disable_fallback": true,
+  "max_tokens_per_call": 15000,
+  "max_spend_usd": 0.0,
+  "auto_promote": false,
+  "production_access": "none",
+  "single_use_nonce_required": true,
+  "nonce": "<GENERATE_MIN_32_HEX_NONCE_AT_SIGNING>",
+  "expires_at": "<ISO8601_UTC_TTL_AT_SIGNING>",
+  "authorization_binding_sha256": "<COMPUTED_VIA_GenuineAIExecutor.compute_live_auth_binding_sha256>",
+  "target_activation_file": "data/activation/founder_authorization.json",
+  "supervisor_launch_mode": "python scripts/run_milo_supervised_worker.py --workspace E:\\MILO\\dev_workspaces\\_tmp_unified_dev --resident --poll-interval 10 --below-normal --execute-one-authorized",
+  "supervisor_post_execution_mode": "RESTRICTED_INBOX_ONLY",
   "safety_invariants": {
-    "auto_promote": false,
-    "production_access": "none",
-    "require_cryptographic_founder_auth": true,
+    "reject_caller_scope_expansion": true,
+    "reject_unverified_auth_dicts": true,
     "reject_static_keywords": true,
+    "reserve_quota_before_cli": true,
+    "reconcile_or_hold_uncertain_spend": true,
+    "require_real_appcontainer_evidence": true,
     "preserved_holds": [
       "UDEV3-TASK-1B-CHAT-INTEGRATED-DIGEST"
     ]
