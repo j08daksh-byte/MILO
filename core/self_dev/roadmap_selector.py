@@ -180,6 +180,155 @@ class RoadmapSelector:
 
         return cycles
 
+    @staticmethod
+    def _extract_objective_field(obj: RoadmapObjective, raw_item: Any, field_name: str, default: Any = None) -> Any:
+        if isinstance(raw_item, Mapping) and field_name in raw_item:
+            return raw_item[field_name]
+        if field_name in obj.metadata:
+            return obj.metadata[field_name]
+        return default
+
+    def prioritize_authorized_objectives(
+        self,
+        allowlist: Iterable[ObjectiveInput],
+        journal: Any,
+        approved_scope: Any,
+        *,
+        verified_learnings: Optional[Sequence[Any]] = None,
+        require_complete_spec: bool = True,
+    ) -> Dict[str, Any]:
+        """
+        Identify, validate, deduplicate, and prioritize eligible improvement objectives:
+        - Rejects circular dependencies, duplicate objectives, unnecessary refactoring, and speculative expansion
+        - Preserves architecture/governance locks (IMMUTABLE_GOVERNANCE_FILES / core/security/)
+        - Requires acceptance_criteria, affected_scope, resource_estimate, and expected_measurable_benefit
+        - Scores product defects, founder time saved, reliability, intelligence, practical usefulness, and verified learnings
+        """
+        from .founder_auth import GovernanceModificationBlockedError, validate_objective_governance_boundary
+
+        raw_list = list(allowlist)
+        cycles = self.detect_cycles(raw_list)
+        if cycles:
+            raise RoadmapSelectorError(f"Circular dependency detected among candidate objectives: {cycles}")
+
+        ineligibility = self.explain_ineligibility(raw_list, journal, approved_scope)
+        rejected: Dict[str, List[str]] = {}
+        seen_signatures: Set[Tuple[str, Tuple[str, ...]]] = set()
+        seen_ids: Set[str] = set()
+        eligible_scored: List[Dict[str, Any]] = []
+
+        learning_success_tokens: Set[str] = set()
+        learning_failure_sigs: Set[str] = set()
+        for lr in (verified_learnings or []):
+            outcome = str(getattr(lr, "outcome", "") or "").upper()
+            obj_tok = str(getattr(lr, "objective_id", "") or "").lower()
+            if outcome == "SUCCESS" and getattr(lr, "verified", False):
+                if obj_tok:
+                    learning_success_tokens.add(obj_tok)
+                for pat in (getattr(lr, "successful_patterns", None) or []):
+                    learning_success_tokens.update(str(pat).lower().split()[:5])
+            elif outcome in ("FAILURE", "CONTRADICTION") and getattr(lr, "error_signature", None):
+                learning_failure_sigs.add(str(lr.error_signature).lower())
+
+        for raw_item in raw_list:
+            obj = self._normalize_objective(raw_item)
+            oid = obj.objective_id
+            reasons = list(ineligibility.get(oid, []))
+
+            # 1. Duplicate objective detection (by ID or normalized title + scope)
+            title = str(self._extract_objective_field(obj, raw_item, "title", oid) or oid).strip()
+            affected_scope = list(
+                self._extract_objective_field(obj, raw_item, "affected_scope", None)
+                or self._extract_objective_field(obj, raw_item, "target_files", [])
+                or []
+            )
+            norm_scope = tuple(sorted(str(p).replace("\\", "/").strip().lower() for p in affected_scope))
+            sig = (" ".join(title.lower().split()), norm_scope)
+            if oid in seen_ids or (norm_scope and sig in seen_signatures):
+                reasons.append("duplicate_objective")
+            seen_ids.add(oid)
+            if norm_scope:
+                seen_signatures.add(sig)
+
+            # 2. Architecture lock & governance boundary preservation
+            if affected_scope:
+                try:
+                    validate_objective_governance_boundary(affected_scope)
+                except GovernanceModificationBlockedError:
+                    reasons.append("governance_boundary_locked")
+
+            # 3. Anti-speculative / anti-unnecessary-refactoring guard
+            is_speculative = bool(self._extract_objective_field(obj, raw_item, "speculative", False))
+            is_unnecessary_refactor = bool(
+                self._extract_objective_field(obj, raw_item, "unnecessary_refactoring", False)
+            )
+            if is_speculative or is_unnecessary_refactor:
+                reasons.append("speculative_or_unnecessary_refactor")
+
+            # 4. Complete objective specification enforcement
+            acceptance_criteria = list(self._extract_objective_field(obj, raw_item, "acceptance_criteria", []) or [])
+            resource_estimate = self._extract_objective_field(obj, raw_item, "resource_estimate", None)
+            expected_benefit = str(
+                self._extract_objective_field(obj, raw_item, "expected_measurable_benefit", "") or ""
+            ).strip()
+            if require_complete_spec:
+                has_res = (
+                    isinstance(resource_estimate, Mapping)
+                    and "max_calls" in resource_estimate
+                    and "estimated_tokens" in resource_estimate
+                    and float(resource_estimate.get("max_spend_usd", 0.0)) <= 0.0
+                )
+                if not acceptance_criteria or not affected_scope or not has_res or not expected_benefit:
+                    reasons.append("incomplete_objective_specification")
+
+            if reasons:
+                rejected[oid] = list(dict.fromkeys(reasons))
+                continue
+
+            # 5. Value-driven scoring
+            is_defect = bool(self._extract_objective_field(obj, raw_item, "is_product_defect", False))
+            time_saved = float(self._extract_objective_field(obj, raw_item, "founder_time_saved_score", 0.0) or 0.0)
+            reliability = float(self._extract_objective_field(obj, raw_item, "reliability_impact", 0.0) or 0.0)
+            intelligence = float(self._extract_objective_field(obj, raw_item, "intelligence_impact", 0.0) or 0.0)
+            usefulness = float(self._extract_objective_field(obj, raw_item, "practical_usefulness", 0.0) or 0.0)
+
+            learning_adj = 0.0
+            lower_blob = f"{oid} {title}".lower()
+            if any(tok in lower_blob for tok in learning_success_tokens):
+                learning_adj += 5.0
+            if any(fsig in lower_blob for fsig in learning_failure_sigs):
+                learning_adj -= 15.0
+
+            priority_score = (
+                (40.0 if is_defect else 0.0)
+                + min(25.0, max(0.0, time_saved))
+                + min(20.0, max(0.0, reliability))
+                + min(15.0, max(0.0, intelligence))
+                + min(15.0, max(0.0, usefulness))
+                + (5.0 * obj.priority)
+                + learning_adj
+                - (0.1 * obj.quota_cost)
+            )
+            eligible_scored.append({
+                "objective_id": oid,
+                "title": title,
+                "priority_score": round(priority_score, 3),
+                "is_product_defect": is_defect,
+                "affected_scope": list(affected_scope),
+                "acceptance_criteria": acceptance_criteria,
+                "resource_estimate": dict(resource_estimate) if isinstance(resource_estimate, Mapping) else {},
+                "expected_measurable_benefit": expected_benefit,
+                "dependencies": list(obj.dependencies),
+            })
+
+        eligible_scored.sort(key=lambda item: (-item["priority_score"], item["objective_id"]))
+        return {
+            "selected_objective": eligible_scored[0] if eligible_scored else None,
+            "ranked_candidates": eligible_scored,
+            "rejected": rejected,
+            "cycles": cycles,
+        }
+
     def _prepare_candidates(self, allowlist: Iterable[ObjectiveInput]) -> List[RoadmapObjective]:
         candidates = [self._normalize_objective(item) for item in allowlist]
         if self._sort_by_priority:

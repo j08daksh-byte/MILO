@@ -94,6 +94,7 @@ class MissionGoalItem:
     error: Optional[str] = None
     is_genuine_ai: bool = False
     execution_mode: str = "UNKNOWN"
+    objective_spec: Dict[str, Any] = field(default_factory=dict)
     created_at: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
     started_at: Optional[str] = None
     completed_at: Optional[str] = None
@@ -151,6 +152,7 @@ class MissionQueueManager:
         force_fresh: bool = False,
         issue_number: Optional[int] = None,
         goal_id: Optional[str] = None,
+        objective_spec: Optional[Dict[str, Any]] = None,
     ) -> MissionGoalItem:
         clean_key = goal_key.lower().strip()
         if clean_key not in ALLOWED_DEV_GOAL_TEMPLATES:
@@ -160,9 +162,18 @@ class MissionQueueManager:
         items = self.load_queue()
         gid = goal_id or f"MQ-GOAL-{len(items) + 1:02d}-{clean_key[:12]}"
 
-        # Prevent duplicate enqueue of exact same active goal_id
+        # Prevent duplicate enqueue of exact same active goal_id or active/completed normalized title
+        norm_title = " ".join((title or template.title).lower().split())
         for it in items:
             if it.goal_id == gid and it.status in (MissionGoalStatus.PENDING, MissionGoalStatus.READY, MissionGoalStatus.RUNNING):
+                return it
+            if " ".join(it.title.lower().split()) == norm_title and it.status in (
+                MissionGoalStatus.PENDING,
+                MissionGoalStatus.READY,
+                MissionGoalStatus.RUNNING,
+                MissionGoalStatus.STAGED,
+                MissionGoalStatus.COMPLETED,
+            ):
                 return it
 
         item = MissionGoalItem(
@@ -172,6 +183,7 @@ class MissionQueueManager:
             status=MissionGoalStatus.PENDING,
             force_fresh=force_fresh,
             issue_number=issue_number,
+            objective_spec=dict(objective_spec or {}),
         )
         items.append(item)
         self.save_queue(items)
@@ -185,17 +197,40 @@ class MissionQueueManager:
         journal: Any,
         approved_objective_ids: Optional[Sequence[str]] = None,
         issue_number: Optional[int] = None,
+        require_complete_spec: bool = False,
     ) -> Optional[MissionGoalItem]:
-        """Use RoadmapSelector to automatically enqueue the next eligible authorized improvement."""
+        """Use RoadmapSelector + verified learnings to prioritize, decompose, and enqueue the next eligible objective."""
+        from ..intelligence.learning_store import ExecutionLearningStore
         from .roadmap_selector import RoadmapSelector
 
-        selector = RoadmapSelector()
-        next_id = selector.select_next_eligible(candidate_objectives, journal, approved_objective_ids)
-        if not next_id or next_id not in goal_key_map:
+        learnings = []
+        try:
+            learnings = ExecutionLearningStore(self.ws).query_verified_learnings(limit=10)
+        except Exception:
+            learnings = []
+
+        selector = RoadmapSelector(sort_by_priority=True)
+        plan = selector.prioritize_authorized_objectives(
+            candidate_objectives,
+            journal,
+            approved_objective_ids,
+            verified_learnings=learnings,
+            require_complete_spec=require_complete_spec,
+        )
+        selected = plan.get("selected_objective")
+        if not selected:
             return None
+        next_id = selected["objective_id"]
+        if next_id not in goal_key_map:
+            return None
+
         items = self.load_queue()
+        norm_title = " ".join(str(selected.get("title") or next_id).lower().split())
         for existing in items:
-            if existing.goal_id == f"MQ-{next_id}" and existing.status in (
+            if (
+                existing.goal_id == f"MQ-{next_id}"
+                or " ".join(existing.title.lower().split()) == norm_title
+            ) and existing.status in (
                 MissionGoalStatus.PENDING,
                 MissionGoalStatus.READY,
                 MissionGoalStatus.RUNNING,
@@ -203,12 +238,22 @@ class MissionQueueManager:
                 MissionGoalStatus.COMPLETED,
             ):
                 return None
-        spec_match = next((c for c in candidate_objectives if c.get("objective_id") == next_id), {})
+
         return self.enqueue_goal(
             goal_key=goal_key_map[next_id],
-            title=str(spec_match.get("title") or next_id),
+            title=str(selected.get("title") or next_id),
             issue_number=issue_number,
             goal_id=f"MQ-{next_id}",
+            objective_spec={
+                "objective_id": next_id,
+                "priority_score": selected.get("priority_score"),
+                "affected_scope": selected.get("affected_scope") or [],
+                "acceptance_criteria": selected.get("acceptance_criteria") or [],
+                "resource_estimate": selected.get("resource_estimate") or {},
+                "expected_measurable_benefit": selected.get("expected_measurable_benefit") or "",
+                "dependencies": selected.get("dependencies") or [],
+                "verified_learnings_consulted": len(learnings),
+            },
         )
 
     def get_next_runnable_goal(self) -> Optional[MissionGoalItem]:

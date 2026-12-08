@@ -1616,6 +1616,7 @@ class GenuineAIExecutor:
             dry_run_fixture=True,
             run_isolated_tests=True,
             test_targets=all_test_targets,
+            timeout_seconds=180.0,
             allow_new_files=True,
             allowed_targets=writable_allowed,
         )
