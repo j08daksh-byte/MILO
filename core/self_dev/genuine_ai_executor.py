@@ -299,7 +299,9 @@ ALLOWLISTED_OBJECTIVES: Dict[str, Dict[str, Any]] = {
         "title": "Correct duplicate reminder presentation, synthetic record contamination and past-time scheduling",
         "domain": "companion_reliability",
         "target_files": ["core/assistant/reminder_manager.py", "core/control_room/chat_service.py"],
+        "required_target_files": ["core/assistant/reminder_manager.py", "core/control_room/chat_service.py"],
         "test_files": ["tests/test_milo_fix_001_reminders.py"],
+        "frozen_test_files": ["tests/test_frozen_milo_fix_001.py"],
         "patch_mode": "isolated_candidate",
         "max_complexity": 2.5,
         "dependencies": [],
@@ -310,7 +312,9 @@ ALLOWLISTED_OBJECTIVES: Dict[str, Dict[str, Any]] = {
         "title": "Improve natural conversational intent recognition and grounded personal responses",
         "domain": "companion_intelligence",
         "target_files": ["core/control_room/chat_service.py"],
+        "required_target_files": ["core/control_room/chat_service.py"],
         "test_files": ["tests/test_milo_fix_002_intent_grounding.py"],
+        "frozen_test_files": ["tests/test_frozen_milo_fix_002.py"],
         "patch_mode": "isolated_candidate",
         "max_complexity": 2.5,
         "dependencies": ["MILO-FIX-001"],
@@ -321,7 +325,9 @@ ALLOWLISTED_OBJECTIVES: Dict[str, Dict[str, Any]] = {
         "title": "Eliminate unnecessary founder intervention in the existing development pipeline",
         "domain": "autonomous_pipeline_efficiency",
         "target_files": ["core/self_dev/goal_intake.py", "core/self_dev/mission_queue.py"],
+        "required_target_files": ["core/self_dev/goal_intake.py"],
         "test_files": ["tests/test_milo_fix_003_pipeline_intervention.py"],
+        "frozen_test_files": ["tests/test_frozen_milo_fix_003.py"],
         "patch_mode": "isolated_candidate",
         "max_complexity": 2.5,
         "dependencies": ["MILO-FIX-002"],
@@ -463,11 +469,16 @@ class GenuineAIExecutor:
         workspace_root: Path,
         mock_provider: bool = False,
         max_spend_usd: float = 0.0,
+        max_coding_calls: Optional[int] = None,
         custom_patch_provider: Optional[Callable[[str, Dict[str, Any], str], Tuple[Dict[str, str], ModelExecutionTelemetry]]] = None,
     ):
         self.workspace_root = Path(workspace_root).resolve()
         self.mock_provider = mock_provider
         self.max_spend_usd = max_spend_usd
+        self.max_coding_calls = max_coding_calls
+        self._coding_calls_made: int = 0
+        self._active_live_auth: Optional[Dict[str, Any]] = None
+        self._verified_session_nonce: Optional[str] = None
         self._custom_patch_provider = custom_patch_provider if mock_provider else None
         self.sandbox = ExecutorSandbox(self.workspace_root)
         # Strictly separate simulated pre-activation storage from genuine live execution storage
@@ -540,6 +551,192 @@ class GenuineAIExecutor:
             and entry.get("provider_mode") == "LIVE_ANTIGRAVITY_CLI"
         )
 
+    @staticmethod
+    def compute_live_auth_binding_sha256(auth_record: Dict[str, Any]) -> str:
+        """Compute canonical SHA-256 commitment binding founder, baseline, objective, files, provider, model, limit, expiry, and nonce."""
+        objs = ",".join(sorted(str(x).strip() for x in (auth_record.get("approved_objective_ids") or [])))
+        files = ",".join(sorted(str(x).replace("\\", "/").strip() for x in (auth_record.get("permitted_files") or [])))
+        parts = [
+            str(auth_record.get("founder_identity") or auth_record.get("authorized_by") or "").strip(),
+            str(auth_record.get("candidate_id") or "").strip(),
+            str(auth_record.get("baseline_commit_sha") or "").strip().lower(),
+            str(auth_record.get("baseline_tree_sha") or "").strip().lower(),
+            objs,
+            files,
+            str(auth_record.get("selected_provider") or "").strip(),
+            str(auth_record.get("selected_model") or "").strip(),
+            str(int(auth_record.get("max_coding_calls", 0))),
+            str(auth_record.get("expires_at") or "").strip(),
+            str(auth_record.get("nonce") or "").strip(),
+        ]
+        return hashlib.sha256("|".join(parts).encode("utf-8")).hexdigest()
+
+    def _current_git_baseline(self) -> Tuple[Optional[str], Optional[str]]:
+        """Read current workspace HEAD commit and tree SHA-1 if workspace is a git repo."""
+        if not (self.workspace_root / ".git").exists():
+            return None, None
+        try:
+            c_res = subprocess.run(
+                ["git", "-C", str(self.workspace_root), "rev-parse", "HEAD"],
+                capture_output=True, text=True, timeout=5, check=True,
+            )
+            t_res = subprocess.run(
+                ["git", "-C", str(self.workspace_root), "rev-parse", "HEAD^{tree}"],
+                capture_output=True, text=True, timeout=5, check=True,
+            )
+            return c_res.stdout.strip().lower(), t_res.stdout.strip().lower()
+        except Exception as git_err:
+            raise UntrustedPromptRejectedError(f"Failed verifying current git baseline: {git_err}") from git_err
+
+    def verify_and_consume_live_authorization(
+        self,
+        objective_id: str,
+        author: str,
+        *,
+        authorization_token: Optional[str] = None,
+        auth_context: Optional[Dict[str, Any]] = None,
+        caller_approved_objective_ids: Optional[List[str]] = None,
+    ) -> Dict[str, Any]:
+        """
+        Fail-closed cryptographic verification against on-disk data/activation/founder_authorization.json:
+        - Rejects static keywords and unverified caller-supplied auth dicts
+        - Binds baseline commit/tree SHA, objective, permitted files, provider, model, single-call limit, expiry, and single-use nonce
+        - Rejects caller-supplied scope expansion
+        - Atomically consumes single-use nonce before any model call
+        """
+        import hmac as _hmac
+        from .founder_auth import FounderAuthorizationValidator, ReplayAttackDetectedError
+
+        if authorization_token and str(authorization_token).strip().upper() in (
+            FOUNDER_AUTHORIZATION_KEYWORD,
+            "AUTHORIZED_BY_FOUNDER",
+        ):
+            raise UntrustedPromptRejectedError(
+                "Static authorization keyword rejected. Verified cryptographic local founder_authorization.json is mandatory."
+            )
+
+        auth_path = self.workspace_root / "data" / "activation" / "founder_authorization.json"
+        if not auth_path.exists():
+            raise UntrustedPromptRejectedError(
+                f"Live activation blocked: missing verified local authorization file '{auth_path}'."
+            )
+        try:
+            auth_rec = json.loads(auth_path.read_text(encoding="utf-8"))
+        except Exception as exc:
+            raise UntrustedPromptRejectedError(f"Malformed local founder_authorization.json: {exc}") from exc
+
+        if not isinstance(auth_rec, dict) or auth_rec.get("founder_approved") is not True:
+            raise UntrustedPromptRejectedError("Live activation blocked: founder_approved must be explicitly True.")
+        if auth_rec.get("founder_identity") != "j08daksh-byte" or auth_rec.get("authorized_by") != "j08daksh-byte":
+            raise UntrustedPromptRejectedError("Live activation blocked: founder identity mismatch.")
+        if float(auth_rec.get("max_spend_usd", 0.0)) > 0.0 or float(auth_rec.get("financial_expenditure_usd", 0.0)) > 0.0:
+            raise UntrustedPromptRejectedError("Live activation blocked: non-zero spend rejected under $0.00 invariant.")
+        if auth_rec.get("auto_promote") is not False or auth_rec.get("production_access") != "none":
+            raise UntrustedPromptRejectedError("Live activation blocked: auto_promote=False and production_access='none' required.")
+
+        # Expiry check
+        expires_raw = str(auth_rec.get("expires_at") or "").strip()
+        if not expires_raw:
+            raise UntrustedPromptRejectedError("Live activation blocked: missing expires_at timestamp.")
+        try:
+            exp_dt = datetime.fromisoformat(expires_raw.replace("Z", "+00:00"))
+            if exp_dt.tzinfo is None:
+                exp_dt = exp_dt.replace(tzinfo=timezone.utc)
+        except Exception as exc:
+            raise UntrustedPromptRejectedError(f"Live activation blocked: invalid expires_at '{expires_raw}': {exc}") from exc
+        if datetime.now(timezone.utc) >= exp_dt:
+            raise UntrustedPromptRejectedError(f"Live activation blocked: authorization expired at '{expires_raw}'.")
+
+        # Baseline commit & tree SHA binding
+        rec_commit = str(auth_rec.get("baseline_commit_sha") or "").strip().lower()
+        rec_tree = str(auth_rec.get("baseline_tree_sha") or "").strip().lower()
+        if len(rec_commit) < 40 or len(rec_tree) < 40:
+            raise UntrustedPromptRejectedError("Live activation blocked: missing baseline_commit_sha / baseline_tree_sha.")
+        live_commit, live_tree = self._current_git_baseline()
+        if live_commit is not None and (live_commit != rec_commit or live_tree != rec_tree):
+            raise UntrustedPromptRejectedError(
+                f"Live activation blocked: workspace baseline mismatch (expected {rec_commit[:12]}/{rec_tree[:12]}, got {live_commit[:12]}/{live_tree[:12]})."
+            )
+
+        # Objective binding & rejection of caller-supplied scope expansion
+        bound_objs = [str(x).strip() for x in (auth_rec.get("approved_objective_ids") or []) if str(x).strip()]
+        if not bound_objs or objective_id not in bound_objs:
+            raise UntrustedPromptRejectedError(
+                f"Live activation blocked: objective '{objective_id}' not in bound approved_objective_ids {bound_objs}."
+            )
+        if caller_approved_objective_ids is not None:
+            extra_objs = [x for x in caller_approved_objective_ids if x not in bound_objs]
+            if extra_objs:
+                raise UntrustedPromptRejectedError(
+                    f"Caller-supplied scope expansion rejected: {extra_objs} not in bound authorization {bound_objs}."
+                )
+
+        # Permitted files binding against allowlisted objective spec
+        spec = ALLOWLISTED_OBJECTIVES[objective_id]
+        expected_files = sorted(set(list(spec.get("target_files") or []) + list(spec.get("test_files") or [])))
+        bound_files = sorted(str(x).replace("\\", "/").strip() for x in (auth_rec.get("permitted_files") or []))
+        if not bound_files or set(bound_files) != set(expected_files):
+            raise UntrustedPromptRejectedError(
+                f"Live activation blocked: permitted_files {bound_files} does not match objective scope {expected_files}."
+            )
+
+        # Provider, model & single-call limit binding
+        sel_provider = str(auth_rec.get("selected_provider") or "").strip()
+        sel_model = str(auth_rec.get("selected_model") or "").strip()
+        max_calls = int(auth_rec.get("max_coding_calls", 0))
+        if sel_provider != "antigravity" or sel_model != "gemini-4-hydrogen-medium":
+            raise UntrustedPromptRejectedError(
+                f"Live activation blocked: unauthorized provider/model ({sel_provider}/{sel_model}); expected antigravity/gemini-4-hydrogen-medium."
+            )
+        if max_calls != 1:
+            raise UntrustedPromptRejectedError(
+                f"Live activation blocked: max_coding_calls={max_calls}; single-call limit (1) required."
+            )
+
+        # Cryptographic commitment binding digest
+        provided_binding = str(auth_rec.get("authorization_binding_sha256") or "").strip().lower()
+        expected_binding = self.compute_live_auth_binding_sha256(auth_rec)
+        if not provided_binding or not _hmac.compare_digest(provided_binding, expected_binding):
+            raise UntrustedPromptRejectedError(
+                "Live activation blocked: cryptographic authorization_binding_sha256 verification failed."
+            )
+
+        # Reject unverified caller-supplied auth_context dictionaries that mismatch disk authorization
+        nonce = str(auth_rec.get("nonce") or "").strip()
+        if len(nonce) < 16:
+            raise UntrustedPromptRejectedError("Live activation blocked: missing valid single-use nonce.")
+        if auth_context is not None:
+            if not isinstance(auth_context, dict):
+                raise UntrustedPromptRejectedError("Invalid auth_context type.")
+            ctx_nonce = str(auth_context.get("nonce") or "").strip()
+            ctx_binding = str(auth_context.get("authorization_binding_sha256") or "").strip().lower()
+            if ctx_nonce != nonce or ctx_binding != provided_binding:
+                raise UntrustedPromptRejectedError(
+                    "Unverified caller-supplied auth_context rejected: does not match verified on-disk founder_authorization.json."
+                )
+
+        # Atomic single-use nonce consumption
+        if self._verified_session_nonce != nonce:
+            validator = FounderAuthorizationValidator(workspace_root=self.workspace_root)
+            try:
+                validator.consume_nonce(
+                    nonce,
+                    metadata={
+                        "objective_id": objective_id,
+                        "author": author,
+                        "baseline_commit_sha": rec_commit,
+                        "selected_model": sel_model,
+                    },
+                )
+            except ReplayAttackDetectedError as rep_err:
+                raise UntrustedPromptRejectedError(str(rep_err)) from rep_err
+            self._verified_session_nonce = nonce
+
+        self._active_live_auth = auth_rec
+        if self.max_coding_calls is None:
+            self.max_coding_calls = max_calls
+        return auth_rec
+
     def validate_objective_authorization(
         self,
         objective_id: str,
@@ -550,8 +747,8 @@ class GenuineAIExecutor:
     ) -> Dict[str, Any]:
         """
         Validates that the objective is allowlisted, sender is authorized,
-        governance boundary is not violated, and in live mode a genuine
-        cryptographic authorization proof is present.
+        governance boundary is not violated, and in live mode verified on-disk
+        cryptographic authorization bound to baseline/objective/files/provider/model/expiry/nonce is present.
         """
         if author not in ("j08daksh-byte", "MILO-SUPERVISOR"):
             raise UntrustedPromptRejectedError(f"Unauthorized task author: '{author}'. Only allowlisted users permitted.")
@@ -566,19 +763,22 @@ class GenuineAIExecutor:
         from .founder_auth import validate_objective_governance_boundary
         validate_objective_governance_boundary(spec.get("target_files", []))
 
-        # Scoped campaign authorization: enforce explicit approved_objective_ids or auth_context bound scope
-        effective_scope = approved_objective_ids
-        if effective_scope is None and isinstance(auth_context, dict):
-            effective_scope = auth_context.get("approved_objective_ids")
-        if effective_scope is not None and objective_id not in effective_scope:
-            raise UntrustedPromptRejectedError(
-                f"Objective '{objective_id}' rejected: Not in campaign-scoped approved_objective_ids."
-            )
-
         if not self.mock_provider:
-            ok, reason = self.validate_cryptographic_auth_context(auth_context, authorization_token)
-            if not ok:
-                raise UntrustedPromptRejectedError(reason)
+            self.verify_and_consume_live_authorization(
+                objective_id,
+                author,
+                authorization_token=authorization_token,
+                auth_context=auth_context,
+                caller_approved_objective_ids=approved_objective_ids,
+            )
+        else:
+            effective_scope = approved_objective_ids
+            if effective_scope is None and isinstance(auth_context, dict):
+                effective_scope = auth_context.get("approved_objective_ids")
+            if effective_scope is not None and objective_id not in effective_scope:
+                raise UntrustedPromptRejectedError(
+                    f"Objective '{objective_id}' rejected: Not in campaign-scoped approved_objective_ids."
+                )
 
         return spec
 
@@ -618,21 +818,126 @@ class GenuineAIExecutor:
 
         raise ValueError(f"Failed to parse valid code/test JSON from model response: {clean_str[:300]}")
 
+    @staticmethod
+    def _extract_multi_file_payload(
+        raw_resp: str,
+        *,
+        target_files: List[str],
+        test_files: List[str],
+        required_target_files: Optional[List[str]] = None,
+    ) -> Dict[str, str]:
+        """
+        Extract and validate multi-file patch output within authorized objective scope:
+        - Accepts {"files": {path: content}, "tests": {path: content}} or {"files": {...}, "test": "..."}
+        - Accepts legacy {"code": "...", "test": "..."} ONLY when objective has a single required target file
+        - Rejects any undeclared/out-of-scope paths or missing required_target_files
+        """
+        clean_str = (raw_resp or "").strip()
+        if not clean_str:
+            raise ValueError("Empty response received from Antigravity model.")
+
+        candidates: List[str] = [clean_str]
+        for fence_match in re.finditer(r"```(?:json)?\s*([\s\S]*?)```", clean_str, re.IGNORECASE):
+            candidates.insert(0, fence_match.group(1).strip())
+
+        parsed_obj: Optional[Dict[str, Any]] = None
+        decoder = json.JSONDecoder()
+        for cand in candidates:
+            if not cand:
+                continue
+            try:
+                obj = json.loads(cand)
+                if isinstance(obj, dict):
+                    parsed_obj = obj
+                    break
+            except Exception:
+                pass
+            for idx, ch in enumerate(cand):
+                if ch != "{":
+                    continue
+                try:
+                    obj, _ = decoder.raw_decode(cand[idx:])
+                    if isinstance(obj, dict):
+                        parsed_obj = obj
+                        break
+                except Exception:
+                    continue
+            if parsed_obj is not None:
+                break
+
+        if parsed_obj is None:
+            raise ValueError(f"Failed to parse valid JSON patch object from model response: {clean_str[:300]}")
+
+        norm_targets = [str(t).replace("\\", "/").strip() for t in target_files]
+        norm_tests = [str(t).replace("\\", "/").strip() for t in test_files]
+        req_targets = [str(t).replace("\\", "/").strip() for t in (required_target_files or target_files)]
+
+        out_files: Dict[str, str] = {}
+        if isinstance(parsed_obj.get("files"), dict):
+            for k, v in parsed_obj["files"].items():
+                nk = str(k).replace("\\", "/").strip()
+                if nk not in norm_targets:
+                    raise ValueError(f"Model returned out-of-scope target file '{nk}' (allowed: {norm_targets}).")
+                if not isinstance(v, str) or not v.strip():
+                    raise ValueError(f"Empty/non-string patch content for target file '{nk}'.")
+                out_files[nk] = v.strip("\r\n")
+            if isinstance(parsed_obj.get("tests"), dict):
+                for k, v in parsed_obj["tests"].items():
+                    nk = str(k).replace("\\", "/").strip()
+                    if nk not in norm_tests:
+                        raise ValueError(f"Model returned out-of-scope test file '{nk}' (allowed: {norm_tests}).")
+                    if not isinstance(v, str) or not v.strip():
+                        raise ValueError(f"Empty/non-string test content for '{nk}'.")
+                    out_files[nk] = v.strip("\r\n")
+            elif isinstance(parsed_obj.get("test"), str) and parsed_obj["test"].strip():
+                if not norm_tests:
+                    raise ValueError("Model returned 'test' but objective declares no test_files.")
+                out_files[norm_tests[0]] = parsed_obj["test"].strip()
+            else:
+                raise ValueError("Multi-file patch payload missing non-empty 'test' or 'tests' entry.")
+        elif isinstance(parsed_obj.get("code"), str) and isinstance(parsed_obj.get("test"), str):
+            if len(req_targets) > 1:
+                raise ValueError(
+                    f"Single-file 'code' payload rejected: objective requires multi-file patch for {req_targets}."
+                )
+            if not parsed_obj["code"].strip() or not parsed_obj["test"].strip():
+                raise ValueError("Empty 'code' or 'test' string in model payload.")
+            out_files[norm_targets[0]] = parsed_obj["code"].strip()
+            out_files[norm_tests[0]] = parsed_obj["test"].strip()
+        else:
+            raise ValueError("Model JSON must contain 'files' + 'test'/'tests' (or 'code' + 'test' for single-target objectives).")
+
+        missing_req = [req for req in req_targets if req not in out_files]
+        if missing_req:
+            raise ValueError(
+                f"Incomplete multi-file patch: missing required target file(s) {missing_req}; refusing to discard required changes."
+            )
+        return out_files
+
     def _invoke_antigravity_cli(
         self,
         prompt: str,
         model: str = "gemini-4-hydrogen-medium",
         timeout_seconds: float = 180.0,
         response_validator: Optional[Callable[[Dict[str, Any]], Any]] = None,
+        allow_fallback: bool = False,
+        max_calls: Optional[int] = None,
     ) -> Tuple[Dict[str, Any], float, str]:
         """
         Invoke local Antigravity CLI binary under enforceable DOCUMENTATION_ONLY controls:
+        - Enforce exact call-count ceiling (no unauthorized retries or model fallback)
         - --mode plan --sandbox --disable-slash-commands
         - --settings <ephemeral_readonly_json> denying command(*), write_file(*),
           read_url(*), execute_url(*), and read_file(*), and overriding toolPermission=request-review
         - --log-file verification (fail-closed)
         - Pre/post workspace code hash immutability verification
         """
+        effective_max = max_calls if max_calls is not None else self.max_coding_calls
+        if effective_max is not None and self._coding_calls_made >= int(effective_max):
+            raise ModelQuotaExhaustedError(
+                f"Enforced CLI call limit reached ({self._coding_calls_made}/{effective_max}); refusing additional invocation."
+            )
+
         agy_bin = shutil.which("agy") or r"C:\Users\j08da\AppData\Local\agy\bin\agy.EXE"
         if not Path(agy_bin).exists():
             raise RuntimeError(f"Antigravity CLI binary not found at '{agy_bin}'.")
@@ -641,10 +946,12 @@ class GenuineAIExecutor:
         cli_cwd = self.workspace_root
         adapter = AntigravityAdapter(cli_path=str(agy_bin), default_workspace=str(cli_cwd))
 
-        # Respect requested verified free-tier model first; fall back cleanly across Gemini 4 Hydrogen tiers
-        candidate_models = list(
-            dict.fromkeys([model or "gemini-4-hydrogen-medium", "gemini-4-hydrogen-medium", "gemini-4-hydrogen-low"])
-        )
+        if allow_fallback:
+            candidate_models = list(
+                dict.fromkeys([model or "gemini-4-hydrogen-medium", "gemini-4-hydrogen-medium", "gemini-4-hydrogen-low"])
+            )
+        else:
+            candidate_models = [model or "gemini-4-hydrogen-medium"]
         tool_denial_re = re.compile(
             r"(tool\s+(?:execution|call|approval)\s+(?:denied|rejected|blocked)|permission\s+denied|requires\s+user\s+approval|user\s+denied\s+tool)",
             re.IGNORECASE,
@@ -652,6 +959,11 @@ class GenuineAIExecutor:
 
         last_err: Optional[Exception] = None
         for candidate in candidate_models:
+            if effective_max is not None and self._coding_calls_made >= int(effective_max):
+                raise ModelQuotaExhaustedError(
+                    f"Enforced CLI call limit reached ({self._coding_calls_made}/{effective_max}); fallback blocked."
+                )
+            self._coding_calls_made += 1
             stamp_ms = int(time.time() * 1000)
             cli_log_path = self.cli_logs_dir / f"agy_cli_{candidate}_{stamp_ms}.agy.log"
             effort_map = {
@@ -978,7 +1290,7 @@ class GenuineAIExecutor:
                     '    assert m["compacted_tokens"] <= m["original_tokens"]\n'
                 )
             elif objective_id == "MILO-FIX-001":
-                code_content = (
+                code_rm = (
                     "    def deduplicate_active_reminders(self) -> List[ReminderItem]:\n"
                     "        seen_keys = set()\n"
                     "        unique: List[ReminderItem] = []\n"
@@ -992,9 +1304,25 @@ class GenuineAIExecutor:
                     "            unique.append(r)\n"
                     "        return unique\n"
                 )
+                code_chat = (
+                    "    def deduplicate_reminder_entries(self, entries: List[Dict[str, Any]]) -> List[Dict[str, Any]]:\n"
+                    "        seen = set()\n"
+                    "        out: List[Dict[str, Any]] = []\n"
+                    "        for item in entries:\n"
+                    "            title = str(item.get('title') or '').strip()\n"
+                    "            if 'synthetic' in title.lower():\n"
+                    "                continue\n"
+                    "            key = (' '.join(title.lower().split()), str(item.get('target_deadline') or '')[:16])\n"
+                    "            if key in seen:\n"
+                    "                continue\n"
+                    "            seen.add(key)\n"
+                    "            out.append(item)\n"
+                    "        return out\n"
+                )
                 test_content = (
                     "from pathlib import Path\n"
-                    "from core.assistant.reminder_manager import ReminderManager\n\n"
+                    "from core.assistant.reminder_manager import ReminderManager\n"
+                    "from core.control_room.chat_service import MiloChatService\n\n"
                     "def test_milo_fix_001_deduplicate_and_filter(tmp_path: Path) -> None:\n"
                     "    rm = ReminderManager(tmp_path, tmp_path / 'reminders.json')\n"
                     "    rm.add_reminder('r1', 'Check Solar', '2026-12-10T09:00:00+05:30')\n"
@@ -1003,7 +1331,31 @@ class GenuineAIExecutor:
                     "    res = rm.deduplicate_active_reminders()\n"
                     "    assert len(res) == 1\n"
                     "    assert res[0].title == 'Check Solar'\n"
+                    "    svc = MiloChatService(tmp_path, lambda: {}, lambda _=None: {}, lambda *a, **k: {})\n"
+                    "    deduped = svc.deduplicate_reminder_entries([\n"
+                    "        {'title': 'Check Solar', 'target_deadline': '2026-12-10T09:00:00+05:30'},\n"
+                    "        {'title': 'check  solar', 'target_deadline': '2026-12-10T09:00:00+05:30'},\n"
+                    "        {'title': 'Synthetic record', 'target_deadline': '2026-12-10T09:00:00+05:30'},\n"
+                    "    ])\n"
+                    "    assert len(deduped) == 1\n"
                 )
+                duration = time.perf_counter() - t0
+                telemetry = ModelExecutionTelemetry(
+                    is_genuine_ai=False,
+                    model_name="gemini-4-hydrogen (pre-activation-mock)",
+                    provider_mode="MOCKED_PRE_ACTIVATION",
+                    prompt_tokens=450,
+                    completion_tokens=220,
+                    total_tokens=670,
+                    cost_usd=0.0,
+                    duration_seconds=round(duration, 6),
+                    invoked_at=now_iso,
+                )
+                return {
+                    "core/assistant/reminder_manager.py": code_rm,
+                    "core/control_room/chat_service.py": code_chat,
+                    spec["test_files"][0]: test_content,
+                }, telemetry
             elif objective_id == "MILO-FIX-002":
                 code_content = (
                     "    def summarize_grounded_intents(self) -> Dict[str, Any]:\n"
@@ -1054,24 +1406,37 @@ class GenuineAIExecutor:
             return files, telemetry
 
         else:
-            # Genuine Antigravity CLI invocation using verified free-tier gemini-4-hydrogen-medium
-            target_file_rel = spec["target_files"][0]
-            test_file_rel = spec["test_files"][0]
+            # Genuine Antigravity CLI invocation bound strictly to verified authorization, quota reservation, & multi-file validation
+            target_files = list(spec.get("target_files") or [])
+            required_targets = list(spec.get("required_target_files") or target_files)
+            test_files = list(spec.get("test_files") or [])
+            target_file_rel = target_files[0]
+            test_file_rel = test_files[0]
             canonical_mod = target_file_rel.replace(".py", "").replace("/", ".")
+
+            bound_auth = self._active_live_auth or {}
+            bound_model = str(bound_auth.get("selected_model") or "gemini-4-hydrogen-medium")
+            bound_max_calls = int(bound_auth.get("max_coding_calls", self.max_coding_calls or 1))
+            bound_max_tokens = int(bound_auth.get("max_tokens_per_call", 15000))
 
             clean_title = spec["title"].split(":")[-1].strip() if ":" in spec["title"] else spec["title"]
             mod_name = Path(target_file_rel).stem
-
             hint_str = f"- {spec['hint']}\n" if spec.get("hint") else ""
-
             ctx_block = (
                 f"\nBounded Existing Code Excerpts (read-only):\n{inspected_context}\n"
                 if inspected_context and spec.get("patch_mode") == "isolated_candidate"
                 else ""
             )
+            multi_hint = (
+                f"- Reply in a single response with ONLY a raw JSON object containing keys 'files' "
+                f"(mapping ALL required target paths {required_targets} to Python patch strings/diffs) and 'test' (string).\n"
+                if len(required_targets) > 1
+                else "- Reply in a single response with ONLY a raw JSON object containing exact keys 'code' and 'test' (strings).\n"
+            )
             prompt = prompt_override or (
                 f"Generate Python module source code (or targeted method/function patch snippet) and pytest unit test code for: {clean_title} (module: {mod_name}).\n"
                 f"Domain: {spec['domain']}.\n"
+                f"Authorized target files: {target_files}\n"
                 f"{ctx_block}"
                 f"Requirements:\n"
                 f"- IMPORTANT: All tools and filesystem operations (read_file, write_file, command, URL fetch) are DISABLED in this session.\n"
@@ -1080,32 +1445,93 @@ class GenuineAIExecutor:
                 f"{hint_str}"
                 f"- Test code must import the classes/functions from {canonical_mod} (or {mod_name}) and verify them thoroughly with pytest.\n"
                 f"- All unit tests in 'test' must pass cleanly with exit code 0 when run with pytest.\n"
-                f"- Ensure test assertions match the exact implementation in 'code' so all tests pass.\n"
-                f"- Reply in a single response with ONLY a raw JSON object containing exact keys 'code' and 'test' (strings).\n"
+                f"{multi_hint}"
                 f"- Do not include markdown fences or commentary outside the JSON object."
             )
 
             def _validate_response(cli_data: Dict[str, Any]) -> Dict[str, str]:
                 import textwrap
 
-                extracted = self._extract_code_test_payload(str(cli_data.get("response") or ""))
-                if "@@" not in extracted["code"]:
-                    compile(textwrap.dedent(extracted["code"]), target_file_rel, "exec")
-                compile(textwrap.dedent(extracted["test"]), test_file_rel, "exec")
-                return extracted
+                extracted_map = self._extract_multi_file_payload(
+                    str(cli_data.get("response") or ""),
+                    target_files=target_files,
+                    test_files=test_files,
+                    required_target_files=required_targets,
+                )
+                for rel_k, content_v in extracted_map.items():
+                    if "@@" not in content_v and not content_v.lstrip().startswith("{"):
+                        compile(textwrap.dedent(content_v), rel_k, "exec")
+                return extracted_map
+
+            res_key = f"AUTODEV:{objective_id}:{int(time.time() * 1000)}"
+            self._reserve_live_call_quota(
+                reservation_key=res_key,
+                goal_key=str(spec.get("domain") or objective_id),
+                reserved_tokens=bound_max_tokens,
+                provider="antigravity",
+                model=bound_model,
+            )
 
             self._last_cli_audit = {}
             self._last_cli_log_path = None
-            data, duration, chosen_model = self._invoke_antigravity_cli(
-                prompt,
-                model="gemini-4-hydrogen-medium",
-                response_validator=_validate_response,
-            )
+            try:
+                data, duration, chosen_model = self._invoke_antigravity_cli(
+                    prompt,
+                    model=bound_model,
+                    response_validator=_validate_response,
+                    allow_fallback=False,
+                    max_calls=bound_max_calls,
+                )
+            except Exception as cli_err:
+                self._reconcile_live_call_quota(
+                    reservation_key=res_key,
+                    success=False,
+                    prompt_tokens=0,
+                    completion_tokens=0,
+                    total_tokens=0,
+                    max_tokens_per_call=bound_max_tokens,
+                    hold_reason=f"cli_invocation_failed_or_incomplete:{str(cli_err)[:200]}",
+                )
+                raise
 
-            usage = data.get("usage") or {}
-            prompt_tokens = int(usage.get("input_tokens", 0))
-            completion_tokens = int(usage.get("output_tokens", 0))
-            total_tokens = int(usage.get("total_tokens", prompt_tokens + completion_tokens))
+            usage = data.get("usage") if isinstance(data.get("usage"), dict) else None
+            if not usage:
+                self._reconcile_live_call_quota(
+                    reservation_key=res_key,
+                    success=False,
+                    prompt_tokens=0,
+                    completion_tokens=0,
+                    total_tokens=0,
+                    max_tokens_per_call=bound_max_tokens,
+                    hold_reason="incomplete_usage:missing_usage_dict",
+                )
+                raise ModelQuotaExhaustedError("CLI response missing usage accounting; retained UNCERTAIN_SPEND_HELD.")
+
+            prompt_tokens = int(usage.get("input_tokens", 0) or 0)
+            completion_tokens = int(usage.get("output_tokens", 0) or 0)
+            total_tokens = int(usage.get("total_tokens", prompt_tokens + completion_tokens) or 0)
+            if total_tokens <= 0 or total_tokens > bound_max_tokens:
+                self._reconcile_live_call_quota(
+                    reservation_key=res_key,
+                    success=False,
+                    prompt_tokens=prompt_tokens,
+                    completion_tokens=completion_tokens,
+                    total_tokens=total_tokens,
+                    max_tokens_per_call=bound_max_tokens,
+                    hold_reason=f"incomplete_or_overlimit_usage:total={total_tokens},max={bound_max_tokens}",
+                )
+                raise ModelQuotaExhaustedError(
+                    f"CLI usage invalid/over-limit (total={total_tokens}, max={bound_max_tokens}); retained UNCERTAIN_SPEND_HELD."
+                )
+
+            self._reconcile_live_call_quota(
+                reservation_key=res_key,
+                success=True,
+                prompt_tokens=prompt_tokens,
+                completion_tokens=completion_tokens,
+                total_tokens=total_tokens,
+                max_tokens_per_call=bound_max_tokens,
+            )
 
             telemetry = ModelExecutionTelemetry(
                 is_genuine_ai=True,
@@ -1123,11 +1549,7 @@ class GenuineAIExecutor:
                 is_cached_replay=False,
             )
 
-            extracted = _validate_response(data)
-            files = {
-                target_file_rel: extracted["code"],
-                test_file_rel: extracted["test"],
-            }
+            files = _validate_response(data)
             return files, telemetry
 
     def _stage_and_verify_isolated_candidate(
@@ -1138,24 +1560,34 @@ class GenuineAIExecutor:
         spec: Dict[str, Any],
         generated_files: Dict[str, str],
     ) -> Tuple[str, Dict[str, Any], List[Dict[str, Any]], Dict[str, Any]]:
-        """Stage generated patch inside IsolatedPatchPipeline without mutating live workspace files."""
+        """Stage generated multi-file patch inside IsolatedPatchPipeline and validate real sandbox + frozen acceptance evidence."""
         from .gate import FounderApprovalGate
         from .models import ProposalStatus, SelfDevProposal
         from .patch_pipeline import IsolatedPatchPipeline
 
-        target_files = [rel for rel in generated_files.keys() if rel not in set(spec.get("test_files") or [])]
-        if not target_files:
-            target_files = list(spec.get("target_files") or [])[:1]
-        test_files = list(spec.get("test_files") or [])
-        all_allowed = list(dict.fromkeys(list(spec.get("target_files") or []) + test_files))
+        required_targets = list(spec.get("required_target_files") or [])
+        missing_req = [r for r in required_targets if r not in generated_files]
+        if missing_req:
+            raise ValueError(f"Missing required target file patch(es) for {objective_id}: {missing_req}")
+
+        model_test_files = list(spec.get("test_files") or [])
+        frozen_test_files = list(spec.get("frozen_test_files") or [])
+        # Model patches may ONLY write declared target_files and model test_files; frozen_test_files are read-only acceptance tests!
+        writable_allowed = list(dict.fromkeys(list(spec.get("target_files") or []) + model_test_files))
+        all_test_targets = list(dict.fromkeys(model_test_files + frozen_test_files))
 
         # Validate access boundaries on every generated artifact
         deliverables: List[Dict[str, Any]] = []
         for rel_path, content in generated_files.items():
-            full_path = self.workspace_root / rel_path
+            norm_rel = str(rel_path).replace("\\", "/").strip()
+            if norm_rel in frozen_test_files:
+                raise SecurityViolationError(
+                    f"Model patch attempted to overwrite immutable frozen acceptance test '{norm_rel}'."
+                )
+            full_path = self.workspace_root / norm_rel
             self.sandbox.validate_file_access(full_path, is_write=True)
             deliverables.append({
-                "relative_path": rel_path,
+                "relative_path": norm_rel,
                 "sha256": hashlib.sha256(content.encode("utf-8")).hexdigest(),
                 "byte_size": len(content.encode("utf-8")),
             })
@@ -1183,9 +1615,9 @@ class GenuineAIExecutor:
             staging_id=staging_id,
             dry_run_fixture=True,
             run_isolated_tests=True,
-            test_targets=test_files,
+            test_targets=all_test_targets,
             allow_new_files=True,
-            allowed_targets=all_allowed,
+            allowed_targets=writable_allowed,
         )
         post_hashes = _snapshot_workspace_code_hashes(self.workspace_root)
         mutated = [k for k in set(pre_hashes) | set(post_hashes) if pre_hashes.get(k) != post_hashes.get(k)]
@@ -1196,20 +1628,49 @@ class GenuineAIExecutor:
 
         test_exec = dict(staging_res.test_execution or {})
         iso_profile = dict(staging_res.isolation_profile or {})
+
+        # Validate REAL sandbox evidence rather than assumed isolation flags
+        executed_targets = [str(t).replace("\\", "/") for t in (test_exec.get("test_targets") or [])]
+        frozen_verified = all(ft in executed_targets for ft in frozen_test_files)
+        real_appcontainer = (
+            str(test_exec.get("isolation_mode") or "") == "WINDOWS_APPCONTAINER"
+            and bool(test_exec.get("appcontainer_profile"))
+            and bool(test_exec.get("appcontainer_sid"))
+            and test_exec.get("capability_count") == 0
+            and bool(test_exec.get("acl_revoked")) is True
+        )
+        real_test_pass = (
+            bool(test_exec.get("tests_executed")) is True
+            and bool(test_exec.get("passed")) is True
+            and str(test_exec.get("status") or "") == "PASSED_ISOLATED_SANDBOX"
+            and test_exec.get("returncode") == 0
+            and bool(test_exec.get("timed_out")) is False
+        )
         overall_ok = bool(
             staging_res.status in {"STAGED_SANDBOX_TESTS_PASSED", "ISOLATED_TESTS_PASSED"}
-            and staging_res.trusted_source_untouched
+            and bool(staging_res.trusted_source_untouched) is True
+            and real_appcontainer
+            and real_test_pass
+            and frozen_verified
         )
         overall_status = "VERIFIED_SUCCESS" if overall_ok else "FAILED_VERIFICATION"
 
         sandbox_results = {
-            "exit_code": int(test_exec.get("exit_code", test_exec.get("returncode", 0 if overall_ok else 1))),
-            "offline_enforced": True,
-            "network_attempted": False,
-            "isolation_mode": iso_profile.get("isolation_mode", "WINDOWS_APPCONTAINER"),
+            "exit_code": int(test_exec.get("returncode", 0 if overall_ok else 1)),
+            "offline_enforced": bool(real_appcontainer and test_exec.get("capability_count") == 0),
+            "network_attempted": False if (real_appcontainer and test_exec.get("capability_count") == 0) else None,
+            "isolation_mode": test_exec.get("isolation_mode") or iso_profile.get("mode") or "UNKNOWN",
+            "appcontainer_profile": test_exec.get("appcontainer_profile"),
+            "appcontainer_sid": test_exec.get("appcontainer_sid"),
+            "capability_count": test_exec.get("capability_count"),
+            "acl_revoked": bool(test_exec.get("acl_revoked")),
+            "real_sandbox_verified": bool(real_appcontainer),
+            "frozen_acceptance_verified": bool(frozen_verified),
+            "frozen_test_files": frozen_test_files,
+            "test_targets": executed_targets,
             "trusted_source_untouched": bool(staging_res.trusted_source_untouched),
-            "stdout": str(test_exec.get("stdout", test_exec.get("stdout_tail", "")))[:1000],
-            "stderr": str(test_exec.get("stderr", test_exec.get("stderr_tail", "")))[:1000],
+            "stdout": str(test_exec.get("output_excerpt", ""))[:1000],
+            "stderr": "" if overall_ok else str(test_exec.get("output_excerpt", ""))[:1000],
         }
         diff_preview = ""
         if getattr(staging_res, "diff_bundle_path", None) and Path(staging_res.diff_bundle_path).exists():
@@ -1748,6 +2209,91 @@ class GenuineAIExecutor:
             pass
         return None
 
+    def _reserve_live_call_quota(
+        self,
+        *,
+        reservation_key: str,
+        goal_key: str,
+        reserved_tokens: int,
+        provider: str,
+        model: str,
+    ) -> None:
+        """Reserve quota in pilot_budget_reservations.json BEFORE CLI call while preserving existing holds."""
+        from .gate import cross_process_file_lock
+
+        res_file = self.workspace_root / "data" / "github_inbox" / "pilot_budget_reservations.json"
+        res_file.parent.mkdir(parents=True, exist_ok=True)
+        lock_file = res_file.with_suffix(".lock")
+        now_iso = datetime.now(timezone.utc).isoformat()
+        with cross_process_file_lock(lock_file):
+            raw: Dict[str, Any] = {}
+            if res_file.exists():
+                try:
+                    loaded = json.loads(res_file.read_text(encoding="utf-8"))
+                    if isinstance(loaded, dict):
+                        raw = loaded
+                except Exception:
+                    raw = {}
+            raw[reservation_key] = {
+                "goal_key": goal_key,
+                "workspace_root": str(self.workspace_root),
+                "provider": provider,
+                "model": model,
+                "calls": 1,
+                "tokens": int(reserved_tokens),
+                "status": "RESERVED_IN_FLIGHT",
+                "reserved_at": now_iso,
+            }
+            self._atomic_write_json(res_file, raw)
+
+    def _reconcile_live_call_quota(
+        self,
+        *,
+        reservation_key: str,
+        success: bool,
+        prompt_tokens: int,
+        completion_tokens: int,
+        total_tokens: int,
+        max_tokens_per_call: int,
+        hold_reason: Optional[str] = None,
+    ) -> None:
+        """Reconcile actual usage on verified completion or retain UNCERTAIN_SPEND_HELD on incomplete accounting."""
+        from .gate import cross_process_file_lock
+
+        res_file = self.workspace_root / "data" / "github_inbox" / "pilot_budget_reservations.json"
+        res_file.parent.mkdir(parents=True, exist_ok=True)
+        lock_file = res_file.with_suffix(".lock")
+        now_iso = datetime.now(timezone.utc).isoformat()
+        with cross_process_file_lock(lock_file):
+            raw: Dict[str, Any] = {}
+            if res_file.exists():
+                try:
+                    loaded = json.loads(res_file.read_text(encoding="utf-8"))
+                    if isinstance(loaded, dict):
+                        raw = loaded
+                except Exception:
+                    raw = {}
+            entry = dict(raw.get(reservation_key) or {})
+            if success and 0 < total_tokens <= max_tokens_per_call:
+                entry.update({
+                    "status": "RECONCILED",
+                    "prompt_tokens": int(prompt_tokens),
+                    "completion_tokens": int(completion_tokens),
+                    "actual_tokens": int(total_tokens),
+                    "reconciled_at": now_iso,
+                })
+            else:
+                entry.update({
+                    "status": "UNCERTAIN_SPEND_HELD",
+                    "held_reason": hold_reason or f"incomplete_usage:{reservation_key}",
+                    "held_at": now_iso,
+                    "prompt_tokens": int(prompt_tokens),
+                    "completion_tokens": int(completion_tokens),
+                    "actual_tokens": int(total_tokens),
+                })
+            raw[reservation_key] = entry
+            self._atomic_write_json(res_file, raw)
+
     def _inspect_unresolved_holds(self) -> Dict[str, Any]:
         """Inspect persisted usage/budget holds read-only without clearing or bypassing them."""
         res_file = self.workspace_root / "data" / "github_inbox" / "pilot_budget_reservations.json"
@@ -2242,10 +2788,10 @@ class GenuineAIExecutor:
                 logger.error(f"Campaign halted safely on lock contention for '{current_obj_id}': {halt_reason}")
                 break
 
-            # Bounded retry execution (up to 2 attempts; security/quota halts fail closed immediately)
+            # Disable retries in live mode (single-call limit strictly enforced; no unauthorized retry/fallback)
             receipt = None
             last_failure_error: Optional[str] = None
-            max_attempts = 2
+            max_attempts = 1 if (not self.mock_provider or (self.max_coding_calls == 1)) else 2
             prior_failure_trace: Optional[str] = None
             for attempt in range(1, max_attempts + 1):
                 try:

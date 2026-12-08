@@ -3539,7 +3539,12 @@ class GitHubInboxManager:
         return {
             "status": "OK",
             "polled_at": now_iso,
-            "executed_count": len(executed_tasks),
+            "executed_count": sum(
+                1
+                for t in executed_tasks
+                if str(t.get("status") or "").upper()
+                not in ("RECOVERY_REQUIRED", "PRE_DISPATCH_REJECTED", "INTERRUPTED_AFTER_NONCE_CONSUMPTION")
+            ),
             "executed": executed_tasks,
             "errors": errors,
             "campaign_finalization": campaign_finalization,

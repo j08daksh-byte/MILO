@@ -473,6 +473,7 @@ def run_bounded_pass(
     apply_below_normal_priority: bool = False,
     clear_stale_stop: bool = False,
     inbox_only: bool = False,
+    execute_one_authorized: bool = False,
 ) -> Dict[str, object]:
     """
     Execute bounded (`--once` / `--max-cycles`) or resident (`--resident`) supervision passes
@@ -507,6 +508,9 @@ def run_bounded_pass(
                 run_logger.info("Applied BELOW_NORMAL process priority for background runner.")
 
         ctrl_init = read_runner_control(ws)
+        effective_inbox_only = bool(inbox_only)
+        autodev_one_shot_done = False
+        autodev_one_shot_result: Optional[Dict[str, Any]] = None
         if clear_stale_stop and not ctrl_init.get("stopped_by_founder"):
             if ctrl_init.get("stop_requested"):
                 ctrl_init = write_runner_control(ws, stop_requested=False)
@@ -782,8 +786,53 @@ def run_bounded_pass(
                 except Exception as svc_err:
                     run_logger.warning(f"Error during dependent service reconciliation: {svc_err}")
 
+            # Phase 1a-autodev: Single-shot authorized self-dev execution, latching back to restricted --inbox-only at termination
+            if execute_one_authorized and not autodev_one_shot_done and not effective_inbox_only:
+                mode_state_path = ws / "data" / "autonomous_dev" / "supervisor_mode_state.json"
+                mode_state_path.parent.mkdir(parents=True, exist_ok=True)
+                try:
+                    from core.self_dev.genuine_ai_executor import GenuineAIExecutor
+
+                    auth_file = ws / "data" / "activation" / "founder_authorization.json"
+                    if not auth_file.exists():
+                        raise RuntimeError(f"Missing verified local authorization '{auth_file}'.")
+                    auth_data = json.loads(auth_file.read_text(encoding="utf-8"))
+                    bound_objs = list(auth_data.get("approved_objective_ids") or [])
+                    if len(bound_objs) != 1:
+                        raise RuntimeError(f"Single-objective execution requires exactly 1 bound objective, got {bound_objs}.")
+                    ex = GenuineAIExecutor(workspace_root=ws, mock_provider=False, max_spend_usd=0.0, max_coding_calls=1)
+                    autodev_one_shot_result = ex.execute_campaign_sequence(
+                        start_objective_id=bound_objs[0],
+                        author="j08daksh-byte",
+                        max_objectives=1,
+                        campaign_id=str(auth_data.get("campaign_id") or "MILO-AUTODEV-SINGLE-01"),
+                        auto_select=False,
+                        emit_terminal_report=True,
+                    )
+                    any_progressed = True
+                except Exception as one_err:
+                    errors.append(f"single_authorized_autodev_error:{one_err}")
+                    autodev_one_shot_result = {"status": "FAILED_OR_BLOCKED", "error": str(one_err)}
+                finally:
+                    autodev_one_shot_done = True
+                    effective_inbox_only = True
+                    try:
+                        mode_payload = {
+                            "mode": "RESTRICTED_INBOX_ONLY",
+                            "restricted_mode": True,
+                            "execute_one_authorized_completed": True,
+                            "returned_to_restricted_at": datetime.now(timezone.utc).isoformat(),
+                            "single_authorized_execution": autodev_one_shot_result,
+                        }
+                        mode_state_path.write_text(json.dumps(mode_payload, indent=2), encoding="utf-8")
+                    except Exception:
+                        pass
+                    run_logger.info(
+                        "Single authorized objective terminated; automatically returning resident supervisor to restricted --inbox-only mode."
+                    )
+
             # Phase 1b: Resident Unattended Mission Queue (skipped in --inbox-only restricted mode)
-            if not inbox_only:
+            if not effective_inbox_only:
                 try:
                     from core.self_dev.mission_queue import MissionQueueManager
                     mq = MissionQueueManager(workspace_root=ws)
@@ -799,7 +848,7 @@ def run_bounded_pass(
                 except Exception as mq_err:
                     run_logger.warning(f"Error advancing Mission Queue: {mq_err}")
 
-            for mf in ([] if inbox_only else manifests):
+            for mf in ([] if effective_inbox_only else manifests):
                 ctrl_inner = read_runner_control(ws)
                 if signal_stop:
                     break
@@ -943,6 +992,8 @@ def run_bounded_pass(
             "stale_jobs_reconciled": stale_jobs_reconciled,
             "elapsed_ms": elapsed_ms,
             "memory_mb": mem,
+            "restricted_mode": effective_inbox_only,
+            "single_authorized_execution": autodev_one_shot_result,
         }
 
     if not enforce_singleton:
@@ -1002,6 +1053,11 @@ def main() -> int:
         action="store_true",
         help="Restrict resident loop strictly to the shared gated GitHub inbox lane (skip mission_queue and generic manifests)",
     )
+    parser.add_argument(
+        "--execute-one-authorized",
+        action="store_true",
+        help="Execute at most one verified authorized objective and automatically return to restricted --inbox-only mode at termination",
+    )
     args = parser.parse_args()
 
     if args.once:
@@ -1025,6 +1081,7 @@ def main() -> int:
         apply_below_normal_priority=bool(args.below_normal or is_resident),
         clear_stale_stop=bool(args.clear_stale_stop),
         inbox_only=bool(args.inbox_only),
+        execute_one_authorized=bool(args.execute_one_authorized),
     )
     print(summary["attention_summary"])
     print(

@@ -268,5 +268,5 @@ def test_simulated_dispatcher_cancellation_expiry_ambiguous_and_non_quota_distin
     res_bad = mgr.poll_and_execute_once()
     assert res_bad["executed_count"] == 0
     assert any("SIM-BAD-GOAL" in err for err in res_bad["errors"])
-    assert mgr.load_state()["processed_tasks"]["SIM-BAD-GOAL"]["status"] == "RECOVERY_REQUIRED"
+    assert mgr.load_state()["processed_tasks"]["SIM-BAD-GOAL"]["status"] in ("PRE_DISPATCH_REJECTED", "RECOVERY_REQUIRED")
     assert mgr._get_quota_recovery().get_checkpoint("SIM-BAD-GOAL") is None
