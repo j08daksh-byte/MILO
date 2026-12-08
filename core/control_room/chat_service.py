@@ -1468,11 +1468,11 @@ class MiloChatService:
         if allow_ai and self._ai_responder is not None:
             if snapshot.get("economy_mode") == EconomyMode.PAUSED_QUOTA.value or bool(ctrl.get("paused")):
                 return (
-                    "AI chat is paused cleanly because quota economy is PAUSED_QUOTA or supervisor pause is active. "
-                    "Deterministic status, mission, and approval queries remain available at zero token cost.",
+                    "Hey Daksh — external AI reasoning is paused right now to protect your free quota. "
+                    "I can still handle reminders (*'remind me tomorrow at 9am to ...'*), tasks, daily schedules, memory, and local files at `$0.00`!",
                     "quota_paused",
                     0,
-                    {"supported": True, "quota_blocked": True},
+                    {"supported": True, "quota_blocked": True, "provider_unavailable_graceful": True},
                 )
             try:
                 ai_snapshot = dict(snapshot)
@@ -1514,9 +1514,21 @@ class MiloChatService:
                     ai_meta,
                 )
             except QuotaExhaustedPauseError as q_err:
-                return (f"AI responder paused due to quota guard: {q_err}", "quota_paused", 0, {})
+                return (
+                    "Hey Daksh — AI reasoning paused safely under your quota guard. "
+                    "Local reminders, tasks, daily schedule, memory, and workspace files remain ready at `$0.00`.",
+                    "quota_paused",
+                    0,
+                    {"quota_blocked": True, "provider_unavailable_graceful": True, "reason": str(q_err)[:180]},
+                )
             except Exception as ex:
-                return (f"Read-only AI reply unavailable right now: {ex}", "ai_error", 0, {})
+                return (
+                    "I couldn't reach the free AI provider right now, Daksh (connection or provider limit). "
+                    "Local companion mode is still ready for reminders, tasks, daily schedule, memory, and files at `$0.00`.",
+                    "ai_unavailable_graceful",
+                    0,
+                    {"provider_unavailable_graceful": True, "error": str(ex)[:180]},
+                )
 
         # 7. Friendly personal-companion fallback when request is outside deterministic intents and AI is off
         return (

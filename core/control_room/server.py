@@ -93,6 +93,12 @@ class ChatMessageBody(BaseModel):
     allow_ai: bool = False
 
 
+class VoiceSpeakBody(BaseModel):
+    text: str = Field(..., min_length=1, max_length=1000)
+    rate: int = Field(default=1, ge=-4, le=4)
+    dry_run: bool = False
+
+
 class CampaignDecideBody(BaseModel):
     decision: str = Field(..., pattern=r"^(?i)(APPROVED|REJECTED)$")
     notes: Optional[str] = None
@@ -809,6 +815,25 @@ loadState();"""
 </body>
 </html>"""
         )
+
+    from .voice import LocalVoiceController
+
+    voice_ctrl = LocalVoiceController()
+
+    @app.get("/api/voice/capabilities")
+    def api_voice_capabilities():
+        return voice_ctrl.get_capabilities()
+
+    @app.post("/api/voice/speak")
+    def api_voice_speak(body: VoiceSpeakBody):
+        try:
+            return voice_ctrl.speak(body.text, rate=body.rate, dry_run=body.dry_run)
+        except Exception as exc:
+            raise _map_domain_error(exc)
+
+    @app.post("/api/voice/stop")
+    def api_voice_stop():
+        return voice_ctrl.stop()
 
     return app
 

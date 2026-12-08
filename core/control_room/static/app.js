@@ -21,6 +21,11 @@
     aiRequestInFlight: false,
     composerListening: false,
     composerDraft: "",
+    autoSpeak: false,
+    isSpeaking: false,
+    micListening: false,
+    recognition: null,
+    lastSpokenMessageId: null,
     completedPulseUntil: 0,
     prevCompletedCount: null,
     overview: null,
@@ -95,6 +100,171 @@
     }
     if (["FAILED", "BLOCKED", "STOPPED", "REJECTED", "ERROR"].includes(u)) return "tag tag-danger";
     return "tag";
+  }
+
+  function formatFriendlyState(val) {
+    const map = {
+      AWAITING_APPROVAL: "Needs approval",
+      WAITING_FOR_WORKER: "Waiting for worker",
+      SUBSCRIPTION_ALLOWED: "Subscription ready",
+      COMPLETED: "Completed",
+      RUNNING: "In progress",
+      WORKING: "Working",
+      PAUSED: "Paused",
+      IDLE: "Ready",
+      APPROVED: "Approved",
+      REJECTED: "Declined",
+      BLOCKED: "Blocked",
+      FAILED: "Needs attention",
+      STOPPED: "Stopped",
+    };
+    const u = String(val || "").toUpperCase();
+    return map[u] || String(val || "");
+  }
+
+  function stripTextForSpeech(text) {
+    return String(text || "")
+      .replace(/```[\s\S]*?```/g, " ")
+      .replace(/`([^`]*)`/g, "$1")
+      .replace(/[*_#>-]/g, " ")
+      .replace(/\s+/g, " ")
+      .trim();
+  }
+
+  function refreshVoiceUiState() {
+    document.querySelectorAll(".voice-stop-btn").forEach((btn) => {
+      btn.style.display = state.isSpeaking ? "inline-flex" : "none";
+    });
+    document.querySelectorAll(".voice-mic-btn").forEach((btn) => {
+      btn.classList.toggle("active", Boolean(state.micListening));
+      btn.textContent = state.micListening ? "Listening..." : "Mic";
+    });
+  }
+
+  async function stopSpeaking(notifyBackend = true) {
+    try {
+      if (window.speechSynthesis && typeof window.speechSynthesis.cancel === "function") {
+        window.speechSynthesis.cancel();
+      }
+    } catch {
+      /* ignore browser speechSynthesis errors */
+    }
+    state.isSpeaking = false;
+    refreshVoiceUiState();
+    if (notifyBackend) {
+      try {
+        await apiFetch("/api/voice/stop", { method: "POST" });
+      } catch {
+        /* non-blocking */
+      }
+    }
+  }
+
+  async function speakText(rawText) {
+    const clean = stripTextForSpeech(rawText);
+    if (!clean) return;
+    await stopSpeaking(true);
+    state.isSpeaking = true;
+    refreshVoiceUiState();
+
+    const synth = window.speechSynthesis;
+    const voices = synth && typeof synth.getVoices === "function" ? synth.getVoices() : [];
+    if (synth && voices && voices.length > 0 && typeof window.SpeechSynthesisUtterance === "function") {
+      try {
+        const utt = new window.SpeechSynthesisUtterance(clean.slice(0, 1200));
+        utt.rate = 1.02;
+        utt.onend = () => {
+          state.isSpeaking = false;
+          refreshVoiceUiState();
+        };
+        utt.onerror = () => {
+          state.isSpeaking = false;
+          refreshVoiceUiState();
+        };
+        synth.speak(utt);
+        return;
+      } catch {
+        /* fall back to Windows local SAPI endpoint */
+      }
+    }
+
+    try {
+      await apiFetch("/api/voice/speak", {
+        method: "POST",
+        body: JSON.stringify({ text: clean.slice(0, 1200), rate: 1 }),
+      });
+    } catch (err) {
+      showToast(err.message || "Voice playback unavailable.", true);
+    } finally {
+      state.isSpeaking = false;
+      refreshVoiceUiState();
+    }
+  }
+
+  function startMicInput(ta, onSend) {
+    stopSpeaking(true);
+    if (state.micListening && state.recognition) {
+      try {
+        state.recognition.stop();
+      } catch {
+        /* ignore */
+      }
+      state.micListening = false;
+      refreshVoiceUiState();
+      return;
+    }
+
+    const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
+    if (!SpeechRec) {
+      showToast("Voice input isn't supported in this browser window — you can type here anytime.");
+      return;
+    }
+
+    try {
+      const rec = new SpeechRec();
+      rec.continuous = false;
+      rec.interimResults = true;
+      rec.lang = "en-IN";
+      state.recognition = rec;
+      state.micListening = true;
+      refreshVoiceUiState();
+
+      let finalTranscript = "";
+      rec.onresult = (event) => {
+        let interim = "";
+        for (let i = event.resultIndex; i < event.results.length; i += 1) {
+          const piece = event.results[i][0] ? event.results[i][0].transcript : "";
+          if (event.results[i].isFinal) finalTranscript += piece;
+          else interim += piece;
+        }
+        const combined = (finalTranscript || interim).trim();
+        if (combined) {
+          ta.value = combined;
+          state.composerDraft = combined;
+          ta.focus();
+        }
+      };
+      rec.onerror = (ev) => {
+        state.micListening = false;
+        refreshVoiceUiState();
+        const reason = ev && ev.error ? ev.error : "unavailable";
+        if (reason !== "aborted") {
+          showToast(`Microphone input unavailable (${reason}). Typing remains ready.`);
+        }
+      };
+      rec.onend = () => {
+        state.micListening = false;
+        refreshVoiceUiState();
+        if (finalTranscript.trim() && typeof onSend === "function") {
+          onSend(finalTranscript.trim());
+        }
+      };
+      rec.start();
+    } catch {
+      state.micListening = false;
+      refreshVoiceUiState();
+      showToast("Could not start microphone input. Typing remains ready.");
+    }
   }
 
   function showToast(msg, isError = false) {
@@ -471,6 +641,13 @@
       const meta = el("div", "turn-meta");
       meta.appendChild(el("span", "turn-sender", m.role === "founder" ? "Daksh" : "MILO"));
       meta.appendChild(el("span", "subtle-id", formatTime(m.created_at)));
+      if (m.role !== "founder" && m.content) {
+        const spkBtn = el("button", "btn btn-subtle btn-xs voice-btn", "Speak");
+        spkBtn.type = "button";
+        spkBtn.title = "Listen to MILO";
+        spkBtn.addEventListener("click", () => speakText(m.content));
+        meta.appendChild(spkBtn);
+      }
       turn.appendChild(meta);
 
       const bodyNode = el("div", "turn-body");
@@ -597,6 +774,7 @@
     surface.appendChild(chips);
 
     const footer = el("div", "composer-footer");
+    const togglesRow = el("div", "row-gap");
     const aiLabel = el("label", "checkbox-label");
     const aiChk = document.createElement("input");
     aiChk.type = "checkbox";
@@ -606,9 +784,35 @@
     });
     aiLabel.appendChild(aiChk);
     aiLabel.appendChild(el("span", "", "AI Companion (Quota-safe $0.00)"));
-    footer.appendChild(aiLabel);
+    togglesRow.appendChild(aiLabel);
+
+    const voiceLabel = el("label", "checkbox-label");
+    const voiceChk = document.createElement("input");
+    voiceChk.type = "checkbox";
+    voiceChk.checked = state.autoSpeak;
+    voiceChk.addEventListener("change", () => {
+      state.autoSpeak = voiceChk.checked;
+      if (!state.autoSpeak) stopSpeaking(true);
+    });
+    voiceLabel.appendChild(voiceChk);
+    voiceLabel.appendChild(el("span", "", "Voice Replies"));
+    togglesRow.appendChild(voiceLabel);
+    footer.appendChild(togglesRow);
 
     const sendRow = el("div", "row-gap");
+    const stopVoiceBtn = el("button", "btn btn-subtle btn-sm voice-stop-btn", "Stop Voice");
+    stopVoiceBtn.type = "button";
+    stopVoiceBtn.style.display = state.isSpeaking ? "inline-flex" : "none";
+    stopVoiceBtn.addEventListener("click", () => stopSpeaking(true));
+    sendRow.appendChild(stopVoiceBtn);
+
+    const micBtn = el("button", "btn btn-subtle btn-sm voice-btn voice-mic-btn", state.micListening ? "Listening..." : "Mic");
+    micBtn.type = "button";
+    micBtn.title = "Speak your message (free browser speech)";
+    if (state.micListening) micBtn.classList.add("active");
+    micBtn.addEventListener("click", () => startMicInput(ta));
+    sendRow.appendChild(micBtn);
+
     sendRow.appendChild(el("span", "subtle-id", "Enter to send"));
     const sendBtn = el("button", "btn btn-accent btn-sm", state.aiRequestInFlight ? "Thinking..." : "Send");
     sendBtn.type = "submit";
@@ -1347,6 +1551,7 @@
   }
 
   async function sendChatMessage(text, confirmGoalSubmit) {
+    stopSpeaking(true);
     const aiRequested = Boolean(state.allowAi);
     if (aiRequested) {
       state.aiRequestInFlight = true;
@@ -1363,6 +1568,13 @@
         }),
       });
       await loadChat();
+      if (state.autoSpeak && Array.isArray(state.chatMessages) && state.chatMessages.length) {
+        const last = state.chatMessages[state.chatMessages.length - 1];
+        if (last && last.role !== "founder" && last.message_id !== state.lastSpokenMessageId) {
+          state.lastSpokenMessageId = last.message_id;
+          speakText(last.content);
+        }
+      }
       if (confirmGoalSubmit) {
         triggerCompletionPulse();
         showToast("Allowlisted mission queued cleanly.");
@@ -1514,7 +1726,7 @@
         el("span", "muted-copy", `Updated ${formatTime(ms.updated_at)} · ${prog.completed}/${prog.total} steps done`)
       );
       mh.appendChild(leftH);
-      mh.appendChild(el("span", tagClassForState(ms.state), ms.state));
+      mh.appendChild(el("span", tagClassForState(ms.state), formatFriendlyState(ms.state)));
       card.appendChild(mh);
 
       if (prog.total > 0 && ms.state !== "COMPLETED") {
@@ -1644,7 +1856,7 @@
       el("div", "muted-copy", `Targets: ${(p.target_files || []).join(", ") || "read-only"} · ${formatTime(p.created_at)}`)
     );
     top.appendChild(left);
-    top.appendChild(el("span", tagClassForState(p.status), p.status));
+    top.appendChild(el("span", tagClassForState(p.status), formatFriendlyState(p.status)));
     card.appendChild(top);
 
     if (p.description) card.appendChild(el("p", "muted-copy", p.description));

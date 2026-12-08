@@ -185,6 +185,92 @@ def _kill_pid_safe(pid: int) -> None:
         pass
 
 
+def _is_pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    if sys.platform == "win32":
+        import ctypes
+
+        kernel32 = ctypes.windll.kernel32
+        handle = kernel32.OpenProcess(0x1000, False, int(pid))
+        if not handle:
+            return False
+        try:
+            exit_code = ctypes.c_ulong()
+            if kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                return exit_code.value == 259  # STILL_ACTIVE
+            return True
+        finally:
+            kernel32.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+
+def ensure_background_supervisor(ws: Path, *, poll_interval: int = 10) -> Dict[str, Any]:
+    """Ensure MILO's persistent dev background supervisor is running, recovering it if absent."""
+    if is_production_root(ws):
+        raise PermissionError(f"Refusing to start background supervisor for production '{ws}'.")
+
+    health_file = assert_dev_path_contained(ws / "data" / "runner" / "health.json", ws)
+    if health_file.exists():
+        try:
+            data = json.loads(health_file.read_text(encoding="utf-8"))
+            pid = int(data.get("pid") or 0)
+            if _is_pid_alive(pid):
+                return {"status": "already_running", "pid": pid, "recovered": False}
+        except Exception:
+            pass
+
+    worker_script = DEV_ROOT / "scripts" / "run_milo_supervised_worker.py"
+    if not worker_script.exists():
+        return {"status": "missing_script", "pid": None, "recovered": False}
+
+    py_exe = Path(sys.executable)
+    if sys.platform == "win32":
+        pyw = py_exe.with_name("pythonw.exe")
+        if pyw.exists():
+            py_exe = pyw
+
+    creationflags = 0
+    if sys.platform == "win32":
+        creationflags = (
+            getattr(subprocess, "DETACHED_PROCESS", 0)
+            | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+            | getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        )
+
+    sup_log = assert_dev_path_contained(ws / "data" / "runner" / "launcher_supervisor.log", ws)
+    sup_log.parent.mkdir(parents=True, exist_ok=True)
+    env = os.environ.copy()
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    with open(sup_log, "a", encoding="utf-8") as log_f:
+        proc = subprocess.Popen(
+            [
+                str(py_exe),
+                "-B",
+                str(worker_script),
+                "--workspace",
+                str(ws),
+                "--resident",
+                "--poll-interval",
+                str(int(poll_interval)),
+                "--below-normal",
+                "--inbox-only",
+            ],
+            cwd=str(ws),
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=log_f,
+            stderr=log_f,
+            close_fds=(sys.platform != "win32"),
+            creationflags=creationflags,
+        )
+    return {"status": "started", "pid": int(proc.pid), "recovered": True}
+
+
 def launch_control_room(
     ws: Path,
     *,
@@ -192,9 +278,14 @@ def launch_control_room(
     open_browser: bool = True,
     wait_seconds: float = 15.0,
     rotate_token: bool = False,
+    ensure_supervisor: bool = False,
 ) -> Dict[str, Any]:
     if is_production_root(ws):
         raise PermissionError(f"Refusing to launch Control Room for production '{ws}'.")
+
+    supervisor_info: Optional[Dict[str, Any]] = None
+    if ensure_supervisor:
+        supervisor_info = ensure_background_supervisor(ws)
 
     session_file = assert_dev_path_contained(ws / "data" / "control_room" / "session.json", ws)
     port: Optional[int] = None
@@ -299,6 +390,7 @@ def launch_control_room(
         "reused_existing": reused,
         "browser_mode": browser_mode,
         "session_file": str(session_file),
+        "supervisor": supervisor_info,
     }
 
 
@@ -309,6 +401,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser.add_argument("--serve-only", action="store_true")
     parser.add_argument("--no-browser", action="store_true")
     parser.add_argument("--rotate-token", action="store_true", help="Rotate session bearer token and restart server")
+    parser.add_argument("--ensure-supervisor", action="store_true", help="Ensure background supervisor is alive")
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args(argv)
 
@@ -326,6 +419,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         preferred_port=args.port,
         open_browser=not args.no_browser,
         rotate_token=bool(args.rotate_token),
+        ensure_supervisor=bool(args.ensure_supervisor),
     )
     if args.json:
         print(json.dumps(info, indent=2))
