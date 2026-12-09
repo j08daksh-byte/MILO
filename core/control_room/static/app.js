@@ -157,11 +157,22 @@
 
   function showToast(msg, isError = false) {
     const banner = document.getElementById("toast-banner");
-    banner.textContent = msg;
+    clearNode(banner);
+    banner.appendChild(el("span", "", msg));
+    if (isError) {
+      const fixBtn = el("button", "btn btn-subtle btn-xs", "Ask MILO to Fix");
+      fixBtn.type = "button";
+      fixBtn.style.marginLeft = "10px";
+      fixBtn.addEventListener("click", () => {
+        banner.classList.add("hidden");
+        sendChatMessage(`fix error: ${msg}`, false);
+      });
+      banner.appendChild(fixBtn);
+    }
     banner.className = isError ? "toast-banner error" : "toast-banner";
     setTimeout(() => {
-      if (banner.textContent === msg) banner.classList.add("hidden");
-    }, 4500);
+      if (banner.textContent && banner.textContent.includes(msg)) banner.classList.add("hidden");
+    }, 6500);
   }
 
   async function apiFetch(url, options = {}) {
@@ -822,7 +833,12 @@
     const msgs = state.chatMessages || [];
     if (!msgs.length) {
       const welcome = el("div", "chat-welcome");
-      welcome.appendChild(createPresenceMark(computeEffectivePresence(), false));
+      const medWrap = el("div", "welcome-medallion-wrap");
+      const medImg = document.createElement("img");
+      medImg.src = "/static/milo_logo.png";
+      medImg.alt = "MILO Emblem";
+      medWrap.appendChild(medImg);
+      welcome.appendChild(medWrap);
       welcome.appendChild(el("h1", "hero-greeting", greetingForHour()));
       welcome.appendChild(
         el(
@@ -1888,6 +1904,54 @@
         const idx = OP_THEME_KEYS.indexOf(activeThemeKey);
         activeThemeKey = applyOnePieceTheme(OP_THEME_KEYS[(idx + 1) % OP_THEME_KEYS.length]);
       });
+    }
+    const modeBtn = document.getElementById("btn-backdrop-mode");
+    if (modeBtn) {
+      modeBtn.addEventListener("click", () => {
+        const calm = document.body.classList.toggle("op-calm-mode");
+        modeBtn.textContent = calm ? "FX: Calm" : "FX: Liquid";
+      });
+    }
+
+    // Subtle rising Conqueror's Haki / Grand Line Embers Canvas
+    const emberCanvas = document.getElementById("op-ember-canvas");
+    if (emberCanvas && emberCanvas.getContext) {
+      const ctx = emberCanvas.getContext("2d");
+      const resizeCanvas = () => {
+        emberCanvas.width = window.innerWidth;
+        emberCanvas.height = window.innerHeight;
+      };
+      resizeCanvas();
+      window.addEventListener("resize", resizeCanvas, { passive: true });
+      const embers = Array.from({ length: 22 }, () => ({
+        x: Math.random() * window.innerWidth,
+        y: Math.random() * window.innerHeight,
+        r: 1.1 + Math.random() * 2.2,
+        vy: 0.25 + Math.random() * 0.55,
+        vx: (Math.random() - 0.5) * 0.3,
+        alpha: 0.18 + Math.random() * 0.38,
+      }));
+      let lastFrame = 0;
+      const drawEmbers = (ts) => {
+        requestAnimationFrame(drawEmbers);
+        if (document.hidden || document.body.classList.contains("op-calm-mode")) return;
+        if (ts - lastFrame < 33) return;
+        lastFrame = ts;
+        ctx.clearRect(0, 0, emberCanvas.width, emberCanvas.height);
+        for (const e of embers) {
+          e.y -= e.vy;
+          e.x += e.vx + Math.sin(ts * 0.001 + e.y * 0.01) * 0.18;
+          if (e.y < -8) {
+            e.y = emberCanvas.height + 8;
+            e.x = Math.random() * emberCanvas.width;
+          }
+          ctx.beginPath();
+          ctx.arc(e.x, e.y, e.r, 0, Math.PI * 2);
+          ctx.fillStyle = `rgba(245, 196, 81, ${e.alpha})`;
+          ctx.fill();
+        }
+      };
+      requestAnimationFrame(drawEmbers);
     }
     const detailsBtn = document.getElementById("btn-details-toggle");
     if (detailsBtn) {

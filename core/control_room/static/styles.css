@@ -2655,3 +2655,39 @@ body.milo-state-working .milo-thinking-banner {
   color: #e2e8f0;
   border-color: rgba(255, 255, 255, 0.16);
 }
+
+.op-ember-canvas {
+  position: fixed;
+  inset: 0;
+  width: 100vw;
+  height: 100vh;
+  pointer-events: none;
+  z-index: 1;
+}
+
+body.op-calm-mode #op-stage-svg,
+body.op-calm-mode #op-ember-canvas,
+body.op-calm-mode .op-water-flow {
+  opacity: 0.14;
+  transition: opacity 320ms ease;
+}
+
+.welcome-medallion-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 72px;
+  height: 72px;
+  border-radius: 999px;
+  background: radial-gradient(circle, rgba(245, 196, 81, 0.18), rgba(10, 14, 21, 0.72));
+  border: 1.5px solid rgba(245, 196, 81, 0.45);
+  box-shadow: 0 0 28px rgba(192, 132, 252, 0.25);
+  margin-bottom: 10px;
+}
+
+.welcome-medallion-wrap img {
+  width: 58px;
+  height: 58px;
+  border-radius: 999px;
+}

@@ -13,15 +13,25 @@ to give MILO real laptop-wide capabilities:
 from __future__ import annotations
 
 import ctypes
+import ipaddress
 import os
 import platform
 import shutil
+import socket
+import subprocess
 import uuid
+import xml.etree.ElementTree as ET
+import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
+from urllib.parse import urlparse
 
 from ..paths import assert_dev_path_contained, is_production_root
+
+PROTECTED_PROCESS_NAMES = frozenset({
+    "system", "idle", "csrss", "lsass", "wininit", "services", "smss", "svchost", "dwm", "explorer", "winlogon"
+})
 
 
 class FullLaptopController:
@@ -172,3 +182,169 @@ class FullLaptopController:
                 y -= 15
         c.save()
         return {"status": "CREATED", "path": str(out_path), "title": title}
+
+    def read_any_document(self, file_path: Path, *, max_chars: int = 8000) -> Dict[str, Any]:
+        p = Path(file_path).resolve()
+        if not p.is_file():
+            raise FileNotFoundError(f"Document not found: {p}")
+        ext = p.suffix.lower()
+        if ext == ".pdf":
+            res = self.extract_pdf_text(p)
+            return {"path": str(p), "format": "pdf", "text": res["text"][:max_chars]}
+        if ext == ".docx":
+            with zipfile.ZipFile(p, "r") as zf:
+                xml_bytes = zf.read("word/document.xml")
+            root = ET.fromstring(xml_bytes)
+            paras = ["".join(t.text or "" for t in el.iter() if t.tag.endswith("}t")) for el in root.iter() if el.tag.endswith("}p")]
+            text = "\n".join(line for line in paras if line.strip())
+            return {"path": str(p), "format": "docx", "text": text[:max_chars]}
+        text = p.read_text(encoding="utf-8", errors="ignore")
+        return {"path": str(p), "format": ext.lstrip(".") or "text", "text": text[:max_chars]}
+
+    def analyze_csv_and_chart(self, csv_path: Path, *, chart_title: Optional[str] = None) -> Dict[str, Any]:
+        import matplotlib
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+        import pandas as pd
+
+        p = Path(csv_path).resolve()
+        if not p.is_file():
+            raise FileNotFoundError(f"CSV file not found: {p}")
+        df = pd.read_csv(p)
+        num_cols = list(df.select_dtypes(include="number").columns)
+        charts_dir = assert_dev_path_contained(self.ws / "data" / "deliverables" / "charts", self.ws)
+        charts_dir.mkdir(parents=True, exist_ok=True)
+        chart_path = assert_dev_path_contained(charts_dir / f"chart_{uuid.uuid4().hex[:8]}.png", self.ws)
+
+        fig, ax = plt.subplots(figsize=(8, 4.5), dpi=130)
+        if num_cols:
+            df[num_cols[:3]].head(25).plot(ax=ax)
+        else:
+            df.iloc[:, 0].astype(str).value_counts().head(10).plot(kind="bar", ax=ax)
+        ax.set_title(chart_title or p.stem)
+        ax.grid(True, alpha=0.25)
+        fig.tight_layout()
+        fig.savefig(chart_path)
+        plt.close(fig)
+
+        return {
+            "path": str(p),
+            "rows": int(len(df)),
+            "columns": list(df.columns),
+            "numeric_columns": num_cols,
+            "chart_path": str(chart_path),
+        }
+
+    def zip_path(self, source_path: Path, *, archive_name: Optional[str] = None) -> Dict[str, Any]:
+        src = Path(source_path).resolve()
+        if not src.exists():
+            raise FileNotFoundError(f"Source not found: {src}")
+        archives_dir = assert_dev_path_contained(self.ws / "data" / "deliverables" / "archives", self.ws)
+        archives_dir.mkdir(parents=True, exist_ok=True)
+        stem = Path(archive_name or src.stem).stem
+        out_base = assert_dev_path_contained(archives_dir / stem, self.ws)
+        if src.is_dir():
+            zip_file = shutil.make_archive(str(out_base), "zip", root_dir=str(src))
+        else:
+            zip_file = str(out_base) + ".zip"
+            with zipfile.ZipFile(zip_file, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                zf.write(src, arcname=src.name)
+        return {"status": "ZIPPED", "archive_path": zip_file}
+
+    def unzip_archive(self, archive_path: Path, *, dest_dir: Optional[Path] = None) -> Dict[str, Any]:
+        zp = Path(archive_path).resolve()
+        if not zp.is_file():
+            raise FileNotFoundError(f"Archive not found: {zp}")
+        target = assert_dev_path_contained(dest_dir or (self.ws / "data" / "deliverables" / "extracted" / zp.stem), self.ws)
+        target.mkdir(parents=True, exist_ok=True)
+        with zipfile.ZipFile(zp, "r") as zf:
+            for member in zf.namelist():
+                resolved_member = (target / member).resolve()
+                if not resolved_member.is_relative_to(target):
+                    raise PermissionError(f"Blocked unsafe zip path traversal entry: {member}")
+            zf.extractall(target)
+        return {"status": "EXTRACTED", "dest_dir": str(target)}
+
+    @staticmethod
+    def _validate_public_url(url: str) -> str:
+        parsed = urlparse(str(url or "").strip())
+        if parsed.scheme not in ("http", "https") or not parsed.hostname:
+            raise ValueError("URL must start with http:// or https://")
+        host = parsed.hostname.lower()
+        if host in ("localhost", "127.0.0.1", "::1"):
+            raise PermissionError("Blocked internal loopback URL fetch.")
+        try:
+            ip = ipaddress.ip_address(socket.gethostbyname(host))
+            if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved:
+                raise PermissionError(f"Blocked private/metadata IP target: {host}")
+        except OSError:
+            pass
+        return str(url).strip()
+
+    def summarize_webpage(
+        self,
+        url: str,
+        *,
+        fetcher: Optional[Callable[[str], str]] = None,
+        max_chars: int = 1200,
+    ) -> Dict[str, Any]:
+        import sys
+        clean_url = self._validate_public_url(url)
+        if fetcher is not None:
+            html = fetcher(clean_url)
+        else:
+            import requests
+            r = requests.get(clean_url, timeout=8.0, headers={"User-Agent": "MILO-Companion/1.0"})
+            r.raise_for_status()
+            html = r.text
+
+        for base in (self.ws, Path(__file__).resolve().parent.parent.parent):
+            deps = base / "data" / "py_deps"
+            if deps.is_dir() and str(deps) not in sys.path:
+                sys.path.insert(0, str(deps))
+        from bs4 import BeautifulSoup
+
+        soup = BeautifulSoup(html, "html.parser")
+        for tag in soup(["script", "style", "noscript"]):
+            tag.decompose()
+        title = (soup.title.string or "").strip() if soup.title and soup.title.string else clean_url
+        text = " ".join(soup.get_text(" ", strip=True).split())
+        return {"url": clean_url, "title": title[:160], "excerpt": text[:max_chars], "length": len(text)}
+
+    def list_running_apps(self, *, limit: int = 12) -> Dict[str, Any]:
+        if os.name != "nt":
+            return {"count": 0, "apps": []}
+        ps = (
+            f"Get-Process | Sort-Object WorkingSet64 -Descending | Select-Object -First {int(limit)} "
+            "ProcessName, Id, @{Name='RamMB';Expression={[math]::Round($_.WorkingSet64/1MB,1)}}, MainWindowTitle | ConvertTo-Json -Compress"
+        )
+        proc = subprocess.run(["powershell", "-NoProfile", "-Command", ps], capture_output=True, text=True, timeout=6)
+        import json
+        items = json.loads(proc.stdout or "[]")
+        if isinstance(items, dict):
+            items = [items]
+        return {"count": len(items), "apps": items}
+
+    def close_app(self, process_name: str, *, founder_approved: bool = False) -> Dict[str, Any]:
+        clean = Path(str(process_name or "").strip()).stem.lower()
+        if not clean:
+            raise ValueError("Process name required.")
+        if clean in PROTECTED_PROCESS_NAMES:
+            raise PermissionError(f"Blocked closing critical OS process '{clean}'.")
+        if not founder_approved:
+            raise PermissionError(f"Explicit founder confirmation required to close '{clean}'.")
+        if os.name == "nt":
+            subprocess.run(["taskkill", "/F", "/IM", f"{clean}.exe"], capture_output=True, check=False)
+        return {"status": "TERMINATED", "process": clean}
+
+    @staticmethod
+    def set_system_volume(action: str = "mute") -> Dict[str, Any]:
+        act = str(action or "mute").strip().lower()
+        vk_map = {"mute": 0xAD, "unmute": 0xAD, "down": 0xAE, "up": 0xAF}
+        if act not in vk_map:
+            raise ValueError("Supported volume actions: mute, unmute, up, down.")
+        if os.name == "nt":
+            vk = vk_map[act]
+            ctypes.windll.user32.keybd_event(vk, 0, 0, 0)
+            ctypes.windll.user32.keybd_event(vk, 0, 2, 0)
+        return {"status": "APPLIED", "volume_action": act}

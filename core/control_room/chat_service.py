@@ -531,13 +531,26 @@ class MiloChatService:
         user_msg = self._append_message(
             "founder", cleaned, mode="user_input", tokens_used=0, thread_id=active_tid, lane=eff_lane
         )
-        reply_text, reply_mode, tokens, meta = self._route_reply(
-            cleaned,
-            confirm_goal_submit=confirm_goal_submit,
-            allow_ai=allow_ai,
-            thread_id=active_tid,
-            lane=eff_lane,
-        )
+        try:
+            reply_text, reply_mode, tokens, meta = self._route_reply(
+                cleaned,
+                confirm_goal_submit=confirm_goal_submit,
+                allow_ai=allow_ai,
+                thread_id=active_tid,
+                lane=eff_lane,
+            )
+        except Exception as route_exc:
+            from ..self_dev.self_healer import SelfHealerWatchdog
+            diag = SelfHealerWatchdog(self.ws).diagnose_and_solve_error(str(route_exc))
+            reply_text = (
+                f"Hit an unexpected snag (`{type(route_exc).__name__}`), Daksh — here's the fix:\n"
+                f"- **Cause:** {diag['root_cause']}\n"
+                f"- **Recommended Fix:** {diag['recommended_solution']}\n"
+                f"- **Details:** `{route_exc}`"
+            )
+            reply_mode = "deterministic_self_healed_error"
+            tokens = 0
+            meta = {"self_healed": True, **diag}
         assistant_msg = self._append_message(
             "milo",
             reply_text,
@@ -1206,6 +1219,55 @@ class MiloChatService:
                 0,
                 {"ui_theme": theme_key},
             )
+
+        # 1j. Stage 12 Full-Laptop Everyday Utilities (URL reader, DOCX/PDF reader, CSV Chart, Zip, Apps, Volume)
+        m_url = re.match(r"^(?:read|summarize|fetch)\s+url\s+(https?://\S+)$", cleaned, re.IGNORECASE)
+        if m_url:
+            from ..operator.full_laptop_controller import FullLaptopController
+            res = FullLaptopController(self.ws).summarize_webpage(m_url.group(1))
+            return (f"**{res['title']}** (`{res['url']}`)\n\n{res['excerpt']}", "deterministic_url_summary", 0, res)
+
+        m_doc = re.match(r"^read\s+document\s+(.+)$", cleaned, re.IGNORECASE)
+        if m_doc:
+            from ..operator.full_laptop_controller import FullLaptopController
+            res = FullLaptopController(self.ws).read_any_document(Path(m_doc.group(1).strip("`\"'")))
+            return (f"**Document (`{res['format']}`):**\n```\n{res['text'][:1500]}\n```", "deterministic_document_read", 0, res)
+
+        m_csv = re.match(r"^chart\s+csv\s+(.+)$", cleaned, re.IGNORECASE)
+        if m_csv:
+            from ..operator.full_laptop_controller import FullLaptopController
+            res = FullLaptopController(self.ws).analyze_csv_and_chart(Path(m_csv.group(1).strip("`\"'")))
+            return (
+                f"**CSV Analysis & Chart Ready:** {res['rows']} row(s), columns `{', '.join(res['columns'])}`.\n"
+                f"Saved chart PNG → `{res['chart_path']}`.",
+                "deterministic_csv_chart",
+                0,
+                res,
+            )
+
+        m_zip = re.match(r"^zip\s+(.+)$", cleaned, re.IGNORECASE)
+        if m_zip:
+            from ..operator.full_laptop_controller import FullLaptopController
+            res = FullLaptopController(self.ws).zip_path(Path(m_zip.group(1).strip("`\"'")))
+            return (f"Created ZIP archive → `{res['archive_path']}`.", "deterministic_zip_created", 0, res)
+
+        m_unzip = re.match(r"^unzip\s+(.+)$", cleaned, re.IGNORECASE)
+        if m_unzip:
+            from ..operator.full_laptop_controller import FullLaptopController
+            res = FullLaptopController(self.ws).unzip_archive(Path(m_unzip.group(1).strip("`\"'")))
+            return (f"Extracted archive cleanly → `{res['dest_dir']}`.", "deterministic_unzip_extracted", 0, res)
+
+        if re.fullmatch(r"(?:running\s+apps|open\s+processes|list\s+running\s+apps)[.?!]*", lower):
+            from ..operator.full_laptop_controller import FullLaptopController
+            res = FullLaptopController(self.ws).list_running_apps()
+            lines = [f"- **{a.get('ProcessName')}** (PID `{a.get('Id')}`, {a.get('RamMB')} MB)" for a in res["apps"][:10]]
+            return (f"**Top Running Windows Apps ({res['count']}):**\n" + ("\n".join(lines) or "- None"), "deterministic_running_apps", 0, res)
+
+        m_vol = re.fullmatch(r"volume\s+(mute|unmute|up|down)[.?!]*", lower)
+        if m_vol:
+            from ..operator.full_laptop_controller import FullLaptopController
+            res = FullLaptopController(self.ws).set_system_volume(m_vol.group(1))
+            return (f"Laptop audio volume updated: **`{res['volume_action']}`**.", "deterministic_system_volume", 0, res)
 
         # Read-only executive review, before broad venture/goal routing.
         if re.fullmatch(
@@ -2110,7 +2172,7 @@ class MiloChatService:
                 )
 
         # 2b. Unified natural-language objective intake & intelligent capability routing
-        if re.search(r"\b(deploy|launch|portal|radar|research portal|remind|prioritize|objective|deadline)\b", lower) or re.search(r"\b(p[0-3]|#\w+|by \d{4}-\d{2}-\d{2})\b", lower):
+        if re.search(r"\b(execute\s+vertical\s+slice|run\s+unified\s+slice|research\s+portal)\b", lower) or re.search(r"\b(p[0-3]|#\w+|by \d{4}-\d{2}-\d{2})\b", lower):
             try:
                 from ..router.capability_router import CapabilityRouter, CapabilityType
                 plan = CapabilityRouter.route_objective(cleaned)
@@ -2217,7 +2279,7 @@ class MiloChatService:
             )
 
         # 3. Deterministic autonomy & capability transparency queries
-        if re.search(r"\b(autonomy|capability|capabilities|boundaries|boundary|what can you|help)\b", lower):
+        if re.search(r"\b(autonomy|boundaries|boundary|sandbox\s+status)\b", lower):
             appcontainer_ok = False
             try:
                 from ..self_dev.isolation import OSIsolationManager
@@ -2264,7 +2326,7 @@ class MiloChatService:
             )
 
         # 4. Deterministic engineering approval / M4 proposal / blocker queries
-        if any(k in lower for k in ("approval", "approve", "reject", "proposal", "m4", "get_stats", "blocked", "blocker", "decision", "gate", "pending code", "pending dev")):
+        if re.search(r"\b(pending\s+approvals?|pending\s+proposals?|approve\s+proposal|reject\s+proposal|m4|get_stats|blocked\s+tasks?|milestone\s+gate|pending\s+code|pending\s+dev)\b", lower):
             act_props = [p for p in pending_props if "DEMO" not in str(p.get("proposal_id") or "").upper()]
             demo_props = [p for p in pending_props if "DEMO" in str(p.get("proposal_id") or "").upper()]
             gates = snapshot.get("pending_subtask_gates", [])
