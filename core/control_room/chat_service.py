@@ -967,6 +967,49 @@ class MiloChatService:
                 "accounts": pool["total_accounts"],
             }
 
+        # 1g. Stage 6 End-to-End Trading Analysis & Emotional/Psychology-Aware Companion
+        m_trade = re.match(
+            r"^(?:(?:do|run|start|give)\s+)?(?:trading\s+(?:plan|analysis)\s*(?:for|on)?|analyze\s+(?:market|trading|crypto|stock|nifty|btc|eth|sol|gold|forex)?|(?:do|start)\s+trading)(?:\s+(.+))?$",
+            cleaned,
+            re.IGNORECASE,
+        )
+        if m_trade or re.search(r"\b(?:trading\s+journal|market\s+analysis|nifty\s+analysis|btc\s+analysis)\b", lower):
+            from ..business.trading_analyst import TradingAnalystEngine
+            sym = (m_trade.group(1) if m_trade and m_trade.group(1) else "") or (
+                "BTC/USDT" if "btc" in lower else "NIFTY50" if "nifty" in lower else "NIFTY / BTC"
+            )
+            eng = TradingAnalystEngine(self.ws)
+            if "journal" in lower:
+                j = eng.get_journal()
+                lines = [f"- `{a['analysis_id']}` **{a['symbol']}** ({a['market_class']}, risk `{a['risk_pct']}%`)" for a in j["recent"]]
+                body = "\n".join(lines) if lines else "- No trading analyses logged yet. Say `trading plan for NIFTY` or `analyze BTC`."
+                return (f"**Trading & Analysis Journal ({j['total']}):**\n{body}", "deterministic_trading_journal", 0, j)
+
+            plan = eng.build_analysis(symbol=sym)
+            fw = plan["framework"]
+            reply = (
+                f"**MILO End-to-End Trading Plan — `{plan['symbol']}`** (`{plan['market_class']}` · `{plan['timeframe']}`)\n\n"
+                f"1. **Macro & Regime:** {fw['1_macro_and_regime']}\n"
+                f"2. **Technical Structure:** {fw['2_structure_and_levels']}\n"
+                f"3. **Risk & Sizing:** {fw['3_risk_and_sizing']}\n"
+                f"4. **Scenario Matrix:**\n"
+                f"   - **Bullish:** {fw['4_scenarios']['bullish']}\n"
+                f"   - **Bearish:** {fw['4_scenarios']['bearish']}\n"
+                f"   - **No-Trade Filter:** {fw['4_scenarios']['no_trade']}\n\n"
+                f"*Saved as `{plan['analysis_id']}` (`{plan['execution_mode']}`). Connect live broker API + give explicit confirmation when ready for real execution.*"
+            )
+            return reply, "deterministic_trading_analysis", 0, plan
+
+        if re.search(r"\b(?:i\s+am|i'm|feel(?:ing)?|bahut|bohot)\s+(?:stressed|overwhelmed|tired|exhausted|frustrated|demotivated|low|confused)\b", lower):
+            return (
+                "Main samajh raha hoon, Daksh — jab bahut saari cheezein ek saath chal rahi hoti hain toh mental load heavy lagta hai. "
+                "Ek kaam karte hain: abhi sab kuch khud mat uthao. Mujhe bas **1 cheez** batao jo aaj sabse zyada important hai — "
+                "chahe client outreach ho, reminders, ya koi laptop task — main usko step-by-step handle karunga jab tak tum relax karte ho.",
+                "deterministic_empathetic_companion",
+                0,
+                {"mood": "supportive"},
+            )
+
         # Read-only executive review, before broad venture/goal routing.
         if re.fullmatch(
             r"(?:(?:show|give)(?:\s+me)?(?:\s+(?:my|the))?\s+(?:business|executive|ceo)\s+"

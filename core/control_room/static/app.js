@@ -608,15 +608,19 @@
     }
   }
 
-  /* CLEAN CONVERSATION STREAM (ZERO DEV TOKEN/PROVIDER CLUTTER IN BUBBLES) */
+  /* CLEAN CONVERSATION STREAM (HIDE TIMING & INTERMEDIATE DETAILS BY DEFAULT) */
   function buildConversationNodes(messages) {
     const frag = document.createDocumentFragment();
     for (const m of messages || []) {
       const turn = el("div", `turn ${m.role === "founder" ? "turn-founder" : "turn-milo"}`);
       const meta = el("div", "turn-meta");
       meta.appendChild(el("span", "turn-sender", m.role === "founder" ? "Daksh" : "MILO"));
-      const rightMeta = el("div", "row-gap");
-      rightMeta.appendChild(el("span", "subtle-id", formatTime(m.created_at)));
+      const rightMeta = el("div", "row-gap turn-actions");
+      const timeTag = el("span", "subtle-id turn-detail-only", formatTime(m.created_at));
+      rightMeta.appendChild(timeTag);
+      if (m.mode && m.role !== "founder") {
+        rightMeta.appendChild(el("span", "subtle-id turn-detail-only", m.mode.replace(/^deterministic_/, "")));
+      }
       if (m.role !== "founder" && m.content) {
         const spkBtn = el("button", "btn btn-subtle btn-xs voice-btn", "Speak");
         spkBtn.type = "button";
@@ -802,6 +806,7 @@
       const starters = el("div", "starter-chips");
       for (const [label, promptText] of [
         ["Guide me — what's next?", "guide me"],
+        ["Trading Plan: NIFTY / BTC", "trading plan for NIFTY / BTC"],
         ["What's my schedule today?", "Aaj mera kya schedule hai?"],
         ["Business & Outreach", "outreach status"],
         ["Feature Builder Backlog", "feature backlog"],
@@ -819,6 +824,18 @@
 
     const stream = el("div", "thread-list full-height");
     stream.appendChild(buildConversationNodes(msgs));
+    if (state.aiRequestInFlight) {
+      const banner = el("div", "milo-thinking-banner");
+      banner.setAttribute("role", "status");
+      banner.appendChild(el("span", "milo-thinking-orb"));
+      banner.appendChild(el("span", "", "MILO is working on that"));
+      const dots = el("span", "milo-thinking-dots");
+      dots.appendChild(document.createElement("span"));
+      dots.appendChild(document.createElement("span"));
+      dots.appendChild(document.createElement("span"));
+      banner.appendChild(dots);
+      stream.appendChild(banner);
+    }
     pane.appendChild(stream);
 
     const dock = el("div", "composer-dock");
@@ -852,12 +869,9 @@
 
   async function sendChatMessage(text, confirmGoalSubmit) {
     await stopSpeaking(true);
-    const aiRequested = Boolean(state.allowAi);
-    if (aiRequested) {
-      state.aiRequestInFlight = true;
-      syncLivePresenceMarks();
-      if (state.activeView === "chat") renderChat();
-    }
+    state.aiRequestInFlight = true;
+    syncLivePresenceMarks();
+    if (state.activeView === "chat") renderChat();
     try {
       const res = await apiFetch("/api/chat", {
         method: "POST",
@@ -1797,6 +1811,13 @@
     document.getElementById("btn-home-brand").addEventListener("click", () => switchView("chat"));
     document.getElementById("btn-new-chat").addEventListener("click", startNewConversation);
     document.getElementById("btn-toggle-sidebar").addEventListener("click", toggleSidebar);
+    const detailsBtn = document.getElementById("btn-details-toggle");
+    if (detailsBtn) {
+      detailsBtn.addEventListener("click", () => {
+        const on = document.body.classList.toggle("show-turn-details");
+        detailsBtn.classList.toggle("active", on);
+      });
+    }
     document.getElementById("btn-focus-mode").addEventListener("click", toggleFocusMode);
     document.getElementById("top-presence-pill").addEventListener("click", () => switchView("activity"));
     document.getElementById("drawer-close-btn").addEventListener("click", closeDrawer);
