@@ -869,6 +869,7 @@
 
   async function sendChatMessage(text, confirmGoalSubmit) {
     await stopSpeaking(true);
+    const aiRequested = Boolean(state.allowAi);
     state.aiRequestInFlight = true;
     syncLivePresenceMarks();
     if (state.activeView === "chat") renderChat();

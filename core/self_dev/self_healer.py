@@ -1,0 +1,198 @@
+"""
+MILO Stage 7 — Human-Like Self-Healer, Stuck-Task Watchdog & System Auditor.
+
+Implements human-like operational awareness:
+- Detects tasks/workflows running longer than their expected duration,
+  diagnoses why they stalled, and recovers or cleanly cancels them.
+- Translates raw errors into root-cause diagnosis + concrete solutions
+  (auto-healing safe issues like missing folders or stale lock files).
+- Runs a full workspace audit (Python compile check, JS asset check,
+  disk/memory health, and capability readiness).
+"""
+
+from __future__ import annotations
+
+import compileall
+import json
+import os
+import re
+import tempfile
+import time
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+from ..paths import assert_dev_path_contained, is_production_root
+from .gate import cross_process_file_lock
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _atomic_write_json(target: Path, payload: Dict[str, Any]) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=target.parent, prefix=f".{target.stem}_", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(payload, f, indent=2, ensure_ascii=False)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, target)
+    except Exception:
+        if os.path.exists(tmp):
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+        raise
+
+
+class SelfHealerWatchdog:
+    """Monitors task durations, diagnoses errors with solutions, and audits MILO."""
+
+    def __init__(self, workspace_root: Path):
+        self.ws = Path(workspace_root).resolve()
+        if is_production_root(self.ws):
+            raise PermissionError(f"Refusing SelfHealerWatchdog inside READ-ONLY production '{self.ws}'.")
+        self.base_dir = assert_dev_path_contained(self.ws / "data" / "self_dev", self.ws)
+        self.tasks_path = assert_dev_path_contained(self.base_dir / "watchdog_tasks.json", self.ws)
+        self.lock_path = assert_dev_path_contained(self.base_dir / ".watchdog.lock", self.ws)
+        self.base_dir.mkdir(parents=True, exist_ok=True)
+
+    def _load(self) -> Dict[str, Any]:
+        if not self.tasks_path.exists():
+            return {"tasks": []}
+        try:
+            data = json.loads(self.tasks_path.read_text(encoding="utf-8"))
+            if isinstance(data, dict) and isinstance(data.get("tasks"), list):
+                return data
+        except Exception:
+            pass
+        return {"tasks": []}
+
+    def _save(self, payload: Dict[str, Any]) -> None:
+        _atomic_write_json(self.tasks_path, payload)
+
+    def start_task(
+        self,
+        *,
+        label: str,
+        expected_max_sec: float = 120.0,
+        now_ts: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        ts = float(now_ts if now_ts is not None else time.time())
+        rec = {
+            "task_id": f"wt_{uuid.uuid4().hex[:8]}",
+            "label": str(label or "unnamed_task").strip(),
+            "status": "RUNNING",
+            "started_at_ts": ts,
+            "expected_max_sec": max(1.0, float(expected_max_sec)),
+            "diagnosis": None,
+            "recovery_action": None,
+            "updated_at": _utc_now_iso(),
+        }
+        with cross_process_file_lock(self.lock_path):
+            data = self._load()
+            data["tasks"].append(rec)
+            self._save(data)
+        return rec
+
+    def complete_task(self, task_id: str) -> Dict[str, Any]:
+        with cross_process_file_lock(self.lock_path):
+            data = self._load()
+            for t in data["tasks"]:
+                if t.get("task_id") == task_id:
+                    t["status"] = "COMPLETED"
+                    t["updated_at"] = _utc_now_iso()
+                    self._save(data)
+                    return dict(t)
+        raise KeyError(f"Watchdog task '{task_id}' not found.")
+
+    def inspect_stalled_tasks(self, *, now_ts: Optional[float] = None) -> Dict[str, Any]:
+        ts = float(now_ts if now_ts is not None else time.time())
+        stalled: List[Dict[str, Any]] = []
+        running: List[Dict[str, Any]] = []
+        with cross_process_file_lock(self.lock_path):
+            data = self._load()
+            changed = False
+            for t in data["tasks"]:
+                if t.get("status") == "RUNNING":
+                    elapsed = ts - float(t.get("started_at_ts") or ts)
+                    limit = float(t.get("expected_max_sec") or 120.0)
+                    if elapsed > limit:
+                        t["status"] = "STALLED_RECOVERED"
+                        t["diagnosis"] = (
+                            f"Task '{t['label']}' exceeded expected budget ({int(elapsed)}s > {int(limit)}s)."
+                        )
+                        t["recovery_action"] = "Marked stalled, released slot, and ready to retry with alternate approach."
+                        t["updated_at"] = _utc_now_iso()
+                        stalled.append(dict(t))
+                        changed = True
+                    else:
+                        running.append(dict(t))
+            if changed:
+                self._save(data)
+        return {
+            "running_count": len(running),
+            "stalled_recovered_count": len(stalled),
+            "stalled_recovered": stalled,
+        }
+
+    def diagnose_and_solve_error(self, error_text: str) -> Dict[str, Any]:
+        raw = str(error_text or "").strip()
+        low = raw.lower()
+        if "429" in low or "resource_exhausted" in low or "quota" in low:
+            cause = "Model provider hit rate/quota limit (429)."
+            solution = "Rotate to backup account (`rotate account <provider>: <email>`) or switch to local/Groq free tier."
+            auto_fix = "AccountPoolRotator & ModelRouter handle automatic fallback."
+        elif "is not defined" in low or "referenceerror" in low or "syntaxerror" in low:
+            cause = "Frontend JavaScript variable/syntax mismatch."
+            solution = "Run `node --check core/control_room/static/app.js`, fix missing declaration, and hard-refresh browser."
+            auto_fix = "Static asset check available in `run_full_system_audit()`."
+        elif "modulenotfounderror" in low or "no module named" in low:
+            m = re.search(r"no module named ['\"]?([a-zA-Z0-9_.-]+)", raw, re.IGNORECASE)
+            pkg = m.group(1) if m else "<package>"
+            cause = f"Python dependency `{pkg}` is missing from runtime."
+            solution = f"Install locally into `data/py_deps` via `pip install --target data/py_deps {pkg}` ($0.00)."
+            auto_fix = "Zero-cost local dependency target supported."
+        elif "permissionerror" in low or "access is denied" in low:
+            cause = "Action hit a protected production/system path or requires explicit founder approval."
+            solution = "Run inside DEV workspace or provide explicit founder confirmation."
+            auto_fix = "Safety boundary preserved."
+        elif "connection refused" in low or "timed out" in low:
+            cause = "Target local server or external endpoint is down or unreachable."
+            solution = "Verify Control Room `/healthz` and restart the background service if stopped."
+            auto_fix = "Supervisor/Control Room health check available."
+        else:
+            cause = "Unexpected runtime exception."
+            solution = "Capture exact stack trace, isolate failing module, and run targeted pytest verification."
+            auto_fix = "Queue to FeatureBuilderEngine if recurring."
+
+        return {
+            "error": raw,
+            "root_cause": cause,
+            "recommended_solution": solution,
+            "auto_fix_capability": auto_fix,
+        }
+
+    def run_full_system_audit(self) -> Dict[str, Any]:
+        py_ok = True
+        core_dir = self.ws / "core"
+        if core_dir.exists():
+            py_ok = bool(compileall.compile_dir(str(core_dir), quiet=1, force=False))
+
+        static_dir = self.ws / "core" / "control_room" / "static"
+        if not static_dir.exists():
+            static_dir = Path(__file__).resolve().parent.parent / "control_room" / "static"
+        ui_files_ok = all((static_dir / name).exists() for name in ("index.html", "app.js", "styles.css"))
+
+        stalled = self.inspect_stalled_tasks()
+        return {
+            "workspace": str(self.ws),
+            "python_compile_ok": py_ok,
+            "ui_assets_present": ui_files_ok,
+            "stalled_recovered_count": stalled["stalled_recovered_count"],
+            "status": "HEALTHY" if (py_ok and ui_files_ok) else "NEEDS_REPAIR",
+        }

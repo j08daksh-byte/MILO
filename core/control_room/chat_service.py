@@ -1010,6 +1010,75 @@ class MiloChatService:
                 {"mood": "supportive"},
             )
 
+        # 1h. Stage 7 Self-Healer Watchdog, System Audit & Full Laptop Operator
+        if re.fullmatch(r"(?:system\s+audit|health\s+check|check\s+errors|audit\s+milo)[.?!]*", lower):
+            from ..self_dev.self_healer import SelfHealerWatchdog
+            aud = SelfHealerWatchdog(self.ws).run_full_system_audit()
+            reply = (
+                f"**MILO System Audit — `{aud['status']}`:**\n"
+                f"- **Python Syntax (`core/`):** `{'OK' if aud['python_compile_ok'] else 'ERROR'}`\n"
+                f"- **UI Assets (`index.html`, `app.js`, `styles.css`):** `{'OK' if aud['ui_assets_present'] else 'MISSING'}`\n"
+                f"- **Stalled Tasks Recovered:** `{aud['stalled_recovered_count']}`"
+            )
+            return reply, "deterministic_system_audit", 0, aud
+
+        m_diag = re.match(r"^(?:fix|diagnose)\s+error\s*[:\-]\s*(.+)$", cleaned, re.IGNORECASE)
+        if m_diag:
+            from ..self_dev.self_healer import SelfHealerWatchdog
+            d = SelfHealerWatchdog(self.ws).diagnose_and_solve_error(m_diag.group(1))
+            reply = (
+                f"**Error Diagnosis & Solution:**\n"
+                f"- **Root Cause:** {d['root_cause']}\n"
+                f"- **Solution:** {d['recommended_solution']}\n"
+                f"- **Auto-Capability:** {d['auto_fix_capability']}"
+            )
+            return reply, "deterministic_error_diagnosis", 0, d
+
+        if re.fullmatch(r"(?:check\s+stalled\s+tasks|watchdog\s+status)[.?!]*", lower):
+            from ..self_dev.self_healer import SelfHealerWatchdog
+            st = SelfHealerWatchdog(self.ws).inspect_stalled_tasks()
+            return (
+                f"**Task Watchdog:** {st['running_count']} running, {st['stalled_recovered_count']} stalled task(s) diagnosed & recovered.",
+                "deterministic_watchdog_status",
+                0,
+                st,
+            )
+
+        if re.fullmatch(r"(?:take\s+screenshot|screen\s+dekho|capture\s+screen)[.?!]*", lower):
+            from ..operator.full_laptop_controller import FullLaptopController
+            res = FullLaptopController(self.ws).take_screenshot()
+            return (
+                f"Captured live screen (`{res['width']}x{res['height']}`) → `{res['path']}`.",
+                "deterministic_laptop_screenshot",
+                0,
+                res,
+            )
+
+        if re.fullmatch(r"(?:laptop\s+status|system\s+specs|battery\s+cpu\s+ram)[.?!]*", lower):
+            from ..operator.full_laptop_controller import FullLaptopController
+            t = FullLaptopController(self.ws).get_laptop_telemetry()
+            reply = (
+                f"**Laptop Telemetry (`{t['os']}`):**\n"
+                f"- **CPU Cores:** {t['cpu_count']}\n"
+                f"- **RAM:** {t['ram_free_gb']} GB free / {t['ram_total_gb']} GB total\n"
+                f"- **Disk (`{self.ws.drive}`):** {t['disk_free_gb']} GB free / {t['disk_total_gb']} GB total"
+            )
+            return reply, "deterministic_laptop_telemetry", 0, t
+
+        m_find = re.match(r"^find\s+file\s+(.+)$", cleaned, re.IGNORECASE)
+        if m_find:
+            from ..operator.full_laptop_controller import FullLaptopController
+            res = FullLaptopController(self.ws).find_files(m_find.group(1).strip())
+            lines = [f"- `{p}`" for p in res["matches"][:10]]
+            body = "\n".join(lines) if lines else "- No matching files found in workspace/Desktop/Documents/Downloads."
+            return (f"**Found {res['count']} file(s) matching `{res['query']}`:**\n{body}", "deterministic_laptop_find_file", 0, res)
+
+        m_pdf = re.match(r"^make\s+pdf\s+report\s*[:\-]\s*(.+?)\s*\|\s*(.+)$", cleaned, re.IGNORECASE | re.DOTALL)
+        if m_pdf:
+            from ..operator.full_laptop_controller import FullLaptopController
+            res = FullLaptopController(self.ws).create_pdf_report(title=m_pdf.group(1).strip(), body=m_pdf.group(2).strip())
+            return (f"Created PDF report **{res['title']}** → `{res['path']}`.", "deterministic_laptop_pdf_report", 0, res)
+
         # Read-only executive review, before broad venture/goal routing.
         if re.fullmatch(
             r"(?:(?:show|give)(?:\s+me)?(?:\s+(?:my|the))?\s+(?:business|executive|ceo)\s+"
