@@ -1449,17 +1449,17 @@
     const cons = econ.rolling_5h_consumption || {};
 
     const head = el("div", "surface-head");
-    head.appendChild(el("h1", "section-heading", "Settings & Appearance"));
-    const refreshBtn = el("button", "btn btn-subtle btn-sm", "Refresh Diagnostics");
-    refreshBtn.type = "button";
-    refreshBtn.addEventListener("click", () => loadSystem(true));
-    head.appendChild(refreshBtn);
+    head.appendChild(el("h1", "section-heading", "Settings"));
+    const backBtn = el("button", "btn btn-subtle btn-sm", "Back to Chat");
+    backBtn.type = "button";
+    backBtn.addEventListener("click", () => switchView("chat"));
+    head.appendChild(backBtn);
     pane.appendChild(head);
 
-    // 0. Appearance, Theme, Reveal Mode & Companion Status (Moved here from top bar)
+    // 1. Clean General & Appearance Card (ChatGPT-style clean toggles)
     const appCard = el("div", "surface");
     const appHead = el("div", "surface-head");
-    appHead.appendChild(el("h2", "surface-title", "Appearance, Theme & Status"));
+    appHead.appendChild(el("h2", "surface-title", "Appearance & Theme"));
     const statusLabel = (state.overview?.presence?.label || "Ready").toUpperCase() === "IDLE" ? "Ready" : (state.overview?.presence?.label || "Ready");
     appHead.appendChild(el("span", tagClassForState(health.state), statusLabel));
     appCard.appendChild(appHead);
@@ -1476,68 +1476,83 @@
     }
     appCard.appendChild(themeRow);
 
-    const fxRow = el("div", "row-gap");
-    fxRow.style.marginTop = "10px";
-    const revSetBtn = el("button", "btn btn-subtle btn-sm", state.reverseReveal ? "Reveal: Color → B&W (Light)" : "Reveal: B&W → Color (Dark)");
-    revSetBtn.type = "button";
-    revSetBtn.addEventListener("click", () => {
-      applyOnePieceTheme(state.activeOpTheme || "gear5_luffy", !state.reverseReveal);
-      renderSystem();
-    });
-    fxRow.appendChild(revSetBtn);
+    const makeToggle = (label, checked, onChange) => {
+      const row = el("label", "toggle-row");
+      row.appendChild(el("span", "", label));
+      const inp = document.createElement("input");
+      inp.type = "checkbox";
+      inp.checked = Boolean(checked);
+      inp.addEventListener("change", () => onChange(inp.checked, inp));
+      row.appendChild(inp);
+      return row;
+    };
 
-    const fxSetBtn = el("button", "btn btn-subtle btn-sm", document.body.classList.contains("op-calm-mode") ? "FX: Calm Focus" : "FX: Liquid + Particles");
-    fxSetBtn.type = "button";
-    fxSetBtn.addEventListener("click", () => {
-      document.body.classList.toggle("op-calm-mode");
-      renderSystem();
-    });
-    fxRow.appendChild(fxSetBtn);
-
-    const detSetBtn = el("button", "btn btn-subtle btn-sm", document.body.classList.contains("show-turn-details") ? "Message Details: Shown" : "Message Details: Hidden");
-    detSetBtn.type = "button";
-    detSetBtn.addEventListener("click", () => {
-      document.body.classList.toggle("show-turn-details");
-      renderSystem();
-    });
-    fxRow.appendChild(detSetBtn);
-    appCard.appendChild(fxRow);
+    appCard.appendChild(
+      makeToggle("Color in front (Light Glass)", Boolean(state.reverseReveal), (val) => {
+        applyOnePieceTheme(state.activeOpTheme || "gear5_luffy", val);
+        renderSystem();
+      })
+    );
+    appCard.appendChild(
+      makeToggle("Liquid cursor & animations", !document.body.classList.contains("op-calm-mode"), (val) => {
+        document.body.classList.toggle("op-calm-mode", !val);
+        renderSystem();
+      })
+    );
+    appCard.appendChild(
+      makeToggle("Show message details & timings", document.body.classList.contains("show-turn-details"), (val) => {
+        document.body.classList.toggle("show-turn-details", val);
+        renderSystem();
+      })
+    );
     pane.appendChild(appCard);
 
-    // 1. Voice & Privacy Settings (Cloud STT Opt-In + Local SAPI Status)
+    // 2. Clean Voice & Alerts Card
     const vCard = el("div", "surface");
-    vCard.appendChild(el("h2", "surface-title", "Voice Privacy & Speech Controls"));
-    const caps = state.voiceCaps || {};
+    vCard.appendChild(el("h2", "surface-title", "Voice & Alerts"));
     vCard.appendChild(
-      el(
-        "div",
-        "subtle-id",
-        `Local SAPI5 TTS: ${caps.sapi_tts_available ? `${(caps.sapi_voices || []).length} installed voice(s)` : "unavailable"} · Backend Secret Screening: ${caps.secret_check_enforced ? "Enforced before playback" : "Active"}`
-      )
+      makeToggle("Voice dictation (microphone)", Boolean(state.cloudSttOptIn), async (val, inp) => {
+        try {
+          const res = await apiFetch("/api/voice/preferences", {
+            method: "POST",
+            body: JSON.stringify({ cloud_stt_opt_in: val }),
+          });
+          state.cloudSttOptIn = Boolean(res.cloud_stt_opt_in);
+          showToast(state.cloudSttOptIn ? "Voice dictation enabled." : "Voice dictation disabled.");
+        } catch (err) {
+          inp.checked = Boolean(state.cloudSttOptIn);
+          showToast(err.message, true);
+        }
+      })
     );
-    const sttRow = el("label", "toggle-row");
-    sttRow.appendChild(el("span", "", "Browser cloud speech dictation opt-in (external speech service)"));
-    const sttChk = document.createElement("input");
-    sttChk.type = "checkbox";
-    sttChk.checked = Boolean(state.cloudSttOptIn);
-    sttChk.addEventListener("change", async () => {
+    const beepRow = el("div", "row-gap");
+    const testBeepBtn = el("button", "btn btn-subtle btn-sm", "Test 3-Beep Alert");
+    testBeepBtn.type = "button";
+    testBeepBtn.addEventListener("click", async () => {
       try {
-        const res = await apiFetch("/api/voice/preferences", {
-          method: "POST",
-          body: JSON.stringify({ cloud_stt_opt_in: sttChk.checked }),
-        });
-        state.cloudSttOptIn = Boolean(res.cloud_stt_opt_in);
-        showToast(state.cloudSttOptIn ? "Cloud browser dictation opted in." : "Cloud browser dictation disabled.");
+        await apiFetch("/api/audio/test", { method: "POST" });
+        showToast("3-Beep attention test triggered.");
       } catch (err) {
-        sttChk.checked = Boolean(state.cloudSttOptIn);
         showToast(err.message, true);
       }
     });
-    sttRow.appendChild(sttChk);
-    vCard.appendChild(sttRow);
+    beepRow.appendChild(testBeepBtn);
+    vCard.appendChild(beepRow);
     pane.appendChild(vCard);
 
-    // 2. Background Supervisor Engineering Controls
+    // 3. Collapsed Developer & Engineering Controls Accordion (Hidden until clicked)
+    const devAcc = el("details", "surface disclosure");
+    devAcc.appendChild(el("summary", "", "Developer & Advanced Diagnostics (API keys, Supervisor, Logs)"));
+    const devInner = el("div", "stack-gap");
+    devInner.style.marginTop = "12px";
+
+    const refRow = el("div", "row-gap");
+    const refreshBtn = el("button", "btn btn-subtle btn-sm", "Refresh Runtime Diagnostics");
+    refreshBtn.type = "button";
+    refreshBtn.addEventListener("click", () => loadSystem(true));
+    refRow.appendChild(refreshBtn);
+    devInner.appendChild(refRow);
+
     const cSurf = el("div", "surface");
     const ch = el("div", "surface-head");
     ch.appendChild(el("h2", "surface-title", "Background Supervisor & Lifecycle"));
@@ -1568,98 +1583,22 @@
     btns.appendChild(rB);
     btns.appendChild(sB);
     cSurf.appendChild(btns);
-    pane.appendChild(cSurf);
+    devInner.appendChild(cSurf);
 
-    // 3. Model Attribution, Token Counts & Quota Telemetry (Moved out of Chat bubbles!)
     const diagCard = el("div", "surface");
     diagCard.appendChild(el("h2", "surface-title", "Model Attribution, Tokens & Quota Telemetry"));
     diagCard.appendChild(
       el(
         "div",
         "mono",
-        `Mode: ${econ.economy_mode || "-"} · 5h Tokens: ${cons.total_tokens_window ?? 0} · Calls: ${cons.total_calls_window ?? 0} · Spend: $${Number(econ.incremental_spend_usd || 0).toFixed(2)}`
+        `Mode: ${econ.economy_mode || "-"} · 5h Tokens: ${cons.total_tokens_window ?? 0} · Calls: ${cons.total_calls_window ?? 0}`
       )
     );
-    const aiTurns = (state.chatMessages || []).filter((m) => m.role !== "founder");
-    if (aiTurns.length) {
-      const detTok = el("details", "disclosure");
-      detTok.appendChild(el("summary", "", `Inspect per-turn routing & tokens (${aiTurns.length} recent turns)`));
-      const list = el("div", "stack-gap");
-      for (const m of aiTurns.slice(-10)) {
-        const meta = m.metadata || {};
-        const prov = meta.provider ? `${meta.provider}:${meta.model || ""}` : "local";
-        list.appendChild(
-          el("div", "subtle-id", `${formatTime(m.created_at)} · mode=${m.mode} · provider=${prov} · tokens=${m.tokens_used || 0}`)
-        );
-      }
-      detTok.appendChild(list);
-      diagCard.appendChild(detTok);
-    }
-    pane.appendChild(diagCard);
+    devInner.appendChild(diagCard);
 
-    // 4. Dev & Synthetic Conversation Archive + Historical Demo Proposals (Separated cleanly!)
-    const archCard = el("div", "surface");
-    archCard.appendChild(el("h2", "surface-title", "Archived Dev & Synthetic Test Records (Preserved Untouched)"));
-    const archThreads = state.archiveThreads || [];
-    if (!archThreads.length) {
-      archCard.appendChild(el("p", "muted-copy", "No separated dev/synthetic conversation archives recorded."));
-    } else {
-      for (const at of archThreads) {
-        const det = el("details", "disclosure");
-        det.appendChild(el("summary", "", `${at.title} (${at.message_count} messages · lane=${at.lane})`));
-        const inner = el("div", "stack-gap");
-        const loadBtn = el("button", "btn btn-subtle btn-sm", "Load Archive Transcript");
-        loadBtn.type = "button";
-        const box = el("div", "stack-gap");
-        loadBtn.addEventListener("click", async () => {
-          const data = await apiFetch(`/api/chat?limit=80&thread_id=${encodeURIComponent(at.thread_id)}&lane=dev_synthetic`);
-          clearNode(box);
-          for (const am of data.messages || []) {
-            box.appendChild(
-              el("div", "subtle-id", `[${am.role}] (${am.mode}, ${am.tokens_used || 0} tok): ${String(am.content || "").slice(0, 140)}`)
-            );
-          }
-        });
-        inner.appendChild(loadBtn);
-        inner.appendChild(box);
-        det.appendChild(inner);
-        archCard.appendChild(det);
-      }
-    }
-    pane.appendChild(archCard);
-
-    // 5. Engineering Missions, Allowlisted Test Presets & Timeline
-    if (state.missions) {
-      const mCard = el("div", "surface");
-      mCard.appendChild(el("h2", "surface-title", "Engineering Missions & Test Presets"));
-      const presetsDet = el("details", "disclosure");
-      presetsDet.appendChild(el("summary", "", "Allowlisted Self-Dev Presets & Goal Intake"));
-      const pWrap = el("div", "row-gap");
-      const pBtn = el("button", "btn btn-subtle btn-sm", "Run Autonomy Status Check");
-      pBtn.type = "button";
-      pBtn.addEventListener("click", () => {
-        switchView("chat").then(() => sendChatMessage("Explain MILO's autonomy boundaries and capabilities", false));
-      });
-      pWrap.appendChild(pBtn);
-      presetsDet.appendChild(pWrap);
-      mCard.appendChild(presetsDet);
-
-      for (const ms of (state.missions.missions || []).slice(0, 6)) {
-        const row = el("div", "row-item");
-        const top = el("div", "row-between nowrap");
-        top.appendChild(el("strong", "", cleanDisplayTitle(ms)));
-        top.appendChild(el("span", tagClassForState(ms.state), ms.state));
-        row.appendChild(top);
-        row.appendChild(el("div", "subtle-id", `ID: ${ms.milestone_id} · Updated ${formatTime(ms.updated_at)}`));
-        mCard.appendChild(row);
-      }
-      pane.appendChild(mCard);
-    }
-
-    // 6. Credentials & DPAPI Vault + Scheduled Task + Server Logs
     if (state.credentials) {
       const credCard = el("div", "surface");
-      credCard.appendChild(el("h2", "surface-title", "Credentials & Provider Eligibility"));
+      credCard.appendChild(el("h2", "surface-title", "API Keys & Provider Setup"));
       for (const p of Object.values(state.credentials.providers || {})) {
         const row = el("div", "row-item");
         const leftCol = el("div", "stack-gap");
@@ -1667,7 +1606,7 @@
         leftCol.appendChild(el("div", "subtle-id", `${p.privacy_note}${p.block_reason ? " · Hold: " + p.block_reason : ""}`));
         row.appendChild(leftCol);
         row.appendChild(
-          el("span", p.eligible ? "tag tag-ok" : (p.credential_present ? "tag tag-warn" : "tag"), p.eligible ? `Eligible (${p.credential_source})` : (p.credential_present ? "Present / Held" : "Missing"))
+          el("span", p.eligible ? "tag tag-ok" : (p.credential_present ? "tag tag-warn" : "tag"), p.eligible ? "Eligible" : (p.credential_present ? "Present / Held" : "Missing"))
         );
         credCard.appendChild(row);
       }
@@ -1684,8 +1623,8 @@
       kIn.type = "password";
       kIn.className = "input";
       kIn.autocomplete = "off";
-      kIn.placeholder = "Paste API key (encrypted via Windows DPAPI)";
-      const saveBtn = el("button", "btn btn-accent btn-sm", "Save Locally");
+      kIn.placeholder = "Paste API key (encrypted locally)";
+      const saveBtn = el("button", "btn btn-accent btn-sm", "Save Key");
       saveBtn.type = "submit";
       onbForm.appendChild(pSel);
       onbForm.appendChild(kIn);
@@ -1707,14 +1646,17 @@
         }
       });
       credCard.appendChild(onbForm);
-      pane.appendChild(credCard);
+      devInner.appendChild(credCard);
     }
 
     const logCard = el("div", "surface");
     logCard.appendChild(el("h2", "surface-title", `Server Logs & Scheduled Task (${sched.state || "-"})`));
     const logs = sys.server_logs || [];
     logCard.appendChild(el("pre", "log-pre", logs.length ? logs.join("\n") : "No server log entries recorded yet."));
-    pane.appendChild(logCard);
+    devInner.appendChild(logCard);
+
+    devAcc.appendChild(devInner);
+    pane.appendChild(devAcc);
   }
 
   async function runControlAction(action, requireConfirm) {

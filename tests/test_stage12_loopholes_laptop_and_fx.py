@@ -102,7 +102,7 @@ def test_chat_service_loophole_fixes_self_healer_and_ui_fx(tmp_path: Path) -> No
     assert "app-shell sidebar-collapsed" in html
     assert "btn-quick-settings" in html
     assert "btn-focus-mode" not in html
-    assert "Appearance, Theme & Status" in js
+    assert "Appearance & Theme" in js
     assert "Ask MILO to Fix" in js
     assert "minimal-hero" in js
     assert AntiAISlopDetector().audit_directory(static_dir)["ai_slop_score"] == 0
