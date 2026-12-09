@@ -35,8 +35,8 @@ def test_interactive_cursor_processing_and_poster_assets() -> None:
     js = (static_dir / "app.js").read_text(encoding="utf-8")
     css = (static_dir / "styles.css").read_text(encoding="utf-8")
 
-    assert "poster-deck" in js
-    assert "milo-processing" in js
+    assert "minimal-hero" in js
+    assert "spawnCharacterParticles" in js
     assert "--cursor-x" in js
     assert "beamSlide" in css
-    assert "poster-card" in css
+    assert "op-light-glass" in css

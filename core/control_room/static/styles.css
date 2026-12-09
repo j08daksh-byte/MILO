@@ -2521,13 +2521,73 @@ body.milo-processing .workspace-stage::after {
   z-index: 0;
 }
 
-#op-svg-bw {
+#op-svg-base {
   opacity: 0.94;
   transition: opacity 400ms ease;
 }
 
-#op-svg-color {
+#op-svg-reveal {
   opacity: 1;
+}
+
+/* Light Glass Mode (when Color-front / Light glass is active) */
+body.op-light-glass .workspace-stage,
+body.op-light-glass .ambient-header {
+  color: #0f172a;
+}
+
+body.op-light-glass .ambient-header {
+  background: rgba(248, 250, 252, 0.72);
+  border-bottom-color: rgba(15, 23, 42, 0.12);
+}
+
+body.op-light-glass .ambient-header .btn-subtle,
+body.op-light-glass .ambient-header .presence-pill,
+body.op-light-glass .header-crumb {
+  color: #0f172a;
+  background: rgba(255, 255, 255, 0.72);
+  border-color: rgba(15, 23, 42, 0.16);
+}
+
+body.op-light-glass .hero-greeting {
+  color: #ffffff;
+  text-shadow: 0 4px 24px rgba(0, 0, 0, 0.95), 0 1px 4px rgba(0, 0, 0, 0.9);
+}
+
+body.op-light-glass .turn-milo,
+body.op-light-glass .composer-surface {
+  background: rgba(255, 255, 255, 0.84);
+  color: #0f172a;
+  border-color: rgba(15, 23, 42, 0.14);
+}
+
+body.op-light-glass .composer-textarea,
+body.op-light-glass .composer-footer,
+body.op-light-glass .turn-body,
+body.op-light-glass .turn-sender {
+  color: #0f172a;
+}
+
+body.op-light-glass .starter-chip {
+  background: rgba(255, 255, 255, 0.86);
+  color: #0f172a;
+  border-color: rgba(15, 23, 42, 0.18);
+}
+
+/* Minimal spacious hero positioning */
+.chat-welcome.minimal-hero {
+  justify-content: flex-end;
+  padding-bottom: 42px;
+  gap: 14px;
+}
+
+.chat-welcome.minimal-hero .hero-greeting {
+  margin-bottom: 2px;
+  font-size: 32px;
+}
+
+.chat-welcome.minimal-hero .starter-chips {
+  gap: 8px;
 }
 
 .op-bg-vignette {

@@ -92,6 +92,7 @@ def test_chat_service_loophole_fixes_self_healer_and_ui_fx(tmp_path: Path) -> No
     js = (static_dir / "app.js").read_text(encoding="utf-8")
     assert "op-ember-canvas" in html
     assert "btn-backdrop-mode" in html
+    assert "btn-reveal-mode" in html
     assert "Ask MILO to Fix" in js
-    assert "welcome-medallion-wrap" in js
+    assert "minimal-hero" in js
     assert AntiAISlopDetector().audit_directory(static_dir)["ai_slop_score"] == 0

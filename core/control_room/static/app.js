@@ -18,23 +18,37 @@
   };
   const OP_THEME_KEYS = Object.keys(OP_THEMES);
 
-  function applyOnePieceTheme(themeKey) {
+  function applyOnePieceTheme(themeKey, reverseReveal = null) {
     const key = OP_THEMES[themeKey] ? themeKey : "gear5_luffy";
+    state.activeOpTheme = key;
+    if (reverseReveal !== null) {
+      state.reverseReveal = Boolean(reverseReveal);
+    }
+    const isRev = Boolean(state.reverseReveal);
     const t = OP_THEMES[key];
     document.documentElement.setAttribute("data-op-theme", key);
-    const bwEl = document.getElementById("op-svg-bw");
-    const colEl = document.getElementById("op-svg-color");
-    if (bwEl) {
-      bwEl.setAttribute("href", t.bw);
-      bwEl.setAttributeNS("http://www.w3.org/1999/xlink", "href", t.bw);
+    document.body.classList.toggle("op-light-glass", isRev);
+
+    const baseEl = document.getElementById("op-svg-base");
+    const revEl = document.getElementById("op-svg-reveal");
+    const baseHref = isRev ? t.color : t.bw;
+    const revHref = isRev ? t.bw : t.color;
+    if (baseEl) {
+      baseEl.setAttribute("href", baseHref);
+      baseEl.setAttributeNS("http://www.w3.org/1999/xlink", "href", baseHref);
     }
-    if (colEl) {
-      colEl.setAttribute("href", t.color);
-      colEl.setAttributeNS("http://www.w3.org/1999/xlink", "href", t.color);
+    if (revEl) {
+      revEl.setAttribute("href", revHref);
+      revEl.setAttributeNS("http://www.w3.org/1999/xlink", "href", revHref);
     }
     const btn = document.getElementById("btn-theme-cycle");
     if (btn) btn.textContent = t.label;
-    try { localStorage.setItem("milo_op_theme", key); } catch {}
+    const revBtn = document.getElementById("btn-reveal-mode");
+    if (revBtn) revBtn.textContent = isRev ? "Reveal: Color → B&W" : "Reveal: B&W → Color";
+    try {
+      localStorage.setItem("milo_op_theme", key);
+      localStorage.setItem("milo_op_reverse", isRev ? "1" : "0");
+    } catch {}
     return key;
   }
 
@@ -832,32 +846,16 @@
 
     const msgs = state.chatMessages || [];
     if (!msgs.length) {
-      const welcome = el("div", "chat-welcome");
-      const medWrap = el("div", "welcome-medallion-wrap");
-      const medImg = document.createElement("img");
-      medImg.src = "/static/milo_logo.png";
-      medImg.alt = "MILO Emblem";
-      medWrap.appendChild(medImg);
-      welcome.appendChild(medWrap);
+      const welcome = el("div", "chat-welcome minimal-hero");
       welcome.appendChild(el("h1", "hero-greeting", greetingForHour()));
-      welcome.appendChild(
-        el(
-          "p",
-          "welcome-subtitle",
-          "Your personal companion for reminders, daily schedule, business work, and thoughtful decisions."
-        )
-      );
-
       welcome.appendChild(buildComposerCard("Message MILO in English, Hindi, or Hinglish..."));
 
       const starters = el("div", "starter-chips");
       for (const [label, promptText] of [
-        ["Guide me — what's next?", "guide me"],
-        ["Trading Plan: NIFTY / BTC", "trading plan for NIFTY / BTC"],
-        ["What's my schedule today?", "Aaj mera kya schedule hai?"],
-        ["Business & Outreach", "outreach status"],
-        ["Feature Builder Backlog", "feature backlog"],
-        ["Model Account Pool", "account pool status"],
+        ["Guide me", "guide me"],
+        ["Trading Desk", "trading plan for NIFTY / BTC"],
+        ["Today's Log Pose", "Aaj mera kya schedule hai?"],
+        ["Laptop Tools", "laptop status"],
       ]) {
         const b = el("button", "starter-chip", label);
         b.type = "button";
@@ -865,25 +863,6 @@
         starters.appendChild(b);
       }
       welcome.appendChild(starters);
-
-      const posters = el("div", "poster-deck");
-      for (const [kicker, title, desc, promptText] of [
-        ["MARKETS", "Trading Desk", "Structure, risk sizing & paper journal", "trading plan for NIFTY / BTC"],
-        ["OPERATOR", "Laptop Control", "Live screen capture, PDFs & telemetry", "laptop status"],
-        ["GROWTH", "Client Outreach", "Lead parsing & gated cold email drafts", "outreach status"],
-        ["BUILDER", "Self-Builder", "Stage new features, Shorts & AI agents", "feature backlog"],
-        ["WATCHDOG", "System Audit", "Syntax, UI authenticity & stalled tasks", "system audit"],
-        ["GUIDE", "Companion Map", "Live workspace status & next moves", "guide me"],
-      ]) {
-        const card = el("button", "poster-card");
-        card.type = "button";
-        card.appendChild(el("span", "poster-kicker", kicker));
-        card.appendChild(el("strong", "poster-title", title));
-        card.appendChild(el("span", "poster-desc", desc));
-        card.addEventListener("click", () => sendChatMessage(promptText, false));
-        posters.appendChild(card);
-      }
-      welcome.appendChild(posters);
       pane.appendChild(welcome);
       return;
     }
@@ -1897,12 +1876,19 @@
     document.getElementById("btn-new-chat").addEventListener("click", startNewConversation);
     document.getElementById("btn-toggle-sidebar").addEventListener("click", toggleSidebar);
     const savedTheme = (() => { try { return localStorage.getItem("milo_op_theme"); } catch { return null; } })();
-    let activeThemeKey = applyOnePieceTheme(savedTheme || "gear5_luffy");
+    const savedRev = (() => { try { return localStorage.getItem("milo_op_reverse") === "1"; } catch { return false; } })();
+    let activeThemeKey = applyOnePieceTheme(savedTheme || "gear5_luffy", savedRev);
     const themeBtn = document.getElementById("btn-theme-cycle");
     if (themeBtn) {
       themeBtn.addEventListener("click", () => {
         const idx = OP_THEME_KEYS.indexOf(activeThemeKey);
         activeThemeKey = applyOnePieceTheme(OP_THEME_KEYS[(idx + 1) % OP_THEME_KEYS.length]);
+      });
+    }
+    const revBtn = document.getElementById("btn-reveal-mode");
+    if (revBtn) {
+      revBtn.addEventListener("click", () => {
+        activeThemeKey = applyOnePieceTheme(activeThemeKey, !state.reverseReveal);
       });
     }
     const modeBtn = document.getElementById("btn-backdrop-mode");
@@ -1913,7 +1899,58 @@
       });
     }
 
-    // Subtle rising Conqueror's Haki / Grand Line Embers Canvas
+    // Character-Specific Cursor FX + Ambient Canvas (Zoro green flames / Gear 5 white clouds + lightning / Crimson embers)
+    const cursorParticles = [];
+    function spawnCharacterParticles(cx, cy) {
+      if (document.body.classList.contains("op-calm-mode")) return;
+      const th = state.activeOpTheme || "gear5_luffy";
+      const count = th.startsWith("zoro") ? 3 : 2;
+      for (let i = 0; i < count; i += 1) {
+        if (cursorParticles.length > 90) cursorParticles.shift();
+        if (th.startsWith("zoro")) {
+          // Green Enma dragon flames rising with flicker
+          cursorParticles.push({
+            kind: "flame",
+            x: cx + (Math.random() - 0.5) * 14,
+            y: cy + (Math.random() - 0.5) * 10,
+            vx: (Math.random() - 0.5) * 1.1,
+            vy: -(1.2 + Math.random() * 2.1),
+            r: 3 + Math.random() * 5,
+            life: 1.0,
+            decay: 0.045 + Math.random() * 0.025,
+            color: Math.random() > 0.35 ? "34, 197, 94" : "190, 242, 100",
+          });
+        } else if (th === "gear5_luffy") {
+          // White Nika steam cloud puffs + violet/gold Haki spark
+          const isSpark = Math.random() > 0.72;
+          cursorParticles.push({
+            kind: isSpark ? "spark" : "cloud",
+            x: cx + (Math.random() - 0.5) * 16,
+            y: cy + (Math.random() - 0.5) * 16,
+            vx: (Math.random() - 0.5) * (isSpark ? 3.2 : 0.9),
+            vy: (Math.random() - 0.5) * (isSpark ? 3.2 : 0.9) - 0.4,
+            r: isSpark ? 2.2 : 5 + Math.random() * 7,
+            life: 1.0,
+            decay: isSpark ? 0.065 : 0.035,
+            color: isSpark ? (Math.random() > 0.5 ? "192, 132, 252" : "245, 196, 81") : "248, 250, 252",
+          });
+        } else {
+          // Crimson Red Hawk fire sparks
+          cursorParticles.push({
+            kind: "flame",
+            x: cx + (Math.random() - 0.5) * 12,
+            y: cy + (Math.random() - 0.5) * 12,
+            vx: (Math.random() - 0.5) * 1.4,
+            vy: -(1.0 + Math.random() * 1.8),
+            r: 2.8 + Math.random() * 4.5,
+            life: 1.0,
+            decay: 0.048,
+            color: Math.random() > 0.4 ? "239, 68, 68" : "251, 191, 36",
+          });
+        }
+      }
+    }
+
     const emberCanvas = document.getElementById("op-ember-canvas");
     if (emberCanvas && emberCanvas.getContext) {
       const ctx = emberCanvas.getContext("2d");
@@ -1923,21 +1960,24 @@
       };
       resizeCanvas();
       window.addEventListener("resize", resizeCanvas, { passive: true });
-      const embers = Array.from({ length: 22 }, () => ({
+      const embers = Array.from({ length: 18 }, () => ({
         x: Math.random() * window.innerWidth,
         y: Math.random() * window.innerHeight,
-        r: 1.1 + Math.random() * 2.2,
-        vy: 0.25 + Math.random() * 0.55,
+        r: 1.1 + Math.random() * 2.0,
+        vy: 0.25 + Math.random() * 0.5,
         vx: (Math.random() - 0.5) * 0.3,
-        alpha: 0.18 + Math.random() * 0.38,
+        alpha: 0.16 + Math.random() * 0.32,
       }));
       let lastFrame = 0;
       const drawEmbers = (ts) => {
         requestAnimationFrame(drawEmbers);
         if (document.hidden || document.body.classList.contains("op-calm-mode")) return;
-        if (ts - lastFrame < 33) return;
+        if (ts - lastFrame < 24) return;
         lastFrame = ts;
         ctx.clearRect(0, 0, emberCanvas.width, emberCanvas.height);
+
+        const th = state.activeOpTheme || "gear5_luffy";
+        const ambRgb = th.startsWith("zoro") ? "74, 222, 128" : th === "crimson_luffy" ? "248, 113, 113" : "248, 250, 252";
         for (const e of embers) {
           e.y -= e.vy;
           e.x += e.vx + Math.sin(ts * 0.001 + e.y * 0.01) * 0.18;
@@ -1947,7 +1987,23 @@
           }
           ctx.beginPath();
           ctx.arc(e.x, e.y, e.r, 0, Math.PI * 2);
-          ctx.fillStyle = `rgba(245, 196, 81, ${e.alpha})`;
+          ctx.fillStyle = `rgba(${ambRgb}, ${e.alpha})`;
+          ctx.fill();
+        }
+
+        for (let i = cursorParticles.length - 1; i >= 0; i -= 1) {
+          const p = cursorParticles[i];
+          p.x += p.vx;
+          p.y += p.vy;
+          p.life -= p.decay;
+          if (p.life <= 0) {
+            cursorParticles.splice(i, 1);
+            continue;
+          }
+          ctx.beginPath();
+          const rad = Math.max(0.6, p.r * (p.kind === "cloud" ? (1.4 - p.life * 0.4) : p.life));
+          ctx.arc(p.x, p.y, rad, 0, Math.PI * 2);
+          ctx.fillStyle = `rgba(${p.color}, ${(p.life * 0.65).toFixed(3)})`;
           ctx.fill();
         }
       };
@@ -2012,6 +2068,7 @@
     document.addEventListener("pointermove", (ev) => {
       targetX = ev.clientX;
       targetY = ev.clientY;
+      spawnCharacterParticles(ev.clientX, ev.clientY);
       if (!fluidLoopRunning && fluidBlobs.length) {
         fluidLoopRunning = true;
         requestAnimationFrame(tickLiquidTrail);

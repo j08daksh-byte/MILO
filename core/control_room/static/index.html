@@ -5,34 +5,34 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>MILO — Personal Companion</title>
   <link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
-  <link rel="stylesheet" href="/static/styles.css">
-  <script src="/static/app.js" defer></script>
+  <link rel="stylesheet" href="/static/styles.css?v=13">
+  <script src="/static/app.js?v=13" defer></script>
 </head>
 <body>
-  <!-- High-Res One Piece Liquid B&W-to-Color Dual-Layer Engine -->
+  <!-- High-Res One Piece Liquid B&W-to-Color Dual-Layer Engine (smaller focused blobs) -->
   <svg id="op-stage-svg" class="op-stage-svg" preserveAspectRatio="xMidYMid slice" aria-hidden="true">
     <defs>
       <filter id="op-liquid-goo">
-        <feGaussianBlur in="SourceGraphic" stdDeviation="22" result="blur"/>
+        <feGaussianBlur in="SourceGraphic" stdDeviation="14" result="blur"/>
         <feColorMatrix in="blur" mode="matrix"
-          values="1 0 0 0 0  0 1 0 0 0  0 0 1 0 0  0 0 0 26 -11" result="goo"/>
+          values="1 0 0 0 0  0 1 0 0 0  0 0 1 0 0  0 0 0 24 -10" result="goo"/>
         <feComposite in="SourceGraphic" in2="goo" operator="atop"/>
       </filter>
       <mask id="op-liquid-mask" maskUnits="userSpaceOnUse">
         <rect x="0" y="0" width="100%" height="100%" fill="black"/>
         <g filter="url(#op-liquid-goo)">
-          <circle class="op-fluid-blob" cx="720" cy="400" r="145" fill="white"/>
-          <circle class="op-fluid-blob" cx="720" cy="400" r="112" fill="white"/>
-          <circle class="op-fluid-blob" cx="720" cy="400" r="92" fill="white"/>
           <circle class="op-fluid-blob" cx="720" cy="400" r="76" fill="white"/>
-          <circle class="op-fluid-blob" cx="720" cy="400" r="62" fill="white"/>
+          <circle class="op-fluid-blob" cx="720" cy="400" r="58" fill="white"/>
           <circle class="op-fluid-blob" cx="720" cy="400" r="46" fill="white"/>
+          <circle class="op-fluid-blob" cx="720" cy="400" r="36" fill="white"/>
+          <circle class="op-fluid-blob" cx="720" cy="400" r="26" fill="white"/>
+          <circle class="op-fluid-blob" cx="720" cy="400" r="18" fill="white"/>
         </g>
       </mask>
     </defs>
-    <image id="op-svg-bw" x="0" y="0" width="100%" height="100%" preserveAspectRatio="xMidYMid slice"
+    <image id="op-svg-base" x="0" y="0" width="100%" height="100%" preserveAspectRatio="xMidYMid slice"
       href="/static/themes/one_piece/gear5_luffy_bw.jpg"/>
-    <image id="op-svg-color" x="0" y="0" width="100%" height="100%" preserveAspectRatio="xMidYMid slice"
+    <image id="op-svg-reveal" x="0" y="0" width="100%" height="100%" preserveAspectRatio="xMidYMid slice"
       mask="url(#op-liquid-mask)" href="/static/themes/one_piece/gear5_luffy_color.jpg"/>
   </svg>
   <div id="op-bg-vignette" class="op-bg-vignette" aria-hidden="true"></div>
@@ -146,7 +146,8 @@
             <span id="top-status-label">Ready</span>
           </button>
           <button class="btn btn-subtle btn-sm" id="btn-theme-cycle" type="button" title="Switch One Piece character scene or ask MILO in chat">Theme: Gear 5</button>
-          <button class="btn btn-subtle btn-sm" id="btn-backdrop-mode" type="button" title="Switch between Liquid Anime FX and Calm Dark Focus">FX: Liquid</button>
+          <button class="btn btn-subtle btn-sm" id="btn-reveal-mode" type="button" title="Invert B&W / Color reveal layers & glass surface">Reveal: B&amp;W → Color</button>
+          <button class="btn btn-subtle btn-sm" id="btn-backdrop-mode" type="button" title="Switch between Liquid Anime FX and Calm Focus">FX: Liquid</button>
           <button class="btn btn-subtle btn-sm" id="btn-details-toggle" type="button" title="Show or hide message timings and technical details">Details</button>
           <button class="btn btn-subtle btn-sm" id="btn-focus-mode" type="button" title="Toggle Focus Mode (F)">Focus</button>
         </div>
