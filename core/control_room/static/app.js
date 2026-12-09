@@ -1440,12 +1440,7 @@
   function renderSystem() {
     const pane = document.getElementById("view-system");
     clearNode(pane);
-    const sys = state.system;
-    if (!sys) {
-      pane.appendChild(el("div", "surface", "Loading Advanced Settings..."));
-      return;
-    }
-
+    const sys = state.system || {};
     const st = sys.status || {};
     const health = st.runner_health || {};
     const ctrl = st.runner_control || {};
@@ -1454,7 +1449,7 @@
     const cons = econ.rolling_5h_consumption || {};
 
     const head = el("div", "surface-head");
-    head.appendChild(el("h1", "section-heading", "Settings & Diagnostics"));
+    head.appendChild(el("h1", "section-heading", "Settings & Appearance"));
     const refreshBtn = el("button", "btn btn-subtle btn-sm", "Refresh Diagnostics");
     refreshBtn.type = "button";
     refreshBtn.addEventListener("click", () => loadSystem(true));
@@ -1869,9 +1864,10 @@
   }
 
   async function loadSystem(refreshScheduler = false) {
+    renderSystem();
     const [sys, creds, missions, arch] = await Promise.all([
       apiFetch(`/api/system?refresh_scheduler=${refreshScheduler ? "true" : "false"}`),
-      apiFetch("/api/credentials/status?probe_runtime=true").catch(() => null),
+      apiFetch(`/api/credentials/status?probe_runtime=${refreshScheduler ? "true" : "false"}`).catch(() => null),
       apiFetch("/api/missions").catch(() => null),
       apiFetch("/api/chat/threads?lane=dev_synthetic").catch(() => null),
     ]);
