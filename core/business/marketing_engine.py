@@ -189,3 +189,269 @@ class MarketingCampaignPlanner:
 
     def get_campaign(self, campaign_id: str) -> Optional[MarketingCampaign]:
         return self._campaigns.get(campaign_id)
+
+
+class ClientOutreachEngine:
+    """
+    Stage 3 Client-Finding, Personalized Cold Email / Reply Drafting, & Rate-Limited Sender.
+    - Deduplicates leads by normalized email/domain
+    - Never fabricates leads or settled revenue
+    - Enforces founder approval gate + daily send cap (max_daily_sends=20) before SMTP dispatch
+    """
+
+    DEFAULT_DAILY_SEND_CAP = 20
+
+    def __init__(self, workspace_root: Path):
+        self.ws = Path(workspace_root).resolve()
+        self.biz_dir = self.ws / "data" / "business"
+        self.biz_dir.mkdir(parents=True, exist_ok=True)
+        self.leads_file = self.biz_dir / "outreach_leads.json"
+        self.queue_file = self.biz_dir / "outreach_queue.json"
+        self.ledger_file = self.biz_dir / "outreach_send_ledger.json"
+
+    def _load_json_dict(self, path: Path) -> Dict[str, Any]:
+        if not path.exists():
+            return {}
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            return data if isinstance(data, dict) else {}
+        except Exception:
+            return {}
+
+    def register_leads(self, leads: List[Dict[str, Any]]) -> Dict[str, Any]:
+        """Deduplicate, score, and persist real/provided client leads (zero fabricated entries)."""
+        import re as _re
+
+        existing = self._load_json_dict(self.leads_file)
+        added = 0
+        for raw in leads:
+            company = str(raw.get("company") or "").strip()
+            email = str(raw.get("email") or "").strip().lower()
+            niche = str(raw.get("niche") or "general").strip()
+            website = str(raw.get("website") or "").strip()
+            if not company or not _re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", email):
+                continue
+            lead_key = email
+            score = 50
+            if not website:
+                score += 25  # High fit for website/automation pitch
+            if niche.lower() in ("saas", "solar", "agency", "real_estate", "clinic", "ecommerce"):
+                score += 15
+            if raw.get("verified_contact"):
+                score += 10
+            if lead_key not in existing:
+                added += 1
+            existing[lead_key] = {
+                "lead_id": f"LEAD-{abs(hash(lead_key)) % 1000000:06d}",
+                "company": company,
+                "email": email,
+                "niche": niche,
+                "website": website,
+                "fit_score": min(100, score),
+                "source": str(raw.get("source") or "founder_or_local_extract"),
+                "updated_at": datetime.now(timezone.utc).isoformat(),
+            }
+        _atomic_write_json(self.leads_file, existing)
+        return {"total_leads": len(existing), "added": added, "leads": list(existing.values())}
+
+    def extract_leads_from_local_html(self, html_path: Path) -> Dict[str, Any]:
+        """Extract company/email leads from a local HTML directory file using BeautifulSoup."""
+        import re as _re
+        import sys as _sys
+
+        for base in (self.ws, Path(__file__).resolve().parent.parent.parent):
+            py_deps = base / "data" / "py_deps"
+            if py_deps.is_dir() and str(py_deps) not in _sys.path:
+                _sys.path.insert(0, str(py_deps))
+        from bs4 import BeautifulSoup
+
+        html_text = Path(html_path).read_text(encoding="utf-8", errors="replace")
+        soup = BeautifulSoup(html_text, "html.parser")
+        extracted: List[Dict[str, Any]] = []
+        for idx, tag in enumerate(soup.select("a[href^='mailto:']"), start=1):
+            email = tag["href"].replace("mailto:", "").split("?")[0].strip().lower()
+            parent_txt = " ".join(tag.parent.get_text(" ", strip=True).split()) if tag.parent else ""
+            company = (tag.get("data-company") or parent_txt or f"Prospect {idx}")[:80]
+            if _re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", email):
+                extracted.append({
+                    "company": company,
+                    "email": email,
+                    "niche": str(tag.get("data-niche") or "general"),
+                    "website": str(tag.get("data-website") or ""),
+                    "source": f"local_html:{Path(html_path).name}",
+                })
+        return self.register_leads(extracted)
+
+    def draft_cold_email(
+        self,
+        *,
+        lead_email: str,
+        value_proposition: str,
+        sender_name: str = "Daksh",
+        prototype_preview_path: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Draft a personalized cold email pending founder approval (never auto-sends without approval)."""
+        from ..antigravity import sanitize_text
+
+        leads = self._load_json_dict(self.leads_file)
+        clean_email = lead_email.strip().lower()
+        lead = leads.get(clean_email) or {"lead_id": "LEAD-CUSTOM", "company": clean_email.split("@")[-1], "email": clean_email}
+        company = sanitize_text(str(lead.get("company") or "Team"))
+        prop_clean = sanitize_text(value_proposition.strip())
+        proto_line = (
+            f"\nI even put together a quick local prototype preview ({sanitize_text(prototype_preview_path)}) you can inspect anytime."
+            if prototype_preview_path
+            else ""
+        )
+        subject = f"Quick idea for {company}: {prop_clean[:55]}"
+        body = (
+            f"Hi {company} team,\n\n"
+            f"I noticed an opportunity to help {company} with {prop_clean}.{proto_line}\n\n"
+            f"If helpful, I can share a concise 2-step plan or walkthrough this week — no obligation.\n\n"
+            f"Best regards,\n{sanitize_text(sender_name)}"
+        )
+        queue = self._load_json_dict(self.queue_file)
+        draft_id = f"OUT-{abs(hash(clean_email + subject)) % 1000000:06d}"
+        draft = {
+            "draft_id": draft_id,
+            "kind": "cold_email",
+            "lead_id": lead["lead_id"],
+            "to_email": clean_email,
+            "company": company,
+            "subject": subject,
+            "body": body,
+            "founder_approved": False,
+            "status": "PENDING_FOUNDER_APPROVAL",
+            "created_at": datetime.now(timezone.utc).isoformat(),
+        }
+        queue[draft_id] = draft
+        _atomic_write_json(self.queue_file, queue)
+        return draft
+
+    def draft_reply(
+        self,
+        *,
+        from_email: str,
+        incoming_message: str,
+        reply_goal: str,
+        sender_name: str = "Daksh",
+    ) -> Dict[str, Any]:
+        """Draft a contextual reply to an incoming client inquiry pending founder approval."""
+        from ..antigravity import sanitize_text
+
+        clean_email = from_email.strip().lower()
+        clean_msg = sanitize_text(" ".join(incoming_message.split()))[:200]
+        clean_goal = sanitize_text(reply_goal.strip())
+        subject = f"Re: Your inquiry ({clean_goal[:45]})"
+        body = (
+            f"Hi,\n\n"
+            f"Thanks for reaching out regarding \"{clean_msg[:100]}\".\n"
+            f"{clean_goal}\n\n"
+            f"Let me know what time works best for a quick 10-minute call.\n\n"
+            f"Best regards,\n{sanitize_text(sender_name)}"
+        )
+        queue = self._load_json_dict(self.queue_file)
+        draft_id = f"REP-{abs(hash(clean_email + clean_goal)) % 1000000:06d}"
+        draft = {
+            "draft_id": draft_id,
+            "kind": "client_reply",
+            "to_email": clean_email,
+            "subject": subject,
+            "body": body,
+            "founder_approved": False,
+            "status": "PENDING_FOUNDER_APPROVAL",
+            "created_at": datetime.now(timezone.utc).isoformat(),
+        }
+        queue[draft_id] = draft
+        _atomic_write_json(self.queue_file, queue)
+        return draft
+
+    def approve_and_send_draft(
+        self,
+        draft_id: str,
+        *,
+        founder_approved: bool,
+        max_daily_sends: int = DEFAULT_DAILY_SEND_CAP,
+        smtp_sender: Optional[Any] = None,
+        environ: Optional[Dict[str, str]] = None,
+    ) -> Dict[str, Any]:
+        """
+        Send an explicitly founder-approved draft within the daily send cap.
+        Fails closed if unapproved, daily cap exceeded, or SMTP credentials missing.
+        """
+        if founder_approved is not True:
+            raise PermissionError("External email sending blocked: explicit founder_approved=True required.")
+
+        queue = self._load_json_dict(self.queue_file)
+        if draft_id not in queue:
+            raise KeyError(f"Outreach draft '{draft_id}' not found.")
+        draft = queue[draft_id]
+
+        today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        ledger = self._load_json_dict(self.ledger_file)
+        sent_today = int(ledger.get(today, 0))
+        if sent_today >= int(max_daily_sends):
+            raise RuntimeError(f"Daily cold-email cap reached ({sent_today}/{max_daily_sends}); refusing additional send.")
+
+        draft["founder_approved"] = True
+        if smtp_sender is not None:
+            smtp_sender(to_email=draft["to_email"], subject=draft["subject"], body=draft["body"])
+        else:
+            env = environ if environ is not None else os.environ
+            host = str(env.get("MILO_SMTP_HOST") or "").strip()
+            user = str(env.get("MILO_SMTP_USER") or "").strip()
+            pwd = str(env.get("MILO_SMTP_PASS") or "").strip()
+            port = int(env.get("MILO_SMTP_PORT") or 587)
+            if not (host and user and pwd):
+                draft["status"] = "APPROVED_AWAITING_SMTP_CONFIG"
+                queue[draft_id] = draft
+                _atomic_write_json(self.queue_file, queue)
+                return {
+                    "status": "APPROVED_AWAITING_SMTP_CONFIG",
+                    "draft_id": draft_id,
+                    "sent": False,
+                    "sent_today": sent_today,
+                    "daily_cap": max_daily_sends,
+                }
+            import smtplib
+            from email.message import EmailMessage
+
+            msg = EmailMessage()
+            msg["From"] = user
+            msg["To"] = draft["to_email"]
+            msg["Subject"] = draft["subject"]
+            msg.set_content(draft["body"])
+            with smtplib.SMTP(host, port, timeout=15) as server:
+                server.starttls()
+                server.login(user, pwd)
+                server.send_message(msg)
+
+        draft["status"] = "SENT"
+        draft["sent_at"] = datetime.now(timezone.utc).isoformat()
+        queue[draft_id] = draft
+        _atomic_write_json(self.queue_file, queue)
+
+        ledger[today] = sent_today + 1
+        _atomic_write_json(self.ledger_file, ledger)
+        return {
+            "status": "SENT",
+            "draft_id": draft_id,
+            "sent": True,
+            "sent_today": sent_today + 1,
+            "daily_cap": max_daily_sends,
+        }
+
+    def get_status(self) -> Dict[str, Any]:
+        leads = self._load_json_dict(self.leads_file)
+        queue = self._load_json_dict(self.queue_file)
+        ledger = self._load_json_dict(self.ledger_file)
+        today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        pending = [d for d in queue.values() if d.get("status") == "PENDING_FOUNDER_APPROVAL"]
+        return {
+            "leads_count": len(leads),
+            "pending_drafts_count": len(pending),
+            "total_drafts_count": len(queue),
+            "sent_today": int(ledger.get(today, 0)),
+            "daily_cap": self.DEFAULT_DAILY_SEND_CAP,
+            "pending_drafts": pending[:8],
+        }

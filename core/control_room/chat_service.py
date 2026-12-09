@@ -701,6 +701,43 @@ class MiloChatService:
             except PermissionError as perm_err:
                 return (f"Permission required: {perm_err}", "safety_refusal", 0, {"supported": False})
 
+        # 1d. Stage 3 Client Outreach & Cold Email Drafts (zero-token, founder-gated send)
+        if re.fullmatch(
+            r"(?:outreach\s+status|client\s+leads\s*(?:dikhao|batao)?|show\s+outreach)[.?!]*",
+            lower,
+        ):
+            from ..business.marketing_engine import ClientOutreachEngine
+            st = ClientOutreachEngine(self.ws).get_status()
+            reply = (
+                f"**Client Outreach Status:**\n"
+                f"- **Qualified leads:** {st['leads_count']}\n"
+                f"- **Drafts awaiting your approval:** {st['pending_drafts_count']}\n"
+                f"- **Emails sent today:** {st['sent_today']} / {st['daily_cap']}"
+            )
+            return reply, "deterministic_outreach_status", 0, st
+
+        m_cold = re.match(
+            r"^(?:draft\s+cold\s+email\s+for)\s+(.+?)\s*\(([^@\s]+@[^@\s]+\.[^@\s]+)\)(?:\s*:\s*(.+))?$",
+            cleaned,
+            re.IGNORECASE,
+        )
+        if m_cold:
+            from ..business.marketing_engine import ClientOutreachEngine
+            company = m_cold.group(1).strip()
+            email = m_cold.group(2).strip().lower()
+            pitch = (m_cold.group(3) or "custom AI website and workflow automation").strip()
+            eng = ClientOutreachEngine(self.ws)
+            eng.register_leads([{"company": company, "email": email, "source": "chat_request"}])
+            draft = eng.draft_cold_email(lead_email=email, value_proposition=pitch)
+            return (
+                f"Drafted cold email **`{draft['draft_id']}`** for **{company}** (`{email}`):\n\n"
+                f"**Subject:** {draft['subject']}\n```\n{draft['body']}\n```\n"
+                "Status: **Pending your approval** (won't send without your sign-off).",
+                "deterministic_outreach_draft",
+                0,
+                draft,
+            )
+
         # Read-only executive review, before broad venture/goal routing.
         if re.fullmatch(
             r"(?:(?:show|give)(?:\s+me)?(?:\s+(?:my|the))?\s+(?:business|executive|ceo)\s+"
