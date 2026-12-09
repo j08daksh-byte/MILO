@@ -15,13 +15,18 @@ import tempfile
 from pathlib import Path
 from typing import Any, Dict, Optional, Union
 
+from ..antigravity import sanitize_text
 from ..paths import assert_dev_path_contained
+from ..security.local_credential_store import detect_secret_in_text
 
 
 class ScopedWindowsAppOperator:
-    """Strictly allowlisted Windows UI Automation operator for disposable local documents."""
+    """Permission-tiered Windows UIA, clipboard, window-inspection, and app-control operator."""
 
     ALLOWED_APPS = frozenset({"notepad.exe"})
+    SAFE_LAUNCH_APPS = frozenset({"notepad.exe", "calc.exe", "mspaint.exe", "explorer.exe"})
+    TRUSTED_JARVIS_APPS = frozenset({"chrome.exe", "msedge.exe", "code.exe", "agy.exe"})
+    HARD_BLOCKED_APPS = frozenset({"format.com", "diskpart.exe", "regedit.exe", "cipher.exe", "bcdedit.exe"})
 
     def __init__(self, workspace_root: Union[str, Path]):
         self.ws = Path(workspace_root).resolve()
@@ -223,3 +228,112 @@ try {{
             "updated": bool(data.get("updated")),
             "disk_verified_text": disk_text,
         }
+
+    def get_permission_tier(self) -> str:
+        """Return active operator tier: SAFE (default) or TRUSTED_JARVIS (when explicitly enabled)."""
+        perm_file = self.ws / "data" / "operator" / "jarvis_permissions.json"
+        if not perm_file.exists():
+            return "SAFE"
+        try:
+            data = json.loads(perm_file.read_text(encoding="utf-8"))
+            if isinstance(data, dict) and data.get("trusted_jarvis_enabled") is True:
+                return "TRUSTED_JARVIS"
+        except Exception:
+            pass
+        return "SAFE"
+
+    @staticmethod
+    def _run_ps(ps_script: str, timeout_seconds: float = 10.0) -> str:
+        cflags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+        proc = subprocess.run(
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps_script],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout_seconds,
+            creationflags=cflags,
+        )
+        if proc.returncode != 0:
+            raise RuntimeError(f"PowerShell operator error (rc={proc.returncode}): {proc.stderr or proc.stdout}")
+        return (proc.stdout or "").strip()
+
+    def list_open_windows(self, limit: int = 15) -> Dict[str, Any]:
+        """List currently open desktop windows with visible titles (zero tokens)."""
+        ps_script = (
+            "Get-Process | Where-Object { $_.MainWindowTitle -and $_.MainWindowTitle.Trim().Length -gt 0 } | "
+            f"Select-Object -First {max(1, int(limit))} ProcessName, Id, MainWindowTitle | ConvertTo-Json -Compress"
+        )
+        raw = self._run_ps(ps_script)
+        if not raw:
+            windows = []
+        else:
+            parsed = json.loads(raw)
+            rows = parsed if isinstance(parsed, list) else [parsed]
+            windows = [
+                {
+                    "process": str(r.get("ProcessName") or ""),
+                    "pid": int(r.get("Id") or 0),
+                    "title": sanitize_text(str(r.get("MainWindowTitle") or ""))[:140],
+                }
+                for r in rows
+                if isinstance(r, dict)
+            ]
+        return {"status": "OK", "count": len(windows), "windows": windows}
+
+    def read_clipboard(self, max_chars: int = 2000) -> Dict[str, Any]:
+        """Read current Windows clipboard text while redacting/blocking secrets."""
+        raw = self._run_ps("Get-Clipboard -Raw -ErrorAction SilentlyContinue")
+        if detect_secret_in_text(raw):
+            return {
+                "status": "REDACTED_SECRET",
+                "text": "[REDACTED: potential secret/token detected in clipboard]",
+                "redacted": True,
+                "length": len(raw),
+            }
+        clean = sanitize_text(raw)[:max_chars]
+        return {"status": "OK", "text": clean, "redacted": False, "length": len(clean)}
+
+    def write_clipboard(self, text: str) -> Dict[str, Any]:
+        """Write non-secret text cleanly to Windows clipboard for cross-app coordination."""
+        if not isinstance(text, str) or not text.strip():
+            raise ValueError("Clipboard text must be non-empty.")
+        if detect_secret_in_text(text):
+            raise PermissionError("Refusing to copy potential secret/token to clipboard.")
+        b64 = base64.b64encode(text.encode("utf-8")).decode("ascii")
+        ps_script = (
+            f"$txt = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{b64}')); "
+            "Set-Clipboard -Value $txt"
+        )
+        self._run_ps(ps_script)
+        return {"status": "COPIED", "length": len(text), "preview": sanitize_text(text)[:120]}
+
+    def copy_deliverable_to_clipboard(self, rel_path: Union[str, Path]) -> Dict[str, Any]:
+        """Read a workspace-contained deliverable under data/ and copy it to the Windows clipboard."""
+        raw_p = Path(rel_path)
+        target = assert_dev_path_contained((raw_p if raw_p.is_absolute() else self.ws / raw_p), self.ws)
+        data_dir = (self.ws / "data").resolve()
+        if not target.is_relative_to(data_dir) or not target.is_file():
+            raise PermissionError(f"Deliverable must be an existing file inside data/: {target}")
+        content = target.read_text(encoding="utf-8", errors="replace")
+        res = self.write_clipboard(content)
+        res["source_path"] = str(target)
+        return res
+
+    def launch_allowlisted_app(self, app_name: str, *, dry_run: bool = False) -> Dict[str, Any]:
+        """Launch an allowlisted desktop app under active SAFE or TRUSTED_JARVIS permission tier."""
+        clean_app = Path(app_name).name.lower()
+        if clean_app in self.HARD_BLOCKED_APPS:
+            raise PermissionError(f"Hard-blocked system utility '{clean_app}' is never permitted.")
+        tier = self.get_permission_tier()
+        permitted = set(self.SAFE_LAUNCH_APPS)
+        if tier == "TRUSTED_JARVIS":
+            permitted |= set(self.TRUSTED_JARVIS_APPS)
+        if clean_app not in permitted:
+            raise PermissionError(
+                f"App '{clean_app}' not allowed in tier '{tier}'. Allowed: {sorted(permitted)}."
+            )
+        if dry_run:
+            return {"status": "VALIDATED_DRY_RUN", "app": clean_app, "tier": tier}
+        pid_str = self._run_ps(f"$p = Start-Process -FilePath '{clean_app}' -PassThru; $p.Id")
+        return {"status": "LAUNCHED", "app": clean_app, "tier": tier, "pid": int(pid_str) if pid_str.isdigit() else None}

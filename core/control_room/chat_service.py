@@ -629,6 +629,78 @@ class MiloChatService:
                 {"debate_mode": True, "awaiting_founder_rule": True},
             )
 
+        # 1c. Stage 2 Jarvis Desktop Operator (zero-token local window, clipboard, and allowlisted app control)
+        if re.fullmatch(
+            r"(?:what\s+windows\s+are\s+open|list\s+open\s+windows|open\s+(?:apps|windows)\s*(?:dikhao|batao)?)[.?!]*",
+            lower,
+        ):
+            from ..operator.windows_app_tool import ScopedWindowsAppOperator
+            w_res = ScopedWindowsAppOperator(self.ws).list_open_windows(limit=12)
+            lines = [f"- `{w['process']}` (PID {w['pid']}): {w['title']}" for w in w_res["windows"]]
+            reply = (
+                f"**Open Desktop Windows ({w_res['count']}):**\n\n" + "\n".join(lines)
+                if lines
+                else "No visible desktop windows found."
+            )
+            return reply, "deterministic_operator_windows", 0, w_res
+
+        if re.fullmatch(r"(?:read\s+clipboard|clipboard\s*(?:check|dikhao|batao|read)?)[.?!]*", lower):
+            from ..operator.windows_app_tool import ScopedWindowsAppOperator
+            c_res = ScopedWindowsAppOperator(self.ws).read_clipboard()
+            if c_res.get("redacted"):
+                return ("Clipboard contains a potential secret/API key, so I redacted it for safety.", "safety_refusal", 0, c_res)
+            txt = c_res.get("text") or ""
+            return (
+                f"**Clipboard ({c_res['length']} chars):**\n```\n{txt[:600]}\n```" if txt else "Clipboard is currently empty.",
+                "deterministic_operator_clipboard_read",
+                0,
+                c_res,
+            )
+
+        m_clip_write = re.match(
+            r"^(?:copy\s+to\s+clipboard|clipboard\s+mein\s+copy\s+karo)[:\s-]+(.+)$",
+            cleaned,
+            re.IGNORECASE,
+        )
+        if m_clip_write:
+            from ..operator.windows_app_tool import ScopedWindowsAppOperator
+            try:
+                c_res = ScopedWindowsAppOperator(self.ws).write_clipboard(m_clip_write.group(1).strip())
+                return (f"Copied **{c_res['length']} chars** to Windows clipboard.", "deterministic_operator_clipboard_write", 0, c_res)
+            except PermissionError as sec_err:
+                return (f"Blocked: {sec_err}", "safety_refusal", 0, {"supported": False})
+
+        m_app_launch = re.fullmatch(
+            r"(?:open|launch)\s+(notepad|calculator|calc|paint|mspaint|explorer|chrome|edge|msedge|vscode|code)[.?!]*",
+            lower,
+        )
+        if m_app_launch:
+            from ..operator.windows_app_tool import ScopedWindowsAppOperator
+            app_map = {
+                "notepad": "notepad.exe",
+                "calculator": "calc.exe",
+                "calc": "calc.exe",
+                "paint": "mspaint.exe",
+                "mspaint": "mspaint.exe",
+                "explorer": "explorer.exe",
+                "chrome": "chrome.exe",
+                "edge": "msedge.exe",
+                "msedge": "msedge.exe",
+                "vscode": "code.exe",
+                "code": "code.exe",
+            }
+            exe = app_map[m_app_launch.group(1)]
+            try:
+                l_res = ScopedWindowsAppOperator(self.ws).launch_allowlisted_app(exe)
+                return (
+                    f"Launched `{exe}` (tier `{l_res['tier']}`, PID `{l_res.get('pid')}`).",
+                    "deterministic_operator_app_launch",
+                    0,
+                    l_res,
+                )
+            except PermissionError as perm_err:
+                return (f"Permission required: {perm_err}", "safety_refusal", 0, {"supported": False})
+
         # Read-only executive review, before broad venture/goal routing.
         if re.fullmatch(
             r"(?:(?:show|give)(?:\s+me)?(?:\s+(?:my|the))?\s+(?:business|executive|ceo)\s+"
