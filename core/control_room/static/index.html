@@ -5,8 +5,8 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>MILO — Personal Companion</title>
   <link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
-  <link rel="stylesheet" href="/static/styles.css?v=15">
-  <script src="/static/app.js?v=15" defer></script>
+  <link rel="stylesheet" href="/static/styles.css?v=16">
+  <script src="/static/app.js?v=16" defer></script>
 </head>
 <body>
   <!-- High-Res One Piece Liquid B&W-to-Color Dual-Layer Engine (smaller focused blobs) -->
@@ -109,9 +109,12 @@
         </button>
       </nav>
 
-      <!-- Personal Conversation Threads (strictly separated from dev/synthetic history) -->
+      <!-- Personal Conversation Threads & Projects -->
       <div class="sidebar-threads-section" id="sidebar-threads-section">
-        <div class="sidebar-section-label">Conversations</div>
+        <div class="sidebar-section-head">
+          <span class="sidebar-section-label">Projects &amp; Chats</span>
+          <button class="btn btn-subtle btn-xs" id="btn-new-project" type="button" title="Create a new project folder">+ Project</button>
+        </div>
         <div class="sidebar-threads-list" id="sidebar-threads"></div>
       </div>
 
@@ -142,7 +145,6 @@
             </svg>
           </button>
           <span class="header-crumb" id="header-crumb">Chat</span>
-          <span class="focus-badge hidden" id="focus-badge">Focus Mode · <kbd class="kbd">F</kbd> to exit</span>
         </div>
 
         <div class="header-controls">

@@ -67,7 +67,7 @@ def run_control_room_ui_smoke_gate(
                 textarea = page.locator("textarea.composer-textarea").first
                 if textarea.count() > 0:
                     textarea.fill(send_probe_message)
-                    page.locator("button:has-text('Send')").first.click()
+                    page.locator("button.composer-send-circle, button:has-text('Send')").first.click()
                     page.wait_for_timeout(1200)
                     body_text = page.locator("#view-chat").inner_text()
                     probe_reply_seen = "MILO" in body_text and len(body_text) > 40

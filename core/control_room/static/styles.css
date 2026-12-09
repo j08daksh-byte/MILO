@@ -2759,3 +2759,122 @@ body.op-calm-mode .op-water-flow {
   height: 58px;
   border-radius: 999px;
 }
+
+/* === Stage 13 ChatGPT Clean Composer, Pinning & Projects === */
+.chatgpt-composer {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 14px;
+  border-radius: 26px;
+}
+
+.chatgpt-composer .composer-textarea {
+  flex: 1 1 auto;
+  min-height: 28px;
+  max-height: 140px;
+  padding: 6px 4px;
+  resize: none;
+}
+
+.composer-actions-inline {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.composer-circle-btn,
+.composer-send-circle {
+  width: 34px;
+  height: 34px;
+  border-radius: 999px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: none;
+  cursor: pointer;
+}
+
+.composer-send-circle {
+  background: var(--text-primary);
+  color: #0b1116;
+  transition: transform 140ms ease, opacity 140ms ease;
+}
+
+.composer-send-circle:hover {
+  transform: scale(1.06);
+}
+
+.chat-welcome.minimal-hero.centered-chatgpt {
+  justify-content: center;
+  padding-bottom: 12vh;
+  gap: 20px;
+}
+
+.sidebar-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 6px;
+}
+
+.project-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-bottom: 8px;
+}
+
+.project-pill {
+  padding: 3px 9px;
+  border-radius: 999px;
+  font-size: 11px;
+  border: 1px solid var(--border-hairline);
+  background: rgba(255, 255, 255, 0.04);
+  color: var(--text-secondary);
+  cursor: pointer;
+}
+
+.project-pill.active {
+  background: var(--op-accent, #2dd4bf);
+  color: #091017;
+  border-color: transparent;
+  font-weight: 600;
+}
+
+.sidebar-group-tag {
+  font-size: 10px;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  color: var(--text-secondary);
+  margin: 8px 4px 4px;
+}
+
+.thread-nav-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.thread-nav-row .thread-nav-btn {
+  flex: 1 1 auto;
+}
+
+.thread-pin-btn {
+  background: transparent;
+  border: none;
+  color: var(--text-secondary);
+  cursor: pointer;
+  padding: 4px 6px;
+  font-size: 12px;
+  opacity: 0.45;
+  transition: opacity 140ms ease, color 140ms ease;
+}
+
+.thread-nav-row:hover .thread-pin-btn,
+.thread-pin-btn.pinned {
+  opacity: 1;
+  color: #f5c451;
+}

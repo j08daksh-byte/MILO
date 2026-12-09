@@ -641,25 +641,76 @@
     const wrap = document.getElementById("sidebar-threads");
     if (!wrap) return;
     clearNode(wrap);
-    const personalThreads = (state.threads || []).filter((t) => t.lane === "personal");
+
+    const projs = state.projects || [];
+    if (projs.length) {
+      const pBar = el("div", "project-pills");
+      const allBtn = el("button", `project-pill${!state.activeProjectId ? " active" : ""}`, "All");
+      allBtn.type = "button";
+      allBtn.addEventListener("click", () => {
+        state.activeProjectId = null;
+        renderSidebarThreads();
+      });
+      pBar.appendChild(allBtn);
+      for (const p of projs) {
+        const pb = el("button", `project-pill${state.activeProjectId === p.project_id ? " active" : ""}`, p.name);
+        pb.type = "button";
+        pb.addEventListener("click", () => {
+          state.activeProjectId = state.activeProjectId === p.project_id ? null : p.project_id;
+          renderSidebarThreads();
+        });
+        pBar.appendChild(pb);
+      }
+      wrap.appendChild(pBar);
+    }
+
+    let personalThreads = (state.threads || []).filter((t) => t.lane === "personal");
+    if (state.activeProjectId) {
+      personalThreads = personalThreads.filter((t) => t.project_id === state.activeProjectId);
+    }
     if (!personalThreads.length) {
-      wrap.appendChild(el("div", "subtle-id", "No saved chats yet"));
+      wrap.appendChild(el("div", "subtle-id", state.activeProjectId ? "No chats in this project" : "No saved chats yet"));
       return;
     }
-    for (const t of personalThreads.slice(0, 14)) {
-      const btn = el(
-        "button",
-        `thread-nav-btn${t.thread_id === state.activeThreadId ? " active" : ""}`,
-        t.title || "Conversation"
-      );
-      btn.type = "button";
-      btn.title = t.title || "Conversation";
-      btn.addEventListener("click", async () => {
-        state.activeThreadId = t.thread_id;
-        await switchView("chat");
-      });
-      wrap.appendChild(btn);
-    }
+
+    const renderGroup = (label, items) => {
+      if (!items.length) return;
+      if (label) wrap.appendChild(el("div", "sidebar-group-tag", label));
+      for (const t of items) {
+        const row = el("div", `thread-nav-row${t.thread_id === state.activeThreadId ? " active" : ""}`);
+        const btn = el("button", "thread-nav-btn", t.title || "Conversation");
+        btn.type = "button";
+        btn.title = t.title || "Conversation";
+        btn.addEventListener("click", async () => {
+          state.activeThreadId = t.thread_id;
+          await switchView("chat");
+        });
+        row.appendChild(btn);
+
+        const pinBtn = el("button", `thread-pin-btn${t.pinned ? " pinned" : ""}`, t.pinned ? "★" : "☆");
+        pinBtn.type = "button";
+        pinBtn.title = t.pinned ? "Unpin chat" : "Pin chat";
+        pinBtn.addEventListener("click", async (ev) => {
+          ev.stopPropagation();
+          try {
+            await apiFetch(`/api/chat/threads/${encodeURIComponent(t.thread_id)}/pin`, {
+              method: "POST",
+              body: JSON.stringify({ pinned: !t.pinned }),
+            });
+            await loadChat();
+          } catch (err) {
+            showToast(err.message, true);
+          }
+        });
+        row.appendChild(pinBtn);
+        wrap.appendChild(row);
+      }
+    };
+
+    const pinned = personalThreads.filter((t) => t.pinned);
+    const others = personalThreads.filter((t) => !t.pinned).slice(0, 14);
+    renderGroup(pinned.length ? "Pinned" : "", pinned);
+    renderGroup(pinned.length ? "Recent" : "", others);
   }
 
   /* CLEAN CONVERSATION STREAM (HIDE TIMING & INTERMEDIATE DETAILS BY DEFAULT) */
@@ -728,11 +779,11 @@
   }
 
   function buildComposerCard(placeholderText) {
-    const surface = el("form", "composer-surface");
+    const surface = el("form", "composer-surface chatgpt-composer");
     const ta = document.createElement("textarea");
     ta.className = "composer-textarea";
-    ta.placeholder = placeholderText;
-    ta.rows = 2;
+    ta.placeholder = placeholderText || "Ask anything...";
+    ta.rows = 1;
     ta.value = state.composerDraft || "";
 
     ta.addEventListener("pointerdown", () => {
@@ -767,59 +818,38 @@
     const hint = el(
       "div",
       `composer-hint${state.dictationReviewReady ? "" : " hidden"}`,
-      "Dictated text ready to review — edit if needed, then press Enter or Send."
+      "Dictated text ready — press Enter to send."
     );
     surface.appendChild(hint);
 
-    const footer = el("div", "composer-footer");
-    const togglesRow = el("div", "row-gap");
-    const aiLabel = el("label", "checkbox-label");
-    const aiChk = document.createElement("input");
-    aiChk.type = "checkbox";
-    aiChk.checked = state.allowAi;
-    aiChk.addEventListener("change", () => {
-      state.allowAi = aiChk.checked;
-    });
-    aiLabel.appendChild(aiChk);
-    aiLabel.appendChild(el("span", "", "Smart AI"));
-    togglesRow.appendChild(aiLabel);
-
-    const voiceLabel = el("label", "checkbox-label");
-    const voiceChk = document.createElement("input");
-    voiceChk.type = "checkbox";
-    voiceChk.checked = state.autoSpeak;
-    voiceChk.addEventListener("change", () => {
-      state.autoSpeak = voiceChk.checked;
-      if (!state.autoSpeak) stopSpeaking(true);
-    });
-    voiceLabel.appendChild(voiceChk);
-    voiceLabel.appendChild(el("span", "", "Voice Replies"));
-    togglesRow.appendChild(voiceLabel);
-    footer.appendChild(togglesRow);
-
-    const sendRow = el("div", "row-gap");
-    const stopVoiceBtn = el("button", "btn btn-subtle btn-sm voice-stop-btn", "Stop Voice");
+    const sendRow = el("div", "composer-actions-inline");
+    const stopVoiceBtn = el("button", "btn btn-subtle btn-xs voice-stop-btn", "Stop");
     stopVoiceBtn.type = "button";
     stopVoiceBtn.style.display = state.isSpeaking ? "inline-flex" : "none";
     stopVoiceBtn.addEventListener("click", () => stopSpeaking(true));
     sendRow.appendChild(stopVoiceBtn);
 
-    const micBtn = el("button", "btn btn-subtle btn-sm voice-btn voice-mic-btn", state.micListening ? "Listening..." : "Mic");
+    const micBtn = document.createElement("button");
     micBtn.type = "button";
-    micBtn.title = state.cloudSttOptIn
-      ? "Dictate into composer (review before sending)"
-      : "Voice dictation (requires cloud speech opt-in)";
-    if (state.micListening) micBtn.classList.add("active");
+    micBtn.className = `icon-btn composer-circle-btn voice-mic-btn${state.micListening ? " active" : ""}`;
+    micBtn.title = "Voice input";
+    micBtn.setAttribute("aria-label", "Voice input");
+    micBtn.innerHTML = "<svg viewBox='0 0 20 20' width='15' height='15' fill='none'><rect x='7.5' y='3' width='5' height='8.5' rx='2.5' stroke='currentColor' stroke-width='1.5'/><path d='M5 10.5a5 5 0 0 0 10 0M10 15.5V18' stroke='currentColor' stroke-width='1.5' stroke-linecap='round'/></svg>";
     micBtn.addEventListener("click", () => startMicInput(ta));
     sendRow.appendChild(micBtn);
 
-    const sendBtn = el("button", "btn btn-accent btn-sm", state.aiRequestInFlight ? "Thinking..." : "Send");
+    const sendBtn = document.createElement("button");
     sendBtn.type = "submit";
+    sendBtn.className = "composer-send-circle";
     sendBtn.disabled = state.aiRequestInFlight;
+    sendBtn.title = "Send";
+    sendBtn.setAttribute("aria-label", "Send");
+    sendBtn.innerHTML = state.aiRequestInFlight
+      ? "<svg viewBox='0 0 20 20' width='15' height='15' fill='none'><circle cx='10' cy='10' r='5' stroke='currentColor' stroke-width='1.8' stroke-dasharray='18 10'/></svg>"
+      : "<svg viewBox='0 0 20 20' width='15' height='15' fill='none'><path d='M10 15V5M10 5l-4.2 4.2M10 5l4.2 4.2' stroke='currentColor' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'/></svg>";
     sendRow.appendChild(sendBtn);
-    footer.appendChild(sendRow);
+    surface.appendChild(sendRow);
 
-    surface.appendChild(footer);
     surface.addEventListener("submit", async (e) => {
       e.preventDefault();
       const val = ta.value.trim();
@@ -833,7 +863,7 @@
     return surface;
   }
 
-  /* 1. CHAT (CLEAN NEW CONVERSATION + ONE PRIMARY SCROLLING AREA) */
+  /* 1. CHAT (PURE CHATGPT CLEAN HERO — NO BOTTOM NOISE) */
   function renderChat() {
     const pane = document.getElementById("view-chat");
     clearNode(pane);
@@ -846,23 +876,9 @@
 
     const msgs = state.chatMessages || [];
     if (!msgs.length) {
-      const welcome = el("div", "chat-welcome minimal-hero");
+      const welcome = el("div", "chat-welcome minimal-hero centered-chatgpt");
       welcome.appendChild(el("h1", "hero-greeting", greetingForHour()));
-      welcome.appendChild(buildComposerCard("Message MILO in English, Hindi, or Hinglish..."));
-
-      const starters = el("div", "starter-chips");
-      for (const [label, promptText] of [
-        ["Guide me", "guide me"],
-        ["Trading Desk", "trading plan for NIFTY / BTC"],
-        ["Today's Log Pose", "Aaj mera kya schedule hai?"],
-        ["Laptop Tools", "laptop status"],
-      ]) {
-        const b = el("button", "starter-chip", label);
-        b.type = "button";
-        b.addEventListener("click", () => sendChatMessage(promptText, false));
-        starters.appendChild(b);
-      }
-      welcome.appendChild(starters);
+      welcome.appendChild(buildComposerCard("Ask anything..."));
       pane.appendChild(welcome);
       return;
     }
@@ -1507,9 +1523,20 @@
     );
     pane.appendChild(appCard);
 
-    // 2. Clean Voice & Alerts Card
+    // 2. Clean Intelligence & Voice Card (Moved AI & Voice toggles here out of chat bar)
     const vCard = el("div", "surface");
-    vCard.appendChild(el("h2", "surface-title", "Voice & Alerts"));
+    vCard.appendChild(el("h2", "surface-title", "Intelligence, Voice & Alerts"));
+    vCard.appendChild(
+      makeToggle("AI reasoning (automatically handles reminders & local tools)", Boolean(state.allowAi), (val) => {
+        state.allowAi = val;
+      })
+    );
+    vCard.appendChild(
+      makeToggle("Auto-speak replies", Boolean(state.autoSpeak), (val) => {
+        state.autoSpeak = val;
+        if (!val) stopSpeaking(true);
+      })
+    );
     vCard.appendChild(
       makeToggle("Voice dictation (microphone)", Boolean(state.cloudSttOptIn), async (val, inp) => {
         try {
@@ -1779,6 +1806,7 @@
     const res = await apiFetch(`/api/chat?${qs.toString()}`);
     state.activeThreadId = res.thread_id || res.active_thread_id || state.activeThreadId;
     state.threads = res.threads || [];
+    state.projects = res.projects || [];
     state.chatMessages = res.messages || [];
     renderSidebarThreads();
     if (state.activeView === "chat") renderChat();
@@ -1863,6 +1891,29 @@
     }
     document.getElementById("btn-home-brand").addEventListener("click", () => switchView("chat"));
     document.getElementById("btn-new-chat").addEventListener("click", startNewConversation);
+    const newProjBtn = document.getElementById("btn-new-project");
+    if (newProjBtn) {
+      newProjBtn.addEventListener("click", async () => {
+        const res = await openConfirmModal({
+          title: "New Project Folder",
+          message: "Organize chats cleanly into a Project (global memory still works across all projects).",
+          requireNotes: true,
+          submitLabel: "Create Project",
+          danger: false,
+        });
+        if (!res || !res.notes || !res.notes.trim()) return;
+        try {
+          await apiFetch("/api/chat/projects", {
+            method: "POST",
+            body: JSON.stringify({ name: res.notes.trim() }),
+          });
+          await loadChat();
+          showToast("Project created.");
+        } catch (err) {
+          showToast(err.message, true);
+        }
+      });
+    }
     document.getElementById("btn-toggle-sidebar").addEventListener("click", toggleSidebar);
     const savedTheme = (() => { try { return localStorage.getItem("milo_op_theme"); } catch { return null; } })();
     const savedRev = (() => { try { return localStorage.getItem("milo_op_reverse") === "1"; } catch { return false; } })();

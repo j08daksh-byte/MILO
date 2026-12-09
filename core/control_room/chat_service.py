@@ -303,13 +303,14 @@ class MiloChatService:
         """Load or bootstrap non-destructive conversation thread registry."""
         raw_entries = entries if entries is not None else self._assign_legacy_thread(self._read_all_raw_entries())
         now_iso = datetime.now(timezone.utc).isoformat()
-        reg: Dict[str, Any] = {"active_thread_id": None, "threads": {}}
+        reg: Dict[str, Any] = {"active_thread_id": None, "threads": {}, "projects": {}}
         if self.threads_path.exists():
             try:
                 loaded = json.loads(self.threads_path.read_text(encoding="utf-8"))
                 if isinstance(loaded, dict):
                     reg["active_thread_id"] = loaded.get("active_thread_id")
                     reg["threads"] = dict(loaded.get("threads") or {})
+                    reg["projects"] = dict(loaded.get("projects") or {})
             except Exception:
                 pass
 
@@ -382,18 +383,31 @@ class MiloChatService:
         for tid, info in reg["threads"].items():
             if lane and info.get("lane") != lane:
                 continue
-            threads.append({**info, "message_count": counts.get(tid, 0)})
-        threads.sort(key=lambda t: str(t.get("updated_at") or ""), reverse=True)
+            threads.append({
+                "pinned": bool(info.get("pinned", False)),
+                "project_id": info.get("project_id"),
+                **info,
+                "message_count": counts.get(tid, 0),
+            })
+        threads.sort(key=lambda t: (1 if t.get("pinned") else 0, str(t.get("updated_at") or "")), reverse=True)
+        projects_list = sorted(list((reg.get("projects") or {}).values()), key=lambda p: str(p.get("created_at") or ""))
         return {
             "active_thread_id": reg["active_thread_id"],
             "threads": threads,
+            "projects": projects_list,
             "archive_counts": {
                 "personal_threads": sum(1 for t in reg["threads"].values() if t.get("lane") == "personal"),
                 "dev_synthetic_threads": sum(1 for t in reg["threads"].values() if t.get("lane") == "dev_synthetic"),
             },
         }
 
-    def create_thread(self, *, title: str = "New conversation", lane: str = "personal") -> Dict[str, Any]:
+    def create_thread(
+        self,
+        *,
+        title: str = "New conversation",
+        lane: str = "personal",
+        project_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
         safe_lane = "dev_synthetic" if lane == "dev_synthetic" else "personal"
         safe_title = sanitize_text(" ".join(str(title or "New conversation").split()))[:80] or "New conversation"
         now_iso = datetime.now(timezone.utc).isoformat()
@@ -406,6 +420,8 @@ class MiloChatService:
                 "title": safe_title,
                 "lane": safe_lane,
                 "archived": safe_lane == "dev_synthetic",
+                "pinned": False,
+                "project_id": project_id,
                 "created_at": now_iso,
                 "updated_at": now_iso,
             }
@@ -414,6 +430,50 @@ class MiloChatService:
                 reg["active_thread_id"] = tid
             self.threads_path.write_text(json.dumps(reg, indent=2, ensure_ascii=False), encoding="utf-8")
         return {"thread": thread, "active_thread_id": reg["active_thread_id"]}
+
+    def pin_thread(self, *, thread_id: str, pinned: bool = True) -> Dict[str, Any]:
+        with cross_process_file_lock(self.lock_path):
+            tagged = self._assign_legacy_thread(self._read_all_raw_entries())
+            reg = self._load_thread_registry(tagged)
+            if thread_id not in reg["threads"]:
+                raise KeyError(f"Thread '{thread_id}' not found.")
+            reg["threads"][thread_id]["pinned"] = bool(pinned)
+            reg["threads"][thread_id]["updated_at"] = datetime.now(timezone.utc).isoformat()
+            self.threads_path.write_text(json.dumps(reg, indent=2, ensure_ascii=False), encoding="utf-8")
+            return dict(reg["threads"][thread_id])
+
+    def create_project(self, *, name: str) -> Dict[str, Any]:
+        clean_name = sanitize_text(" ".join(str(name or "").split()))[:60]
+        if not clean_name:
+            raise ValueError("Project name cannot be empty.")
+        now_iso = datetime.now(timezone.utc).isoformat()
+        with cross_process_file_lock(self.lock_path):
+            tagged = self._assign_legacy_thread(self._read_all_raw_entries())
+            reg = self._load_thread_registry(tagged)
+            pid = f"PRJ-{uuid.uuid4().hex[:8].upper()}"
+            proj = {"project_id": pid, "name": clean_name, "created_at": now_iso}
+            reg.setdefault("projects", {})[pid] = proj
+            self.threads_path.write_text(json.dumps(reg, indent=2, ensure_ascii=False), encoding="utf-8")
+            return proj
+
+    def list_projects(self) -> List[Dict[str, Any]]:
+        with cross_process_file_lock(self.lock_path):
+            tagged = self._assign_legacy_thread(self._read_all_raw_entries())
+            reg = self._load_thread_registry(tagged)
+        return sorted(list((reg.get("projects") or {}).values()), key=lambda p: str(p.get("created_at") or ""))
+
+    def assign_thread_project(self, *, thread_id: str, project_id: Optional[str]) -> Dict[str, Any]:
+        with cross_process_file_lock(self.lock_path):
+            tagged = self._assign_legacy_thread(self._read_all_raw_entries())
+            reg = self._load_thread_registry(tagged)
+            if thread_id not in reg["threads"]:
+                raise KeyError(f"Thread '{thread_id}' not found.")
+            if project_id and project_id not in (reg.get("projects") or {}):
+                raise KeyError(f"Project '{project_id}' not found.")
+            reg["threads"][thread_id]["project_id"] = project_id
+            reg["threads"][thread_id]["updated_at"] = datetime.now(timezone.utc).isoformat()
+            self.threads_path.write_text(json.dumps(reg, indent=2, ensure_ascii=False), encoding="utf-8")
+            return dict(reg["threads"][thread_id])
 
     def list_messages(
         self,
@@ -2478,7 +2538,7 @@ class MiloChatService:
             try:
                 ai_snapshot = dict(snapshot)
                 ai_snapshot["bounded_history"] = self._get_bounded_history_snippet(thread_id=thread_id, lane=lane)
-                ai_snapshot["personal_records_summary"] = self._build_personal_records_ai_summary()
+                ai_snapshot["personal_records_summary"] = self._build_personal_records_ai_summary(query=cleaned)
                 ai_res = self._ai_responder(cleaned, ai_snapshot)
                 raw_text = str(ai_res.get("raw_reply") or ai_res.get("text") or ai_res.get("reply") or "")
                 tokens = int(ai_res.get("tokens_used", 0))
@@ -2616,16 +2676,25 @@ class MiloChatService:
             "raw_reminders": raw_reminders,
         }
 
-    def _build_personal_records_ai_summary(self) -> str:
-        """Compact factual personal records string injected into AI context to prevent guessing."""
+    def _build_personal_records_ai_summary(self, *, query: str = "") -> str:
+        """Compact factual personal records + cross-chat global SemanticGraphMemory injected into ALL chats."""
         try:
             rec = self._load_personal_records()
             t_txt = "; ".join(f"{t['title']} ({t['due_label']})" for t in rec["tasks"][:4]) or "none"
             r_txt = "; ".join(f"{r['title']} ({r['due_label']})" for r in rec["reminders"][:4]) or "none"
+            mem_txt = ""
+            if query:
+                try:
+                    from ..context.semantic_graph_memory import SemanticGraphMemory
+                    hits = SemanticGraphMemory(self.ws).semantic_search(query, top_k=3).get("memories") or []
+                    if hits:
+                        mem_txt = " | GlobalMemory: " + "; ".join(m["text"][:80] for m in hits)
+                except Exception:
+                    pass
             return (
                 f"ActiveTasks({len(rec['tasks'])}): {t_txt} | "
-                f"ActiveReminders({len(rec['reminders'])}): {r_txt}"
-            )[:320]
+                f"ActiveReminders({len(rec['reminders'])}): {r_txt}{mem_txt}"
+            )[:480]
         except Exception:
             return "ActiveTasks(0): none | ActiveReminders(0): none"
 

@@ -280,7 +280,7 @@ def create_app(
                     return _apply_security_headers(resp, is_api_or_html=True)
 
         response = await call_next(request)
-        is_dynamic = path.startswith("/api/") or path in ("/", "/healthz")
+        is_dynamic = path.startswith("/api/") or path in ("/", "/healthz") or path.endswith((".js", ".css", ".html"))
         return _apply_security_headers(response, is_api_or_html=is_dynamic)
 
     app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
@@ -478,6 +478,7 @@ def create_app(
                 "active_thread_id": threads_info["active_thread_id"],
                 "thread_id": eff_tid,
                 "threads": threads_info["threads"],
+                "projects": threads_info.get("projects", []),
                 "archive_counts": threads_info["archive_counts"],
             }
         except Exception as exc:
@@ -494,6 +495,37 @@ def create_app(
     def api_chat_threads_create(body: ChatThreadCreateBody):
         try:
             return service.chat_service.create_thread(title=body.title, lane=body.lane)
+        except Exception as exc:
+            raise _map_domain_error(exc)
+
+    @app.post("/api/chat/threads/{thread_id}/pin")
+    def api_chat_thread_pin(thread_id: str, body: Dict[str, Any]):
+        try:
+            return service.chat_service.pin_thread(thread_id=thread_id, pinned=bool(body.get("pinned", True)))
+        except Exception as exc:
+            raise _map_domain_error(exc)
+
+    @app.get("/api/chat/projects")
+    def api_chat_projects_list():
+        try:
+            return {"projects": service.chat_service.list_projects()}
+        except Exception as exc:
+            raise _map_domain_error(exc)
+
+    @app.post("/api/chat/projects")
+    def api_chat_projects_create(body: Dict[str, Any]):
+        try:
+            return {"project": service.chat_service.create_project(name=str(body.get("name") or ""))}
+        except Exception as exc:
+            raise _map_domain_error(exc)
+
+    @app.post("/api/chat/threads/{thread_id}/project")
+    def api_chat_thread_assign_project(thread_id: str, body: Dict[str, Any]):
+        try:
+            return service.chat_service.assign_thread_project(
+                thread_id=thread_id,
+                project_id=body.get("project_id"),
+            )
         except Exception as exc:
             raise _map_domain_error(exc)
 
