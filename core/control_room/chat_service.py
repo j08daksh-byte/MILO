@@ -1093,6 +1093,105 @@ class MiloChatService:
                 res,
             )
 
+        # 1i. Stage 9-10 Mastermind Suite: Semantic Graph Memory, Heartbeat, Mobile/IMAP, CDP, Media & Backtester
+        m_grem = re.match(r"^remember\s+graph\s*[:\-]\s*(.+)$", cleaned, re.IGNORECASE)
+        if m_grem:
+            from ..context.semantic_graph_memory import SemanticGraphMemory
+            rec = SemanticGraphMemory(self.ws).remember(text=m_grem.group(1).strip(), namespace="founder")
+            return (
+                f"Saved to **Semantic Graph Memory** (`{rec['memory_id']}`): {rec['text']}",
+                "deterministic_graph_memory_saved",
+                0,
+                rec,
+            )
+
+        m_gsearch = re.match(r"^search\s+memory\s+graph\s*[:\-]\s*(.+)$", cleaned, re.IGNORECASE)
+        if m_gsearch:
+            from ..context.semantic_graph_memory import SemanticGraphMemory
+            res = SemanticGraphMemory(self.ws).semantic_search(m_gsearch.group(1).strip())
+            lines = [f"- `{m['memory_id']}` (score `{m['score']}`): {m['text']}" for m in res["memories"]]
+            body = "\n".join(lines) if lines else "- No semantic matches found."
+            return (f"**Semantic Graph Recall (`{res['query']}`):**\n{body}", "deterministic_graph_memory_search", 0, res)
+
+        if re.fullmatch(r"(?:heartbeat\s+status|run\s+heartbeat)[.?!]*", lower):
+            from ..self_dev.proactive_heartbeat import ProactiveHeartbeatEngine
+            eng = ProactiveHeartbeatEngine(self.ws)
+            if lower.startswith("run"):
+                res = eng.evaluate_due_rules()
+                return (
+                    f"Evaluated **{res['executed_count']}** due heartbeat rule(s) (`attention_raised={res['attention_raised']}`).",
+                    "deterministic_heartbeat_run",
+                    0,
+                    res,
+                )
+            st = eng.list_rules()
+            return (f"**Proactive Heartbeat:** {st['enabled']} enabled / {st['total']} total rule(s).", "deterministic_heartbeat_status", 0, st)
+
+        m_hb_add = re.match(r"^add\s+heartbeat\s+([a-zA-Z0-9 _-]+?)\s*[:\-]\s*([a-zA-Z0-9_-]+)$", cleaned, re.IGNORECASE)
+        if m_hb_add:
+            from ..self_dev.proactive_heartbeat import ProactiveHeartbeatEngine
+            r = ProactiveHeartbeatEngine(self.ws).register_rule(name=m_hb_add.group(1).strip(), action_kind=m_hb_add.group(2).strip())
+            return (f"Added heartbeat rule **`{r['name']}`** (`{r['rule_id']}` -> `{r['action_kind']}`).", "deterministic_heartbeat_added", 0, r)
+
+        if re.fullmatch(r"(?:mobile\s+bridge\s+status)[.?!]*", lower):
+            from ..connectors.remote_and_mail_bridge import RemoteMobileBridge
+            st = RemoteMobileBridge(self.ws).get_status()
+            return (
+                f"**Mobile Bridge:** `telegram_configured={st['telegram_token_configured']}`, "
+                f"`authorized_senders={st['authorized_senders_count']}`, `events={st['recent_events_count']}`.",
+                "deterministic_mobile_bridge_status",
+                0,
+                st,
+            )
+
+        m_mob_auth = re.match(r"^authorize\s+mobile\s+sender\s+(\S+)$", cleaned, re.IGNORECASE)
+        if m_mob_auth:
+            from ..connectors.remote_and_mail_bridge import RemoteMobileBridge
+            res = RemoteMobileBridge(self.ws).authorize_sender(m_mob_auth.group(1))
+            return (f"Authorized remote mobile sender `{m_mob_auth.group(1)}`.", "deterministic_mobile_sender_authorized", 0, res)
+
+        if re.fullmatch(r"(?:check\s+cdp\s+tabs|browser\s+cdp\s+tabs)[.?!]*", lower):
+            from ..operator.cross_app_operator import CrossAppAutomationOperator
+            res = CrossAppAutomationOperator(self.ws).list_cdp_tabs()
+            return (f"**Chrome CDP Status:** `{res['status']}` (`tabs_count={res['tabs_count']}`).", "deterministic_cdp_tabs", 0, res)
+
+        m_asm = re.match(r"^assemble\s+short\s*[:\-]\s*(.+)$", cleaned, re.IGNORECASE)
+        if m_asm:
+            from ..business.media_assembler import MediaAssembler
+            res = MediaAssembler(self.ws).assemble_short_bundle(topic=m_asm.group(1).strip())
+            return (
+                f"Assembled Shorts bundle **`{res['package_id']}`** (`{res['status']}`):\n"
+                f"- **Poster PNG:** `{res['poster_path']}`\n"
+                f"- **Captions SRT:** `{res['srt_path']}`",
+                "deterministic_media_assembled",
+                0,
+                res,
+            )
+
+        m_bt = re.match(r"^backtest\s+([A-Za-z0-9/_-]+)$", cleaned, re.IGNORECASE)
+        if m_bt:
+            from ..business.market_backtester import MarketFeedAndBacktester
+            sym = m_bt.group(1).upper()
+            eng = MarketFeedAndBacktester(self.ws)
+            try:
+                candles = eng.fetch_binance_candles(symbol=sym, limit=80)
+                bt = eng.run_sma_backtest(closes=[c["close"] for c in candles], symbol=sym)
+                source = "live_binance"
+            except Exception:
+                # Honest offline synthetic series fallback labeled clearly when offline
+                closes = [100.0 + (i * 0.4) + ((i % 5) - 2) * 1.1 for i in range(60)]
+                bt = eng.run_sma_backtest(closes=closes, symbol=sym)
+                source = "offline_sample_series"
+            return (
+                f"**Quantitative Backtest (`{bt['symbol']}` · `{source}`):**\n"
+                f"- **Trades:** {bt['trades_count']} · **Win Rate:** {bt['win_rate_pct']}%\n"
+                f"- **Total Return:** {bt['total_return_pct']}% · **Max Drawdown:** {bt['max_drawdown_pct']}%\n"
+                f"- **Profit Factor:** {bt['profit_factor']}",
+                "deterministic_market_backtest",
+                0,
+                {**bt, "data_source": source},
+            )
+
         # Read-only executive review, before broad venture/goal routing.
         if re.fullmatch(
             r"(?:(?:show|give)(?:\s+me)?(?:\s+(?:my|the))?\s+(?:business|executive|ceo)\s+"

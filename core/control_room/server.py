@@ -509,6 +509,29 @@ def create_app(
         except Exception as exc:
             raise _map_domain_error(exc)
 
+    @app.post("/api/chat/stream")
+    def api_chat_stream(body: ChatMessageBody):
+        from fastapi.responses import StreamingResponse
+
+        def _event_gen():
+            res = service.chat_service.handle_user_message(
+                body.text,
+                confirm_goal_submit=body.confirm_goal_submit,
+                allow_ai=body.allow_ai,
+                thread_id=body.thread_id,
+                lane=body.lane,
+            )
+            content = str((res.get("assistant_message") or {}).get("content") or "")
+            words = content.split(" ")
+            for idx in range(0, len(words), 6):
+                chunk = " ".join(words[idx : idx + 6])
+                if idx + 6 < len(words):
+                    chunk += " "
+                yield f"event: token\ndata: {json.dumps({'delta': chunk})}\n\n"
+            yield f"event: done\ndata: {json.dumps(res)}\n\n"
+
+        return StreamingResponse(_event_gen(), media_type="text/event-stream")
+
     @app.get("/api/companion/day")
     def api_companion_day():
         try:

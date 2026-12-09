@@ -683,10 +683,12 @@
     ta.value = state.composerDraft || "";
 
     ta.addEventListener("pointerdown", () => {
+      stopSpeaking(true);
       state.composerListening = true;
       syncLivePresenceMarks();
     });
     ta.addEventListener("focus", () => {
+      stopSpeaking(true);
       state.composerListening = true;
       syncLivePresenceMarks();
     });
