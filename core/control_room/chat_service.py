@@ -643,7 +643,7 @@ class MiloChatService:
                 {"reminder": item.to_dict(), "explicit_deadline_parsed": has_explicit_due, "created": created_new},
             )
 
-        if re.search(r"\b(reminders?|yaad\s+dilana|yaad\s+rakhna)\b", lower) and any(
+        if re.search(r"\b(reminders?|yaad\s+dilana|yaad\s+rakhna)\b", lower) and not re.search(r"\btasks?\b", lower) and any(
             k in lower for k in ("show", "list", "my", "mere", "dikhao", "batao", "check", "what", "kya", "any", "pending", "active", "upcoming", "hai")
         ):
             from ..assistant import ReminderManager
