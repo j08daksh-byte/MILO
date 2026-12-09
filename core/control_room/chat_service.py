@@ -1079,6 +1079,20 @@ class MiloChatService:
             res = FullLaptopController(self.ws).create_pdf_report(title=m_pdf.group(1).strip(), body=m_pdf.group(2).strip())
             return (f"Created PDF report **{res['title']}** → `{res['path']}`.", "deterministic_laptop_pdf_report", 0, res)
 
+        if re.fullmatch(r"(?:audit\s+ui\s+for\s+ai\s+(?:slop|tells)|check\s+ui\s+authenticity)[.?!]*", lower):
+            from ..site_builder.anti_ai_slop import AntiAISlopDetector
+            static_dir = self.ws / "core" / "control_room" / "static"
+            if not static_dir.exists():
+                static_dir = Path(__file__).resolve().parent / "static"
+            res = AntiAISlopDetector().audit_directory(static_dir)
+            return (
+                f"**UI Authenticity Audit:** `{res['files_scanned']}` files scanned · "
+                f"AI-Slop Score: **`{res['ai_slop_score']}/100`** (`human_authentic={res['human_authentic']}`).",
+                "deterministic_anti_ai_slop_audit",
+                0,
+                res,
+            )
+
         # Read-only executive review, before broad venture/goal routing.
         if re.fullmatch(
             r"(?:(?:show|give)(?:\s+me)?(?:\s+(?:my|the))?\s+(?:business|executive|ceo)\s+"

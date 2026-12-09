@@ -2378,3 +2378,110 @@ body.show-turn-details .turn-detail-only {
 
 .milo-thinking-dots span:nth-child(2) { animation-delay: 0.15s; }
 .milo-thinking-dots span:nth-child(3) { animation-delay: 0.30s; }
+
+/* === Stage 8 Living Cursor Spotlight, Processing Beam & Capability Posters === */
+@keyframes beamSlide {
+  0% { transform: translateX(-100%); }
+  100% { transform: translateX(300%); }
+}
+
+.workspace-stage {
+  position: relative;
+  background-image: radial-gradient(
+    520px circle at var(--cursor-x, 50%) var(--cursor-y, 25%),
+    rgba(45, 212, 191, 0.045),
+    transparent 60%
+  );
+}
+
+body.milo-processing .workspace-stage::after {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 34%;
+  height: 2px;
+  background: linear-gradient(90deg, transparent, #2dd4bf, #38bdf8, transparent);
+  animation: beamSlide 1.15s ease-in-out infinite;
+  pointer-events: none;
+  z-index: 40;
+}
+
+.poster-deck {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+  width: 100%;
+  max-width: 720px;
+  margin-top: 10px;
+}
+
+@media (max-width: 760px) {
+  .poster-deck {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+.poster-card {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  text-align: left;
+  gap: 4px;
+  padding: 13px 14px;
+  border-radius: 14px;
+  background: rgba(255, 255, 255, 0.025);
+  border: 1px solid var(--border-hairline);
+  color: var(--text-primary);
+  cursor: pointer;
+  overflow: hidden;
+  transition: transform 160ms cubic-bezier(0.22, 1, 0.36, 1), border-color 160ms ease, background 160ms ease;
+}
+
+.poster-card::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: radial-gradient(
+    220px circle at var(--mx, 50%) var(--my, 50%),
+    rgba(45, 212, 191, 0.14),
+    transparent 65%
+  );
+  opacity: 0;
+  transition: opacity 180ms ease;
+  pointer-events: none;
+}
+
+.poster-card:hover {
+  transform: translateY(-3px);
+  border-color: rgba(45, 212, 191, 0.42);
+  background: rgba(255, 255, 255, 0.045);
+}
+
+.poster-card:hover::before {
+  opacity: 1;
+}
+
+.poster-card:active {
+  transform: translateY(-1px) scale(0.985);
+}
+
+.poster-kicker {
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.11em;
+  color: #2dd4bf;
+}
+
+.poster-title {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.poster-desc {
+  font-size: 12px;
+  line-height: 1.38;
+  color: var(--text-secondary);
+}

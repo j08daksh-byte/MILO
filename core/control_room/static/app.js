@@ -442,6 +442,7 @@
 
   function syncLivePresenceMarks() {
     const effective = computeEffectivePresence();
+    document.body.classList.toggle("milo-processing", Boolean(state.aiRequestInFlight));
     for (const node of document.querySelectorAll(".milo-mark-wrap")) {
       node.classList.remove(
         "presence--idle",
@@ -818,6 +819,25 @@
         starters.appendChild(b);
       }
       welcome.appendChild(starters);
+
+      const posters = el("div", "poster-deck");
+      for (const [kicker, title, desc, promptText] of [
+        ["MARKETS", "Trading Desk", "Structure, risk sizing & paper journal", "trading plan for NIFTY / BTC"],
+        ["OPERATOR", "Laptop Control", "Live screen capture, PDFs & telemetry", "laptop status"],
+        ["GROWTH", "Client Outreach", "Lead parsing & gated cold email drafts", "outreach status"],
+        ["BUILDER", "Self-Builder", "Stage new features, Shorts & AI agents", "feature backlog"],
+        ["WATCHDOG", "System Audit", "Syntax, UI authenticity & stalled tasks", "system audit"],
+        ["GUIDE", "Companion Map", "Live workspace status & next moves", "guide me"],
+      ]) {
+        const card = el("button", "poster-card");
+        card.type = "button";
+        card.appendChild(el("span", "poster-kicker", kicker));
+        card.appendChild(el("strong", "poster-title", title));
+        card.appendChild(el("span", "poster-desc", desc));
+        card.addEventListener("click", () => sendChatMessage(promptText, false));
+        posters.appendChild(card);
+      }
+      welcome.appendChild(posters);
       pane.appendChild(welcome);
       return;
     }
@@ -1820,6 +1840,23 @@
       });
     }
     document.getElementById("btn-focus-mode").addEventListener("click", toggleFocusMode);
+
+    let rafPending = false;
+    document.addEventListener("pointermove", (ev) => {
+      if (rafPending) return;
+      rafPending = true;
+      requestAnimationFrame(() => {
+        rafPending = false;
+        document.documentElement.style.setProperty("--cursor-x", `${ev.clientX}px`);
+        document.documentElement.style.setProperty("--cursor-y", `${ev.clientY}px`);
+        const card = ev.target && ev.target.closest ? ev.target.closest(".poster-card, .turn-milo") : null;
+        if (card) {
+          const rect = card.getBoundingClientRect();
+          card.style.setProperty("--mx", `${ev.clientX - rect.left}px`);
+          card.style.setProperty("--my", `${ev.clientY - rect.top}px`);
+        }
+      });
+    }, { passive: true });
     document.getElementById("top-presence-pill").addEventListener("click", () => switchView("activity"));
     document.getElementById("drawer-close-btn").addEventListener("click", closeDrawer);
     document.getElementById("drawer-backdrop").addEventListener("click", (e) => {
