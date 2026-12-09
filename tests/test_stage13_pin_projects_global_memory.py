@@ -46,3 +46,5 @@ def test_chatgpt_minimal_composer_and_no_clutter() -> None:
     assert "composer-send-circle" in js
     assert "Smart AI ($0.00)" not in js
     assert "centered-chatgpt" in css
+    assert "body.op-light-glass .surface" in css
+    assert "body.op-light-glass .toggle-row" in css

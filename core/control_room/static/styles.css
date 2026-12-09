@@ -2539,45 +2539,135 @@ body.milo-processing .workspace-stage::after {
 }
 
 /* Light Glass Mode (when Color-front / Light glass is active) */
-body.op-light-glass .workspace-stage,
 body.op-light-glass .ambient-header {
-  color: #0f172a;
+  background: rgba(10, 14, 20, 0.62);
+  border-bottom-color: rgba(255, 255, 255, 0.10);
 }
 
-body.op-light-glass .ambient-header {
-  background: rgba(248, 250, 252, 0.72);
-  border-bottom-color: rgba(15, 23, 42, 0.12);
+body.op-light-glass .ambient-header .header-crumb,
+body.op-light-glass .ambient-header .icon-btn {
+  color: #f8fafc;
+  background: transparent;
+  border: none;
 }
 
-body.op-light-glass .ambient-header .btn-subtle,
-body.op-light-glass .ambient-header .presence-pill,
-body.op-light-glass .header-crumb {
-  color: #0f172a;
-  background: rgba(255, 255, 255, 0.72);
-  border-color: rgba(15, 23, 42, 0.16);
-}
-
-body.op-light-glass .hero-greeting {
+body.op-light-glass .hero-greeting,
+body.op-light-glass .section-heading {
   color: #ffffff;
   text-shadow: 0 4px 24px rgba(0, 0, 0, 0.95), 0 1px 4px rgba(0, 0, 0, 0.9);
 }
 
+body.op-light-glass .view-pane .editorial-label {
+  color: #e2e8f0;
+  text-shadow: 0 2px 10px rgba(0, 0, 0, 0.9);
+}
+
 body.op-light-glass .turn-milo,
-body.op-light-glass .composer-surface {
-  background: rgba(255, 255, 255, 0.84);
+body.op-light-glass .composer-surface,
+body.op-light-glass .surface,
+body.op-light-glass .surface.disclosure {
+  background: rgba(255, 255, 255, 0.92);
   color: #0f172a;
   border-color: rgba(15, 23, 42, 0.14);
 }
 
+body.op-light-glass .surface .editorial-label {
+  color: #475569;
+  text-shadow: none;
+}
+
+body.op-light-glass .turn-founder {
+  background: rgba(13, 148, 136, 0.94);
+  border-color: rgba(15, 118, 110, 0.55);
+  color: #ffffff;
+}
+
+body.op-light-glass .turn-founder .turn-body,
+body.op-light-glass .turn-founder .turn-sender,
+body.op-light-glass .turn-founder .turn-meta {
+  color: #ffffff;
+}
+
+body.op-light-glass .toggle-row,
+body.op-light-glass .row-item {
+  background: rgba(241, 245, 249, 0.88);
+  color: #0f172a;
+  border-color: rgba(15, 23, 42, 0.12);
+}
+
 body.op-light-glass .composer-textarea,
-body.op-light-glass .composer-footer,
-body.op-light-glass .turn-body,
-body.op-light-glass .turn-sender {
+body.op-light-glass .turn-milo .turn-body,
+body.op-light-glass .turn-milo .turn-sender,
+body.op-light-glass .surface .turn-body,
+body.op-light-glass .surface p,
+body.op-light-glass .surface li,
+body.op-light-glass .surface-title,
+body.op-light-glass .toggle-row span,
+body.op-light-glass .disclosure summary,
+body.op-light-glass .surface strong,
+body.op-light-glass .muted-copy {
+  color: #0f172a;
+}
+
+body.op-light-glass .surface input:not([type="checkbox"]):not([type="radio"]),
+body.op-light-glass .surface select,
+body.op-light-glass .surface textarea {
+  background: #f8fafc;
+  color: #0f172a;
+  border-color: rgba(15, 23, 42, 0.22);
+}
+
+body.op-light-glass .view-pane > .surface-head .pill {
+  background: rgba(15, 23, 42, 0.82);
+  color: #5eead4;
+  border-color: rgba(45, 212, 191, 0.45);
+}
+
+body.op-light-glass .composer-textarea::placeholder {
+  color: #475569;
+}
+
+body.op-light-glass .turn-milo .turn-body code {
+  background: rgba(15, 23, 42, 0.08);
+  color: #0f172a;
+}
+
+body.op-light-glass .subtle-id,
+body.op-light-glass .mono {
+  color: #475569;
+}
+
+body.op-light-glass .surface .btn-subtle {
+  background: rgba(15, 23, 42, 0.08);
+  color: #0f172a;
+  border-color: rgba(15, 23, 42, 0.16);
+}
+
+body.op-light-glass .surface .btn-subtle:hover:not(:disabled) {
+  background: rgba(15, 23, 42, 0.14);
+  color: #0f172a;
+}
+
+body.op-light-glass .surface .btn-danger {
+  background: rgba(239, 68, 68, 0.12);
+  color: #b91c1c;
+  border-color: rgba(220, 38, 38, 0.28);
+}
+
+body.op-light-glass .view-pane > .surface-head .btn-subtle {
+  background: rgba(255, 255, 255, 0.92);
+  color: #0f172a;
+  border-color: rgba(255, 255, 255, 0.95);
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.28);
+}
+
+body.op-light-glass .view-pane > .surface-head .btn-subtle:hover:not(:disabled) {
+  background: #ffffff;
   color: #0f172a;
 }
 
 body.op-light-glass .starter-chip {
-  background: rgba(255, 255, 255, 0.86);
+  background: rgba(255, 255, 255, 0.90);
   color: #0f172a;
   border-color: rgba(15, 23, 42, 0.18);
 }
