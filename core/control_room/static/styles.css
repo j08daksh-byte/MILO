@@ -2741,7 +2741,7 @@ body.op-light-glass .composer-attach-chip {
 }
 
 .milo-medallion-img {
-  border-radius: 999px;
+  border-radius: 8px;
   display: block;
   box-shadow: 0 2px 10px rgba(0, 0, 0, 0.45);
 }

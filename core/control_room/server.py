@@ -280,7 +280,7 @@ def create_app(
                     return _apply_security_headers(resp, is_api_or_html=True)
 
         response = await call_next(request)
-        is_dynamic = path.startswith("/api/") or path in ("/", "/healthz") or path.endswith((".js", ".css", ".html"))
+        is_dynamic = path.startswith("/api/") or path in ("/", "/healthz", "/favicon.ico") or path.endswith((".js", ".css", ".html", ".ico", ".png"))
         return _apply_security_headers(response, is_api_or_html=is_dynamic)
 
     app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
@@ -291,6 +291,9 @@ def create_app(
 
     @app.get("/favicon.ico")
     def favicon():
+        ico_path = STATIC_DIR / "milo_companion_v2.ico"
+        if ico_path.exists():
+            return FileResponse(str(ico_path), media_type="image/x-icon")
         return FileResponse(str(STATIC_DIR / "favicon.svg"), media_type="image/svg+xml")
 
     @app.get("/")
@@ -424,7 +427,7 @@ def create_app(
     def api_audio_test():
         try:
             from core.self_dev.audio_notifier import test_sound
-            return test_sound(workspace_root=service.workspace_root)
+            return test_sound(workspace_root=service.ws)
         except Exception as exc:
             raise _map_domain_error(exc)
 

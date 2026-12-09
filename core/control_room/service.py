@@ -226,6 +226,10 @@ class ControlRoomService:
         )
 
     @property
+    def workspace_root(self) -> Path:
+        return self.ws
+
+    @property
     def chat_service(self) -> MiloChatService:
         if self._chat is None:
             self._chat = MiloChatService(

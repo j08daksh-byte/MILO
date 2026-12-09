@@ -69,6 +69,19 @@ def test_chat_service_stage7_routes(tmp_path: Path) -> None:
     _, m_err, _, _ = chat._route_reply("fix error: No module named 'foo'", confirm_goal_submit=False, allow_ai=False)
     assert m_err == "deterministic_error_diagnosis"
 
+    # Real codebase AttributeError diagnosis (no generic boilerplate!)
+    from core.control_room.service import ControlRoomService
+    svc = ControlRoomService(tmp_path)
+    assert svc.workspace_root == svc.ws
+    reply_attr, m_attr, _, d_attr = chat._route_reply(
+        "fix error: Control Room error: 'ControlRoomService' object has no attribute 'workspace_root'",
+        confirm_goal_submit=False,
+        allow_ai=False,
+    )
+    assert m_attr == "deterministic_error_diagnosis"
+    assert "ControlRoomService" in d_attr["root_cause"]
+    assert "workspace_root" in reply_attr
+
     _, m_tel, _, _ = chat._route_reply("laptop status", confirm_goal_submit=False, allow_ai=False)
     assert m_tel == "deterministic_laptop_telemetry"
 

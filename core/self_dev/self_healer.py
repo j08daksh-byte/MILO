@@ -165,6 +165,32 @@ class SelfHealerWatchdog:
             cause = "Target local server or external endpoint is down or unreachable."
             solution = "Verify Control Room `/healthz` and restart the background service if stopped."
             auto_fix = "Supervisor/Control Room health check available."
+        elif "has no attribute" in low or "attributeerror" in low:
+            m_attr = re.search(
+                r"'([A-Za-z_][A-Za-z0-9_]*)'\s+object\s+has\s+no\s+attribute\s+'([A-Za-z_][A-Za-z0-9_]*)'",
+                raw,
+            )
+            cls_name = m_attr.group(1) if m_attr else ""
+            attr_name = m_attr.group(2) if m_attr else ""
+            cls_loc, attr_hits = self._locate_class_and_attr(cls_name, attr_name)
+            if cls_name and attr_name:
+                cause = (
+                    f"`{cls_name}` (defined at `{cls_loc or 'core/'}`) does not expose `.{attr_name}`"
+                    + (f", while `.{attr_name}` was referenced at {', '.join(attr_hits[:4])}." if attr_hits else ".")
+                )
+                solution = (
+                    f"Expose `@property def {attr_name}(self)` (or `self.{attr_name}`) on `{cls_name}` "
+                    "and update the caller to use the canonical attribute (e.g. `self.ws` vs `workspace_root`)."
+                )
+                auto_fix = "Verified workspace source scan pinpointed the exact class & caller."
+            else:
+                cause = f"Python AttributeError on runtime object: `{raw[:180]}`."
+                solution = "Inspect the referenced class `__init__` attributes and caller site, then run targeted pytest."
+                auto_fix = "Workspace symbol lookup available."
+        elif any(tok in low for tok in ("keyerror", "typeerror", "nameerror", "valueerror")):
+            cause = f"Runtime Python exception: `{raw[:180]}`."
+            solution = "Inspect the failing handler parameters/dictionary keys at the stack frame and cover with a regression test."
+            auto_fix = "Targeted pytest diagnosis ready."
         else:
             cause = "Unexpected runtime exception."
             solution = "Capture exact stack trace, isolate failing module, and run targeted pytest verification."
@@ -176,6 +202,29 @@ class SelfHealerWatchdog:
             "recommended_solution": solution,
             "auto_fix_capability": auto_fix,
         }
+
+    def _locate_class_and_attr(self, cls_name: str, attr_name: str) -> tuple[str, List[str]]:
+        core_dir = self.ws / "core"
+        if not core_dir.exists() or (not cls_name and not attr_name):
+            return "", []
+        cls_loc = ""
+        attr_hits: List[str] = []
+        cls_pat = re.compile(rf"^\s*class\s+{re.escape(cls_name)}\b") if cls_name else None
+        attr_pat = re.compile(rf"\.{re.escape(attr_name)}\b") if attr_name else None
+        for py_file in sorted(core_dir.rglob("*.py")):
+            if len(attr_hits) >= 6 and cls_loc:
+                break
+            try:
+                rel = str(py_file.relative_to(self.ws)).replace("\\", "/")
+                lines = py_file.read_text(encoding="utf-8", errors="ignore").splitlines()
+            except OSError:
+                continue
+            for idx, line in enumerate(lines, start=1):
+                if cls_pat and not cls_loc and cls_pat.match(line):
+                    cls_loc = f"{rel}:{idx}"
+                if attr_pat and len(attr_hits) < 6 and attr_pat.search(line):
+                    attr_hits.append(f"`{rel}:{idx}`")
+        return cls_loc, attr_hits
 
     def run_full_system_audit(self) -> Dict[str, Any]:
         py_ok = True
