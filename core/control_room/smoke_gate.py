@@ -34,7 +34,7 @@ def run_control_room_ui_smoke_gate(
     workspace_root: Path,
     base_url: str = "http://127.0.0.1:8770",
     channel: str = "chrome",
-    send_probe_message: str = "guide me",
+    send_probe_message: str = "",
 ) -> Dict[str, Any]:
     ws = Path(workspace_root).resolve()
     sess_path = ws / "data" / "control_room" / "session.json"

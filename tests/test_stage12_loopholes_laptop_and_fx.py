@@ -63,6 +63,15 @@ def test_full_laptop_docx_csv_chart_zip_url_and_app_safety(tmp_path: Path) -> No
 def test_chat_service_loophole_fixes_self_healer_and_ui_fx(tmp_path: Path) -> None:
     chat = _make_chat(tmp_path)
 
+    # Greeting with "milo" + typo-tolerant "whatt all things you can do ??" must succeed warmly
+    r_hi, m_hi, _, _ = chat._route_reply("hello milo how are you ??", confirm_goal_submit=False, allow_ai=False)
+    assert m_hi == "deterministic_greeting"
+    assert "Daksh" in r_hi
+
+    r_what, m_what, _, _ = chat._route_reply("whatt all things you can do ??", confirm_goal_submit=False, allow_ai=False)
+    assert m_what == "deterministic_companion_guide"
+    assert "$0.00" not in r_what
+
     # Normal conversational questions must NOT hijack into dev proposals/approvals
     _, m_conv1, _, _ = chat._route_reply("how should I launch my coffee brand?", confirm_goal_submit=False, allow_ai=False)
     assert m_conv1 != "deterministic_unified_proposal"
@@ -86,13 +95,14 @@ def test_chat_service_loophole_fixes_self_healer_and_ui_fx(tmp_path: Path) -> No
     _, m_zip, _, _ = chat._route_reply(f"zip {csv_p}", confirm_goal_submit=False, allow_ai=False)
     assert m_zip == "deterministic_zip_created"
 
-    # UI FX + Anti-AI-Slop check
+    # Clean minimal shell + Settings appearance controls + Anti-AI-Slop check
     static_dir = Path(__file__).resolve().parent.parent / "core" / "control_room" / "static"
     html = (static_dir / "index.html").read_text(encoding="utf-8")
     js = (static_dir / "app.js").read_text(encoding="utf-8")
-    assert "op-ember-canvas" in html
-    assert "btn-backdrop-mode" in html
-    assert "btn-reveal-mode" in html
+    assert "app-shell sidebar-collapsed" in html
+    assert "btn-quick-settings" in html
+    assert "btn-focus-mode" not in html
+    assert "Appearance, Theme & Status" in js
     assert "Ask MILO to Fix" in js
     assert "minimal-hero" in js
     assert AntiAISlopDetector().audit_directory(static_dir)["ai_slop_score"] == 0

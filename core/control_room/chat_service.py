@@ -138,12 +138,14 @@ def _parse_reminder_deadline(raw_text: str, now_local: Optional[datetime] = None
 
 _SIMPLE_GREETING_RE = re.compile(
     r"^(?:(?:hi|hello|hey|yo|namaste|namaskar|salaam|good\s+(?:morning|evening|afternoon|night)|"
-    r"thanks|thank\s+you|shukriya|dhanyawad|ok|okay|got\s+it|cool|bye|"
-    r"how\s+are\s+you|who\s+are\s+you|what\s+is\s+your\s+name|"
+    r"thanks|thank\s+you|shukriya|dhanyawad|ok|okay|got\s+it|cool|bye)"
+    r"(?:\s+(?:milo|bhai|yaar|dost))?"
+    r"(?:[\s,]+(?:how\s+are\s+you|how\s+r\s+u|kase\s+ho|kaise\s+ho|kaisi\s+ho|kya\s+haal(?:\s+hai)?|what'?s\s+up|wassup|sab\s+theek(?:\s+hai)?))?"
+    r"|how\s+are\s+you|how\s+r\s+u|who\s+are\s+you|what\s+is\s+your\s+name|"
     r"(?:(?:hi|hello|hey|milo)\s+)?(?:kase|kaise|kaisi)\s+ho|"
     r"(?:kya\s+(?:haal(?:\s+hai)?|kar\s+rahe\s+ho|chal\s+raha\s+hai|scene\s+hai))|"
     r"sab\s+theek(?:\s+hai)?|theek\s+ho|aur\s+batao)"
-    r"(?:\s+milo|\s+bhai|\s+yaar)?)[!.,?\s]*$"
+    r"(?:\s+milo|\s+bhai|\s+yaar)?[!.,?\s]*$"
 )
 _HINGLISH_GREETING_MARKERS = (
     "kase", "kaise", "kaisi", "kya haal", "theek", "namaste", "namaskar",
@@ -950,35 +952,18 @@ class MiloChatService:
             )
 
         if re.fullmatch(
-            r"(?:guide\s+me|what\s+can\s+you\s+do|help|kya\s+kar\s+sakte\s+ho|next\s+step\s*(?:kya\s+hai)?|milo\s+guide)[.?!]*",
+            r"(?:guide\s+me|what+\s+(?:all\s+)?(?:things\s+)?(?:can\s+you|you\s+can)\s+do|help(?:\s+me)?|kya\s+(?:kya\s+)?kar\s+sakte\s+ho|next\s+step\s*(?:kya\s+hai)?|milo\s+guide|capabilities)[.!?,?\s]*",
             lower,
         ):
-            from ..business.creator_pipeline import AgentOrchestrator, CreatorContentPipeline
-            from ..business.marketing_engine import ClientOutreachEngine
-            from ..economy.account_pool import AccountPoolRotator
-            from ..self_dev.feature_builder import FeatureBuilderEngine
-
-            feats = FeatureBuilderEngine(self.ws).list_features()
-            outreach = ClientOutreachEngine(self.ws).get_status()
-            creator = CreatorContentPipeline(self.ws).get_status()
-            agents = AgentOrchestrator(self.ws).list_agents()
-            pool = AccountPoolRotator(self.ws).get_status()
             reply = (
-                "**MILO Companion Guide — Live Workspace Snapshot ($0.00):**\n"
-                f"- **Self-Building Features:** {feats['pending_count']} pending approval, {feats['approved_count']} approved (`build feature: <idea>` / `feature backlog`)\n"
-                f"- **Client Outreach:** {outreach['leads_count']} leads, {outreach['pending_drafts_count']} drafts awaiting sign-off (`draft cold email for Name (email): pitch`)\n"
-                f"- **Creator Studio:** {creator['total_packages']} Shorts/Reels packages (`create short about <topic>`)\n"
-                f"- **AI Agents:** {agents['active']} active (`spawn agent <name>: <role>`, `trigger agent <name>`)\n"
-                f"- **Token Account Pool:** {pool['active_accounts']} active / {pool['cooldown_accounts']} cooldown (`add model account <provider>: <email>`)\n"
-                "- **Desktop & Browser Control:** Open apps, read/write clipboard, run workflows, lock rules (`final rule: <rule>`), and toggle `beep on`."
+                "Here is everything I can help you with right now, Daksh:\n\n"
+                "- **Daily Companion:** Set reminders, plan your day, track tasks, and remember notes across chats.\n"
+                "- **Full Laptop Control:** Take screenshots, read PDFs/Word docs/URLs, chart CSVs, zip/unzip files, check running apps, and adjust volume.\n"
+                "- **Trading & Markets:** Build structured trading plans with risk sizing and run historical backtests.\n"
+                "- **Business & Creator:** Draft cold emails & replies, generate YouTube Shorts / Reels packages, and manage specialized agents.\n"
+                "- **Self-Builder & Alerts:** Tell me `build feature: <idea>` anytime to scaffold something new, or `beep on` for 3-beep alerts."
             )
-            return reply, "deterministic_companion_guide", 0, {
-                "features": feats["total"],
-                "leads": outreach["leads_count"],
-                "packages": creator["total_packages"],
-                "agents": agents["active"],
-                "accounts": pool["total_accounts"],
-            }
+            return reply, "deterministic_companion_guide", 0, {"guide": True}
 
         # 1g. Stage 6 End-to-End Trading Analysis & Emotional/Psychology-Aware Companion
         m_trade = re.match(
@@ -2485,8 +2470,7 @@ class MiloChatService:
         if allow_ai and self._ai_responder is not None:
             if snapshot.get("economy_mode") == EconomyMode.PAUSED_QUOTA.value or bool(ctrl.get("paused")):
                 return (
-                    "Hey Daksh — external AI reasoning is paused right now to protect your free quota. "
-                    "I can still handle reminders (*'remind me tomorrow at 9am to ...'*), tasks, daily schedules, memory, and local files at `$0.00`!",
+                    "Cloud AI is paused right now to protect your quota, Daksh. Ask me to set reminders, organize your day, analyze markets, read files, or run any laptop task directly!",
                     "quota_paused",
                     0,
                     {"supported": True, "quota_blocked": True, "provider_unavailable_graceful": True},
@@ -2533,26 +2517,35 @@ class MiloChatService:
                 )
             except QuotaExhaustedPauseError as q_err:
                 return (
-                    "Hey Daksh — AI reasoning paused safely under your quota guard. "
-                    "Local reminders, tasks, daily schedule, memory, and workspace files remain ready at `$0.00`.",
+                    "Live cloud AI is resting on its quota limit right now, Daksh — feel free to check your tasks, trading plan, files, or laptop controls anytime!",
                     "quota_paused",
                     0,
                     {"quota_blocked": True, "provider_unavailable_graceful": True, "reason": str(q_err)[:180]},
                 )
             except Exception as ex:
                 return (
-                    "I couldn't reach the free AI provider right now, Daksh (connection or provider limit). "
-                    "Local companion mode is still ready for reminders, tasks, daily schedule, memory, and files at `$0.00`.",
+                    "Couldn't reach the external AI provider right now, Daksh — you can check provider setup in Settings, or tell me any local task, reminder, trading, or laptop command right here!",
                     "ai_unavailable_graceful",
                     0,
                     {"provider_unavailable_graceful": True, "error": str(ex)[:180]},
                 )
 
-        # 7. Friendly personal-companion fallback when request is outside deterministic intents and AI is off
+        # 7. Friendly personal-companion fallback with semantic memory recall (zero dev jargon)
+        try:
+            from ..context.semantic_graph_memory import SemanticGraphMemory
+            hits = SemanticGraphMemory(self.ws).semantic_search(cleaned, top_k=2)
+            if hits.get("memories"):
+                mem_lines = "\n".join(f"- {m['text']}" for m in hits["memories"])
+                return (
+                    f"Here is what I remember related to that:\n{mem_lines}\n\nWant me to act on this or save an update?",
+                    "companion_guidance",
+                    0,
+                    {"supported": True, "memory_hits": len(hits["memories"])},
+                )
+        except Exception:
+            pass
         return (
-            "I'm right here, Daksh. Local companion mode is active (`allow_ai=False`), so I can help immediately with "
-            "reminders (*'remind me to ...'* / *'yaad dilana ...'*), your tasks, business snapshots, or pending approvals — "
-            "or toggle **AI Reasoning** on in the chat bar for open-ended conversation.",
+            "Got it, Daksh — tell me what you'd like me to do (set a reminder, plan your day, analyze trading, check your laptop/files, draft outreach, or build a feature).",
             "companion_guidance",
             0,
             {"supported": True, "ai_enabled": False},

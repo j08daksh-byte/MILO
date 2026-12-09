@@ -5,8 +5,8 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>MILO — Personal Companion</title>
   <link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
-  <link rel="stylesheet" href="/static/styles.css?v=13">
-  <script src="/static/app.js?v=13" defer></script>
+  <link rel="stylesheet" href="/static/styles.css?v=14">
+  <script src="/static/app.js?v=14" defer></script>
 </head>
 <body>
   <!-- High-Res One Piece Liquid B&W-to-Color Dual-Layer Engine (smaller focused blobs) -->
@@ -39,7 +39,7 @@
   <div id="op-water-flow" class="op-water-flow" aria-hidden="true"></div>
   <canvas id="op-ember-canvas" class="op-ember-canvas" aria-hidden="true"></canvas>
 
-  <div id="app-shell" class="app-shell">
+  <div id="app-shell" class="app-shell sidebar-collapsed">
     <!-- Minimal Companion Rail (One Piece Custom Symbols) -->
     <aside class="sidebar" id="sidebar" aria-label="Primary Navigation">
       <div class="sidebar-top">
@@ -136,20 +136,22 @@
     <div class="workspace-stage">
       <header class="ambient-header">
         <div class="header-context">
+          <button class="icon-btn" id="btn-header-menu" type="button" title="Navigation & Conversations ([)" aria-label="Toggle Menu">
+            <svg viewBox="0 0 20 20" width="16" height="16" fill="none">
+              <path d="M3.5 5.5h13M3.5 10h13M3.5 14.5h13" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
+            </svg>
+          </button>
           <span class="header-crumb" id="header-crumb">Chat</span>
           <span class="focus-badge hidden" id="focus-badge">Focus Mode · <kbd class="kbd">F</kbd> to exit</span>
         </div>
 
         <div class="header-controls">
-          <button class="presence-pill" id="top-presence-pill" type="button" title="Companion & background status">
-            <span class="status-dot" id="top-status-dot"></span>
-            <span id="top-status-label">Ready</span>
+          <button class="icon-btn" id="btn-quick-settings" type="button" title="Theme, Effects & Settings (5)" aria-label="Open Settings">
+            <svg viewBox="0 0 20 20" width="16" height="16" fill="none">
+              <circle cx="10" cy="10" r="2.6" stroke="currentColor" stroke-width="1.45"/>
+              <path d="M10 2.8v2M10 15.2v2M2.8 10h2M15.2 10h2M4.9 4.9l1.4 1.4M13.7 13.7l1.4 1.4M15.1 4.9l-1.4 1.4M6.3 13.7l-1.4 1.4" stroke="currentColor" stroke-width="1.45" stroke-linecap="round"/>
+            </svg>
           </button>
-          <button class="btn btn-subtle btn-sm" id="btn-theme-cycle" type="button" title="Switch One Piece character scene or ask MILO in chat">Theme: Gear 5</button>
-          <button class="btn btn-subtle btn-sm" id="btn-reveal-mode" type="button" title="Invert B&W / Color reveal layers & glass surface">Reveal: B&amp;W → Color</button>
-          <button class="btn btn-subtle btn-sm" id="btn-backdrop-mode" type="button" title="Switch between Liquid Anime FX and Calm Focus">FX: Liquid</button>
-          <button class="btn btn-subtle btn-sm" id="btn-details-toggle" type="button" title="Show or hide message timings and technical details">Details</button>
-          <button class="btn btn-subtle btn-sm" id="btn-focus-mode" type="button" title="Toggle Focus Mode (F)">Focus</button>
         </div>
       </header>
 

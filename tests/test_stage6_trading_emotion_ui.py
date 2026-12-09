@@ -57,7 +57,7 @@ def test_empathetic_companion_and_clean_ui_assets(tmp_path: Path) -> None:
     js = (static_dir / "app.js").read_text(encoding="utf-8")
     css = (static_dir / "styles.css").read_text(encoding="utf-8")
 
-    assert "btn-details-toggle" in html
+    assert "btn-quick-settings" in html
     assert "milo-thinking-banner" in js
     assert "turn-detail-only" in js
     assert "show-turn-details" in css

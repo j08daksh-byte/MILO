@@ -82,4 +82,4 @@ def test_chat_service_account_pool_and_companion_guide(tmp_path: Path) -> None:
     t_guide, m_guide, tok_g, _ = chat._route_reply("guide me", confirm_goal_submit=False, allow_ai=False)
     assert m_guide == "deterministic_companion_guide"
     assert tok_g == 0
-    assert "MILO Companion Guide" in t_guide
+    assert "Daksh" in t_guide

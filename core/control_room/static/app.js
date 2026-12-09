@@ -55,7 +55,7 @@
   const state = {
     activeView: "chat",
     csrfToken: "",
-    sidebarCollapsed: false,
+    sidebarCollapsed: true,
     focusMode: false,
     allowAi: true,
     aiRequestInFlight: false,
@@ -781,7 +781,7 @@
       state.allowAi = aiChk.checked;
     });
     aiLabel.appendChild(aiChk);
-    aiLabel.appendChild(el("span", "", "Smart AI ($0.00)"));
+    aiLabel.appendChild(el("span", "", "Smart AI"));
     togglesRow.appendChild(aiLabel);
 
     const voiceLabel = el("label", "checkbox-label");
@@ -874,10 +874,10 @@
       banner.setAttribute("role", "status");
       banner.appendChild(el("span", "milo-thinking-orb"));
       const msgLabel = state.processingKind === "generating"
-        ? "Forging visual & deliverable bundle"
+        ? "Creating..."
         : state.processingKind === "working"
-        ? "Running Grand Line operator task"
-        : "MILO is channeling Conqueror's Haki";
+        ? "Working on it..."
+        : "Thinking...";
       banner.appendChild(el("span", "", msgLabel));
       const dots = el("span", "milo-thinking-dots");
       dots.appendChild(document.createElement("span"));
@@ -1454,12 +1454,60 @@
     const cons = econ.rolling_5h_consumption || {};
 
     const head = el("div", "surface-head");
-    head.appendChild(el("h1", "section-heading", "Advanced Settings & Engineering Diagnostics"));
+    head.appendChild(el("h1", "section-heading", "Settings & Diagnostics"));
     const refreshBtn = el("button", "btn btn-subtle btn-sm", "Refresh Diagnostics");
     refreshBtn.type = "button";
     refreshBtn.addEventListener("click", () => loadSystem(true));
     head.appendChild(refreshBtn);
     pane.appendChild(head);
+
+    // 0. Appearance, Theme, Reveal Mode & Companion Status (Moved here from top bar)
+    const appCard = el("div", "surface");
+    const appHead = el("div", "surface-head");
+    appHead.appendChild(el("h2", "surface-title", "Appearance, Theme & Status"));
+    const statusLabel = (state.overview?.presence?.label || "Ready").toUpperCase() === "IDLE" ? "Ready" : (state.overview?.presence?.label || "Ready");
+    appHead.appendChild(el("span", tagClassForState(health.state), statusLabel));
+    appCard.appendChild(appHead);
+
+    const themeRow = el("div", "row-gap");
+    for (const key of OP_THEME_KEYS) {
+      const b = el("button", `btn btn-sm ${state.activeOpTheme === key ? "btn-accent" : "btn-subtle"}`, OP_THEMES[key].label.replace("Theme: ", ""));
+      b.type = "button";
+      b.addEventListener("click", () => {
+        applyOnePieceTheme(key, state.reverseReveal);
+        renderSystem();
+      });
+      themeRow.appendChild(b);
+    }
+    appCard.appendChild(themeRow);
+
+    const fxRow = el("div", "row-gap");
+    fxRow.style.marginTop = "10px";
+    const revSetBtn = el("button", "btn btn-subtle btn-sm", state.reverseReveal ? "Reveal: Color → B&W (Light)" : "Reveal: B&W → Color (Dark)");
+    revSetBtn.type = "button";
+    revSetBtn.addEventListener("click", () => {
+      applyOnePieceTheme(state.activeOpTheme || "gear5_luffy", !state.reverseReveal);
+      renderSystem();
+    });
+    fxRow.appendChild(revSetBtn);
+
+    const fxSetBtn = el("button", "btn btn-subtle btn-sm", document.body.classList.contains("op-calm-mode") ? "FX: Calm Focus" : "FX: Liquid + Particles");
+    fxSetBtn.type = "button";
+    fxSetBtn.addEventListener("click", () => {
+      document.body.classList.toggle("op-calm-mode");
+      renderSystem();
+    });
+    fxRow.appendChild(fxSetBtn);
+
+    const detSetBtn = el("button", "btn btn-subtle btn-sm", document.body.classList.contains("show-turn-details") ? "Message Details: Shown" : "Message Details: Hidden");
+    detSetBtn.type = "button";
+    detSetBtn.addEventListener("click", () => {
+      document.body.classList.toggle("show-turn-details");
+      renderSystem();
+    });
+    fxRow.appendChild(detSetBtn);
+    appCard.appendChild(fxRow);
+    pane.appendChild(appCard);
 
     // 1. Voice & Privacy Settings (Cloud STT Opt-In + Local SAPI Status)
     const vCard = el("div", "surface");
@@ -1763,10 +1811,13 @@
   function toggleFocusMode() {
     state.focusMode = !state.focusMode;
     document.body.classList.toggle("focus-mode", state.focusMode);
-    document.getElementById("focus-badge").classList.toggle("hidden", !state.focusMode);
+    const fb = document.getElementById("focus-badge");
+    if (fb) fb.classList.toggle("hidden", !state.focusMode);
     const fBtn = document.getElementById("btn-focus-mode");
-    fBtn.classList.toggle("is-active", state.focusMode);
-    fBtn.textContent = state.focusMode ? "Exit Focus" : "Focus";
+    if (fBtn) {
+      fBtn.classList.toggle("is-active", state.focusMode);
+      fBtn.textContent = state.focusMode ? "Exit Focus" : "Focus";
+    }
   }
 
   /* DATA LOADERS */
@@ -2016,7 +2067,12 @@
         detailsBtn.classList.toggle("active", on);
       });
     }
-    document.getElementById("btn-focus-mode").addEventListener("click", toggleFocusMode);
+    const focusBtn = document.getElementById("btn-focus-mode");
+    if (focusBtn) focusBtn.addEventListener("click", toggleFocusMode);
+    const headerMenuBtn = document.getElementById("btn-header-menu");
+    if (headerMenuBtn) headerMenuBtn.addEventListener("click", toggleSidebar);
+    const quickSettingsBtn = document.getElementById("btn-quick-settings");
+    if (quickSettingsBtn) quickSettingsBtn.addEventListener("click", () => switchView("system"));
 
     document.addEventListener("pointerdown", (ev) => {
       const ripple = document.createElement("span");
@@ -2087,7 +2143,8 @@
         }
       });
     }, { passive: true });
-    document.getElementById("top-presence-pill").addEventListener("click", () => switchView("activity"));
+    const topPres = document.getElementById("top-presence-pill");
+    if (topPres) topPres.addEventListener("click", () => switchView("activity"));
     document.getElementById("drawer-close-btn").addEventListener("click", closeDrawer);
     document.getElementById("drawer-backdrop").addEventListener("click", (e) => {
       if (e.target.id === "drawer-backdrop") closeDrawer();
