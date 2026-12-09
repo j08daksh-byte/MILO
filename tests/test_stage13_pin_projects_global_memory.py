@@ -43,8 +43,16 @@ def test_chatgpt_minimal_composer_and_no_clutter() -> None:
     assert "focus-badge" not in html
     assert "btn-new-project" in html
     assert "chatgpt-composer" in js
+    assert "composer-plus-btn" in js
+    assert "autoGrowTextarea" in js
     assert "composer-send-circle" in js
+    assert 'btn.textContent = state.micListening ? "Listening..." : "Mic"' not in js
     assert "Smart AI ($0.00)" not in js
+    assert "Guide me" not in js and "Guide me" not in html
+    assert "Trading Desk" not in js and "Trading Desk" not in html
+    assert "Today's Log Pose" not in js and "Today's Log Pose" not in html
     assert "centered-chatgpt" in css
+    assert "max-width: 720px" in css
     assert "body.op-light-glass .surface" in css
     assert "body.op-light-glass .toggle-row" in css
+    assert "body.op-light-glass .composer-send-circle" in css

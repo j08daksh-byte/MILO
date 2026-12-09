@@ -61,6 +61,7 @@
     aiRequestInFlight: false,
     composerListening: false,
     composerDraft: "",
+    pendingAttachments: [],
     dictationReviewReady: false,
     autoSpeak: false,
     isSpeaking: false,
@@ -245,8 +246,13 @@
       btn.style.display = state.isSpeaking ? "inline-flex" : "none";
     });
     document.querySelectorAll(".voice-mic-btn").forEach((btn) => {
-      btn.classList.toggle("active", Boolean(state.micListening));
-      btn.textContent = state.micListening ? "Listening..." : "Mic";
+      const listening = Boolean(state.micListening);
+      btn.classList.toggle("active", listening);
+      btn.title = listening ? "Listening... click to stop" : "Voice input";
+      btn.setAttribute("aria-label", listening ? "Listening" : "Voice input");
+      if (!btn.querySelector("svg")) {
+        btn.innerHTML = "<svg viewBox='0 0 20 20' width='16' height='16' fill='none'><rect x='7.5' y='3' width='5' height='8.5' rx='2.5' stroke='currentColor' stroke-width='1.5'/><path d='M5 10.5a5 5 0 0 0 10 0M10 15.5V18' stroke='currentColor' stroke-width='1.5' stroke-linecap='round'/></svg>";
+      }
     });
   }
 
@@ -392,6 +398,7 @@
         if (combined) {
           ta.value = combined;
           state.composerDraft = combined;
+          ta.dispatchEvent(new Event("input", { bubbles: true }));
           ta.focus();
         }
       };
@@ -778,13 +785,90 @@
     return frag;
   }
 
+  function autoGrowTextarea(ta) {
+    if (!ta) return;
+    ta.style.height = "auto";
+    const nextH = Math.min(Math.max(ta.scrollHeight, 36), 168);
+    ta.style.height = `${nextH}px`;
+  }
+
   function buildComposerCard(placeholderText) {
     const surface = el("form", "composer-surface chatgpt-composer");
+
+    const attachBar = el("div", `composer-attachments${state.pendingAttachments.length ? "" : " hidden"}`);
+    function renderAttachBar() {
+      clearNode(attachBar);
+      if (!state.pendingAttachments.length) {
+        attachBar.classList.add("hidden");
+        return;
+      }
+      attachBar.classList.remove("hidden");
+      state.pendingAttachments.forEach((att, idx) => {
+        const chip = el("span", "composer-attach-chip");
+        chip.appendChild(el("span", "", att.name));
+        const rm = el("button", "composer-attach-remove", "×");
+        rm.type = "button";
+        rm.title = "Remove attachment";
+        rm.addEventListener("click", () => {
+          state.pendingAttachments.splice(idx, 1);
+          renderAttachBar();
+          syncSendReady();
+        });
+        chip.appendChild(rm);
+        attachBar.appendChild(chip);
+      });
+    }
+    surface.appendChild(attachBar);
+
+    const mainRow = el("div", "composer-main-row");
+
+    const fileInput = document.createElement("input");
+    fileInput.type = "file";
+    fileInput.multiple = true;
+    fileInput.className = "hidden";
+    surface.appendChild(fileInput);
+
+    const plusBtn = document.createElement("button");
+    plusBtn.type = "button";
+    plusBtn.className = "icon-btn composer-circle-btn composer-plus-btn";
+    plusBtn.title = "Attach file";
+    plusBtn.setAttribute("aria-label", "Attach file");
+    plusBtn.innerHTML = "<svg viewBox='0 0 20 20' width='16' height='16' fill='none'><path d='M10 4.2v11.6M4.2 10h11.6' stroke='currentColor' stroke-width='1.75' stroke-linecap='round'/></svg>";
+    plusBtn.addEventListener("click", () => fileInput.click());
+    mainRow.appendChild(plusBtn);
+
     const ta = document.createElement("textarea");
     ta.className = "composer-textarea";
-    ta.placeholder = placeholderText || "Ask anything...";
+    ta.placeholder = placeholderText || "Ask anything";
     ta.rows = 1;
     ta.value = state.composerDraft || "";
+
+    const sendBtn = document.createElement("button");
+    function syncSendReady() {
+      const hasContent = Boolean(ta.value.trim() || state.pendingAttachments.length);
+      sendBtn.classList.toggle("is-ready", hasContent && !state.aiRequestInFlight);
+    }
+
+    fileInput.addEventListener("change", async () => {
+      const files = Array.from(fileInput.files || []).slice(0, 3);
+      for (const f of files) {
+        if (state.pendingAttachments.length >= 3) break;
+        let excerpt = "";
+        try {
+          if (!f.type || f.type.startsWith("text/") || /\.(txt|md|py|js|ts|json|csv|yaml|yml|log|html|css)$/i.test(f.name)) {
+            const txt = await f.text();
+            excerpt = txt.slice(0, 3200);
+          }
+        } catch {
+          excerpt = "";
+        }
+        state.pendingAttachments.push({ name: f.name, size: f.size, excerpt });
+      }
+      fileInput.value = "";
+      renderAttachBar();
+      syncSendReady();
+      ta.focus();
+    });
 
     ta.addEventListener("pointerdown", () => {
       stopSpeaking(true);
@@ -805,6 +889,8 @@
     ta.addEventListener("input", () => {
       state.composerDraft = ta.value;
       state.composerListening = true;
+      autoGrowTextarea(ta);
+      syncSendReady();
       syncLivePresenceMarks();
     });
     ta.addEventListener("keydown", (e) => {
@@ -813,14 +899,7 @@
         surface.requestSubmit();
       }
     });
-    surface.appendChild(ta);
-
-    const hint = el(
-      "div",
-      `composer-hint${state.dictationReviewReady ? "" : " hidden"}`,
-      "Dictated text ready — press Enter to send."
-    );
-    surface.appendChild(hint);
+    mainRow.appendChild(ta);
 
     const sendRow = el("div", "composer-actions-inline");
     const stopVoiceBtn = el("button", "btn btn-subtle btn-xs voice-stop-btn", "Stop");
@@ -834,28 +913,52 @@
     micBtn.className = `icon-btn composer-circle-btn voice-mic-btn${state.micListening ? " active" : ""}`;
     micBtn.title = "Voice input";
     micBtn.setAttribute("aria-label", "Voice input");
-    micBtn.innerHTML = "<svg viewBox='0 0 20 20' width='15' height='15' fill='none'><rect x='7.5' y='3' width='5' height='8.5' rx='2.5' stroke='currentColor' stroke-width='1.5'/><path d='M5 10.5a5 5 0 0 0 10 0M10 15.5V18' stroke='currentColor' stroke-width='1.5' stroke-linecap='round'/></svg>";
+    micBtn.innerHTML = "<svg viewBox='0 0 20 20' width='16' height='16' fill='none'><rect x='7.5' y='3' width='5' height='8.5' rx='2.5' stroke='currentColor' stroke-width='1.5'/><path d='M5 10.5a5 5 0 0 0 10 0M10 15.5V18' stroke='currentColor' stroke-width='1.5' stroke-linecap='round'/></svg>";
     micBtn.addEventListener("click", () => startMicInput(ta));
     sendRow.appendChild(micBtn);
 
-    const sendBtn = document.createElement("button");
     sendBtn.type = "submit";
     sendBtn.className = "composer-send-circle";
     sendBtn.disabled = state.aiRequestInFlight;
     sendBtn.title = "Send";
     sendBtn.setAttribute("aria-label", "Send");
     sendBtn.innerHTML = state.aiRequestInFlight
-      ? "<svg viewBox='0 0 20 20' width='15' height='15' fill='none'><circle cx='10' cy='10' r='5' stroke='currentColor' stroke-width='1.8' stroke-dasharray='18 10'/></svg>"
-      : "<svg viewBox='0 0 20 20' width='15' height='15' fill='none'><path d='M10 15V5M10 5l-4.2 4.2M10 5l4.2 4.2' stroke='currentColor' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'/></svg>";
+      ? "<svg viewBox='0 0 20 20' width='16' height='16' fill='none'><circle cx='10' cy='10' r='5' stroke='currentColor' stroke-width='1.8' stroke-dasharray='18 10'/></svg>"
+      : "<svg viewBox='0 0 20 20' width='16' height='16' fill='none'><path d='M10 15V5M10 5l-4.2 4.2M10 5l4.2 4.2' stroke='currentColor' stroke-width='1.9' stroke-linecap='round' stroke-linejoin='round'/></svg>";
     sendRow.appendChild(sendBtn);
-    surface.appendChild(sendRow);
+    mainRow.appendChild(sendRow);
+    surface.appendChild(mainRow);
+
+    const hint = el(
+      "div",
+      `composer-hint${state.dictationReviewReady ? "" : " hidden"}`,
+      "Dictated text ready — press Enter to send."
+    );
+    surface.appendChild(hint);
+
+    renderAttachBar();
+    requestAnimationFrame(() => {
+      autoGrowTextarea(ta);
+      syncSendReady();
+    });
 
     surface.addEventListener("submit", async (e) => {
       e.preventDefault();
-      const val = ta.value.trim();
+      let val = ta.value.trim();
+      if (!val && state.pendingAttachments.length) {
+        val = `Please inspect attached file(s): ${state.pendingAttachments.map((a) => a.name).join(", ")}`;
+      }
       if (!val) return;
+      if (state.pendingAttachments.length) {
+        const blocks = state.pendingAttachments.map((a) =>
+          a.excerpt ? `[Attached file: ${a.name}]\n${a.excerpt}` : `[Attached file: ${a.name} (${a.size} bytes)]`
+        );
+        val = `${val}\n\n${blocks.join("\n\n")}`;
+      }
       ta.value = "";
+      ta.style.height = "auto";
       state.composerDraft = "";
+      state.pendingAttachments = [];
       state.dictationReviewReady = false;
       state.composerListening = false;
       await sendChatMessage(val, false);
@@ -878,7 +981,7 @@
     if (!msgs.length) {
       const welcome = el("div", "chat-welcome minimal-hero centered-chatgpt");
       welcome.appendChild(el("h1", "hero-greeting", greetingForHour()));
-      welcome.appendChild(buildComposerCard("Ask anything..."));
+      welcome.appendChild(buildComposerCard("Ask anything"));
       pane.appendChild(welcome);
       return;
     }

@@ -2672,6 +2672,33 @@ body.op-light-glass .starter-chip {
   border-color: rgba(15, 23, 42, 0.18);
 }
 
+body.op-light-glass .chatgpt-composer {
+  background: rgba(255, 255, 255, 0.94);
+  border-color: rgba(15, 23, 42, 0.14);
+  box-shadow: 0 22px 54px rgba(0, 0, 0, 0.28);
+}
+
+body.op-light-glass .composer-circle-btn {
+  color: #334155;
+  background: transparent;
+}
+
+body.op-light-glass .composer-circle-btn:hover {
+  background: rgba(15, 23, 42, 0.08);
+  color: #0f172a;
+}
+
+body.op-light-glass .composer-send-circle {
+  background: #0f172a;
+  color: #ffffff;
+}
+
+body.op-light-glass .composer-attach-chip {
+  background: rgba(15, 23, 42, 0.07);
+  color: #0f172a;
+  border-color: rgba(15, 23, 42, 0.14);
+}
+
 /* Minimal spacious hero positioning */
 .chat-welcome.minimal-hero {
   justify-content: flex-end;
@@ -2852,20 +2879,71 @@ body.op-calm-mode .op-water-flow {
 
 /* === Stage 13 ChatGPT Clean Composer, Pinning & Projects === */
 .chatgpt-composer {
+  width: 100%;
+  max-width: 720px;
+  margin: 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 11px 14px;
+  border-radius: 28px;
+  background: rgba(20, 25, 34, 0.84);
+  backdrop-filter: blur(22px);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  box-shadow: 0 24px 60px rgba(0, 0, 0, 0.52);
+}
+
+.composer-main-row {
   display: flex;
   flex-direction: row;
-  align-items: center;
+  align-items: flex-end;
   gap: 10px;
-  padding: 10px 14px;
-  border-radius: 26px;
+  width: 100%;
+}
+
+.composer-attachments {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 2px 6px 0;
+}
+
+.composer-attach-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 10px;
+  border-radius: 999px;
+  font-size: 12px;
+  background: rgba(255, 255, 255, 0.08);
+  color: #e2e8f0;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+}
+
+.composer-attach-remove {
+  background: transparent;
+  border: none;
+  color: inherit;
+  cursor: pointer;
+  padding: 0 2px;
+  font-size: 14px;
+  line-height: 1;
+  opacity: 0.72;
+}
+
+.composer-attach-remove:hover {
+  opacity: 1;
 }
 
 .chatgpt-composer .composer-textarea {
   flex: 1 1 auto;
-  min-height: 28px;
-  max-height: 140px;
-  padding: 6px 4px;
+  min-height: 36px;
+  max-height: 168px;
+  padding: 6px 2px;
+  font-size: 15.5px;
+  line-height: 24px;
   resize: none;
+  overflow-y: auto;
 }
 
 .composer-actions-inline {
@@ -2877,20 +2955,43 @@ body.op-calm-mode .op-water-flow {
 
 .composer-circle-btn,
 .composer-send-circle {
-  width: 34px;
-  height: 34px;
+  width: 36px;
+  height: 36px;
   border-radius: 999px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
   border: none;
   cursor: pointer;
+  flex-shrink: 0;
+}
+
+.composer-circle-btn {
+  color: #cbd5e1;
+  background: transparent;
+  transition: background 140ms ease, color 140ms ease;
+}
+
+.composer-circle-btn:hover {
+  background: rgba(255, 255, 255, 0.10);
+  color: #ffffff;
+}
+
+.voice-mic-btn.active {
+  background: rgba(239, 68, 68, 0.18);
+  color: #f87171;
+  box-shadow: 0 0 0 2px rgba(248, 113, 113, 0.35);
 }
 
 .composer-send-circle {
-  background: var(--text-primary);
+  background: #ffffff;
   color: #0b1116;
+  opacity: 0.38;
   transition: transform 140ms ease, opacity 140ms ease;
+}
+
+.composer-send-circle.is-ready {
+  opacity: 1;
 }
 
 .composer-send-circle:hover {
@@ -2898,9 +2999,20 @@ body.op-calm-mode .op-water-flow {
 }
 
 .chat-welcome.minimal-hero.centered-chatgpt {
+  width: 100%;
+  max-width: 720px;
+  margin: auto;
   justify-content: center;
-  padding-bottom: 12vh;
-  gap: 20px;
+  padding-bottom: 10vh;
+  gap: 22px;
+}
+
+.chat-welcome.minimal-hero.centered-chatgpt .hero-greeting {
+  font-size: 34px;
+  font-weight: 600;
+  letter-spacing: -0.025em;
+  color: #ffffff;
+  text-shadow: 0 2px 16px rgba(0, 0, 0, 0.96), 0 6px 30px rgba(0, 0, 0, 0.92), 0 0 2px rgba(0, 0, 0, 0.98);
 }
 
 .sidebar-section-head {
