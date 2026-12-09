@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import json
 import secrets
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -511,16 +512,20 @@ def create_app(
 
     @app.post("/api/chat/stream")
     def api_chat_stream(body: ChatMessageBody):
+        from fastapi.encoders import jsonable_encoder
         from fastapi.responses import StreamingResponse
 
-        def _event_gen():
-            res = service.chat_service.handle_user_message(
+        res = jsonable_encoder(
+            service.chat_service.handle_user_message(
                 body.text,
                 confirm_goal_submit=body.confirm_goal_submit,
                 allow_ai=body.allow_ai,
                 thread_id=body.thread_id,
                 lane=body.lane,
             )
+        )
+
+        def _event_gen():
             content = str((res.get("assistant_message") or {}).get("content") or "")
             words = content.split(" ")
             for idx in range(0, len(words), 6):

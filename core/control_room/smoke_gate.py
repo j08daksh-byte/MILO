@@ -48,20 +48,19 @@ def run_control_room_ui_smoke_gate(
 
     with sync_playwright() as p:
         try:
-            browser = p.chromium.launch(channel=channel, headless=True, args=["--no-first-run"])
+            browser = p.chromium.launch(channel="msedge", headless=True, timeout=8000, args=["--no-first-run"])
         except Exception:
-            browser = p.chromium.launch(channel="msedge", headless=True, args=["--no-first-run"])
+            browser = p.chromium.launch(channel=channel, headless=True, timeout=8000, args=["--no-first-run"])
         try:
             context = browser.new_context(viewport={"width": 1280, "height": 800})
-            if token:
-                context.add_init_script(f"localStorage.setItem('milo_cr_token', {token!r});")
             page = context.new_page()
             page.on("pageerror", lambda err: page_errors.append(str(err)))
             page.on("console", lambda msg: console_errors.append(msg.text) if msg.type == "error" else None)
 
-            url = f"{base_url.rstrip('/')}/?token={token}" if token else base_url
-            page.goto(url, wait_until="networkidle", timeout=15000)
+            url = f"{base_url.rstrip('/')}/?bootstrap={token}" if token else base_url
+            page.goto(url, wait_until="domcontentloaded", timeout=12000)
             page.wait_for_selector("#view-chat", timeout=8000)
+            page.wait_for_selector("textarea.composer-textarea", timeout=8000)
 
             probe_reply_seen = False
             if send_probe_message:
