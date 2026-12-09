@@ -162,3 +162,119 @@ class ModelRouter:
 
         return TaskComplexity.SIMPLE
 
+    def select_task_based_provider_plan(
+        self,
+        *,
+        task_type: str,
+        complexity: TaskComplexity = TaskComplexity.SIMPLE,
+        eligible_providers: Optional[Dict[str, Dict[str, Any]]] = None,
+        cooldown_until_by_provider: Optional[Dict[str, float]] = None,
+        now_ts: Optional[float] = None,
+        high_priority: bool = False,
+        sensitive_code: bool = False,
+    ) -> Dict[str, Any]:
+        """
+        Task-based free-first provider routing with automatic fallback shifting & refill auto-resume:
+        - Deterministic tasks spend 0 AI tokens.
+        - Routine/research tasks prefer Groq ZDR / low-effort Gemini / free APIs to preserve high-tier coding quota.
+        - High-priority coding/architecture tasks route to Antigravity Medium/High -> Codex -> Groq fallback.
+        - When all eligible providers hit 429 cooldown, schedules earliest refill auto-resume timestamp.
+        """
+        import time as _time
+        from datetime import datetime, timezone
+
+        now_val = float(_time.time() if now_ts is None else now_ts)
+        low_task = str(task_type or "").strip().lower()
+
+        if low_task in ("deterministic", "reminders", "schedule", "file_ops", "local_automation"):
+            return {
+                "status": "DETERMINISTIC_ZERO_TOKEN",
+                "provider": None,
+                "model": None,
+                "estimated_tokens": 0,
+                "cost_usd": 0.0,
+                "auto_shifted": False,
+                "auto_resume_scheduled": False,
+            }
+
+        # Task-based provider & model preference ladders (strictly $0.00 free-tier providers)
+        if high_priority or complexity == TaskComplexity.COMPLEX:
+            ladder = [
+                ("antigravity", "gemini-4-hydrogen-high" if high_priority else "gemini-4-hydrogen-medium"),
+                ("codex", "gpt-6-luna"),
+                ("groq", "openai/gpt-oss-120b"),
+            ]
+        elif complexity == TaskComplexity.MODERATE or low_task in ("coding", "website_build", "debugging"):
+            ladder = [
+                ("antigravity", "gemini-4-hydrogen-medium"),
+                ("codex", "gpt-6-luna"),
+                ("groq", "qwen/qwen3.8-27b"),
+                ("openrouter", "meta-llama/llama-3.3-70b-instruct:free"),
+            ]
+        else:
+            # Routine chat / research / cold-email drafting saves Antigravity high-tier coding quota
+            ladder = [
+                ("groq", "openai/gpt-oss-120b"),
+                ("antigravity", "gemini-4-hydrogen-low"),
+                ("codex", "gpt-6-luna"),
+                ("gemini_api", "gemini-2.5-flash"),
+                ("openrouter", "meta-llama/llama-3.3-70b-instruct:free"),
+                ("ollama", "llama3.2:3b"),
+            ]
+
+        prov_map = eligible_providers or {}
+        cooldowns = cooldown_until_by_provider or {}
+        cooldown_resets: List[float] = []
+        skipped: List[Dict[str, str]] = []
+
+        for idx, (prov, mod) in enumerate(ladder):
+            p_info = prov_map.get(prov)
+            if eligible_providers is not None:
+                if not isinstance(p_info, dict) or not p_info.get("eligible"):
+                    skipped.append({"provider": prov, "reason": "not_eligible"})
+                    continue
+                if sensitive_code and p_info.get("may_train_on_free_tier"):
+                    skipped.append({"provider": prov, "reason": "blocked_sensitive_free_tier_training"})
+                    continue
+
+            reset_at = cooldowns.get(prov)
+            if reset_at is not None and float(reset_at) > now_val:
+                cooldown_resets.append(float(reset_at))
+                skipped.append({"provider": prov, "reason": "cooldown_429"})
+                continue
+
+            return {
+                "status": "PROVIDER_SELECTED",
+                "provider": prov,
+                "model": mod,
+                "cost_usd": 0.0,
+                "auto_shifted": idx > 0 or len(skipped) > 0,
+                "skipped_providers": skipped,
+                "auto_resume_scheduled": False,
+            }
+
+        if cooldown_resets:
+            earliest = min(cooldown_resets)
+            resume_iso = datetime.fromtimestamp(earliest, tz=timezone.utc).isoformat()
+            return {
+                "status": "COOLDOWN_AUTO_RESUME_SCHEDULED",
+                "provider": None,
+                "model": None,
+                "cost_usd": 0.0,
+                "auto_shifted": False,
+                "skipped_providers": skipped,
+                "auto_resume_scheduled": True,
+                "resume_at_epoch": earliest,
+                "resume_at_iso": resume_iso,
+            }
+
+        return {
+            "status": "NO_ELIGIBLE_FREE_PROVIDER",
+            "provider": None,
+            "model": None,
+            "cost_usd": 0.0,
+            "auto_shifted": False,
+            "skipped_providers": skipped,
+            "auto_resume_scheduled": False,
+        }
+

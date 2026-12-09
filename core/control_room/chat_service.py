@@ -580,6 +580,55 @@ class MiloChatService:
                 {"supported": False},
             )
 
+        # 1b. Jarvis Brain: Lock Founder Final Rule OR Apply Locked Rule OR Debate & Improvise
+        m_lock_rule = re.match(
+            r"^(?:final\s+rule|lock\s+rule|no\s+debate|ye\s+final(?:\s+rule)?\s+hai)[:\s-]+(.+)$",
+            cleaned,
+            re.IGNORECASE,
+        )
+        if m_lock_rule:
+            from ..context.decisions import DecisionLogger
+
+            rule_body = sanitize_text(" ".join(m_lock_rule.group(1).strip().split()))[:400]
+            if rule_body:
+                dl = DecisionLogger(decisions_dir=str(self.ws / "data" / "decisions"))
+                rec = dl.lock_founder_rule(topic=rule_body[:60], rule_text=rule_body)
+                return (
+                    f"Locked as your permanent rule, Daksh (`{rec.decision_id}`): **{rec.decision}**\n"
+                    "No more debate on this — I will follow it automatically from now on.",
+                    "deterministic_locked_rule_saved",
+                    0,
+                    {"decision_id": rec.decision_id, "locked_rule": rec.decision},
+                )
+
+        try:
+            from ..context.decisions import DecisionLogger
+            locked = DecisionLogger(decisions_dir=str(self.ws / "data" / "decisions")).find_locked_rule(cleaned)
+        except Exception:
+            locked = None
+
+        is_debate_ask = bool(
+            re.match(r"^(?:debate|improvise|critique)\s*[:\s]+", lower)
+            or re.search(r"\b(?:should\s+we|what\s+do\s+you\s+think|kya\s+lagta\s+hai|better\s+way|kya\s+sahi\s+rahega)\b", lower)
+        )
+        if locked is not None and not lower.startswith(("remind", "add task", "show", "list")):
+            return (
+                f"Following your locked rule (`{locked.decision_id}`), zero debate: **{locked.decision}**",
+                "deterministic_locked_rule_applied",
+                0,
+                {"decision_id": locked.decision_id, "locked_rule": locked.decision},
+            )
+        if is_debate_ask and not allow_ai:
+            return (
+                f"**Challenge & Improvisation** for *\"{sanitize_text(cleaned)[:100]}\"*:\n"
+                "- **Risk check:** Don't add heavy extra loops or paid tools when existing MILO modules already cover 80% deterministically.\n"
+                "- **Improvised approach:** Route routine/file/schedule steps at `$0.00` deterministic speed, and save AI quota only for high-value reasoning & outreach.\n"
+                "- **Lock it:** If you agree or want another direction, reply `final rule: <your choice>` and I'll lock it permanently.",
+                "deterministic_jarvis_debate",
+                0,
+                {"debate_mode": True, "awaiting_founder_rule": True},
+            )
+
         # Read-only executive review, before broad venture/goal routing.
         if re.fullmatch(
             r"(?:(?:show|give)(?:\s+me)?(?:\s+(?:my|the))?\s+(?:business|executive|ceo)\s+"

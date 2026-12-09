@@ -161,6 +161,44 @@ class DecisionLogger:
         scored.sort(key=lambda pair: (pair[0], pair[1].timestamp), reverse=True)
         return [rec for _, rec in scored[: max(1, limit)]]
 
+    def lock_founder_rule(
+        self,
+        topic: str,
+        rule_text: str,
+        *,
+        rationale: str = "Founder final ruling (no further debate)",
+    ) -> DecisionRecord:
+        """Persist an authoritative, locked founder decision that overrides future debate."""
+        return self.log_decision(
+            title=f"Locked Rule: {topic[:90]}",
+            decision=rule_text.strip(),
+            rationale=rationale,
+            category=DecisionCategory.ARCHITECTURE,
+            proposer="Founder Daksh",
+            context="LOCKED_FOUNDER_RULE",
+            founder_approved=True,
+        )
+
+    def find_locked_rule(self, query: str) -> Optional[DecisionRecord]:
+        """Return the highest-matching locked founder rule for a query, if any."""
+        import re as _re
+
+        tokens = {t.lower() for t in _re.findall(r"[A-Za-z0-9_]{3,}", query or "")}
+        if not tokens:
+            return None
+        best_score = 0
+        best_rec: Optional[DecisionRecord] = None
+        for summary in reversed(self.list_decisions()):
+            rec = self.get_decision(str(summary.get("decision_id") or ""))
+            if rec is None or not rec.founder_approved or "LOCKED_FOUNDER_RULE" not in (rec.context or ""):
+                continue
+            hay = f"{rec.title} {rec.decision}".lower()
+            overlap = sum(1 for tok in tokens if tok in hay)
+            if overlap >= 2 and overlap > best_score:
+                best_score = overlap
+                best_rec = rec
+        return best_rec
+
     def _read_index(self) -> Dict[str, Any]:
         try:
             with open(self.index_path, "r", encoding="utf-8") as f:
