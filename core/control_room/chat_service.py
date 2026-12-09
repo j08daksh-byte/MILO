@@ -738,6 +738,148 @@ class MiloChatService:
                 draft,
             )
 
+        # 1e. Stage 4 Self-Building, Attention Beep, Creator Shorts & Multi-Agent Orchestration
+        if re.fullmatch(r"(?:enable\s+attention\s+beep|beep\s+on|turn\s+on\s+beep)[.?!]*", lower):
+            from ..self_dev.audio_notifier import set_sound_enabled
+            res = set_sound_enabled(True, workspace_root=self.ws)
+            return (
+                "Attention **3-beep alerts are now ON**. MILO will beep whenever a staged feature, proposal, or approval needs you.",
+                "deterministic_beep_config",
+                0,
+                res,
+            )
+
+        if re.fullmatch(r"(?:disable\s+attention\s+beep|beep\s+off|turn\s+off\s+beep)[.?!]*", lower):
+            from ..self_dev.audio_notifier import set_sound_enabled
+            res = set_sound_enabled(False, workspace_root=self.ws)
+            return ("Attention **3-beep alerts are now OFF**.", "deterministic_beep_config", 0, res)
+
+        if re.fullmatch(r"(?:test\s+(?:3\s+)?beep)[.?!]*", lower):
+            from ..self_dev.audio_notifier import test_sound
+            res = test_sound(workspace_root=self.ws)
+            return (
+                f"Audio test: **{res['status']}** (`sound_enabled={res['sound_enabled']}`, beeps={res['beeps_played']}).",
+                "deterministic_beep_test",
+                0,
+                res,
+            )
+
+        m_feat = re.match(
+            r"^(?:build\s+feature|feature\s+request|naya\s+feature\s+banao|milo\s+build)\s*[:\-]?\s+(.+)$",
+            cleaned,
+            re.IGNORECASE,
+        )
+        if m_feat:
+            from ..self_dev.feature_builder import FeatureBuilderEngine
+            desc = m_feat.group(1).strip()
+            res = FeatureBuilderEngine(self.ws).request_feature(description=desc, requested_by="founder")
+            return (
+                f"Staged new feature **`{res['feature_id']}`** — **{res['title']}**\n"
+                f"- **Scaffold:** `{res['scaffold']['module_path']}`\n"
+                f"- **Test Stub:** `{res['scaffold']['test_path']}`\n"
+                f"- **Attention Beep:** `{'Triggered' if res.get('beep_triggered') else 'Muted (say: beep on)'}`\n"
+                f"Reply `approve feature {res['feature_id']}` when ready to promote.",
+                "deterministic_feature_staged",
+                0,
+                res,
+            )
+
+        m_feat_approve = re.match(r"^approve\s+feature\s+(feat_[a-z0-9]+)[.?!]*$", lower)
+        if m_feat_approve:
+            from ..self_dev.feature_builder import FeatureBuilderEngine
+            fid = m_feat_approve.group(1)
+            try:
+                res = FeatureBuilderEngine(self.ws).approve_feature(fid)
+                return (
+                    f"Approved feature **`{res['feature_id']}`** (**{res['title']}**) — status `{res['status']}`.",
+                    "deterministic_feature_approved",
+                    0,
+                    res,
+                )
+            except KeyError:
+                return (f"Feature `{fid}` was not found.", "deterministic_feature_missing", 0, {"feature_id": fid})
+
+        if re.fullmatch(r"(?:feature\s+backlog|list\s+features|kya\s+build\s+karna\s+hai)[.?!]*", lower):
+            from ..self_dev.feature_builder import FeatureBuilderEngine
+            st = FeatureBuilderEngine(self.ws).list_features()
+            lines = [f"- `{f['feature_id']}` [{f['source']}] **{f['title']}** (`{f['status']}`)" for f in st["features"][-8:]]
+            body = "\n".join(lines) if lines else "- No staged features yet. Say `build feature: <idea>` anytime."
+            return (
+                f"**MILO Feature Builder Backlog** (Pending: {st['pending_count']}, Approved: {st['approved_count']}):\n{body}",
+                "deterministic_feature_backlog",
+                0,
+                st,
+            )
+
+        m_short = re.match(
+            r"^(?:create\s+short\s+(?:about|on)|make\s+(?:youtube\s+)?short|make\s+reel)\s*[:\-]?\s+(.+)$",
+            cleaned,
+            re.IGNORECASE,
+        )
+        if m_short:
+            from ..business.creator_pipeline import CreatorContentPipeline
+            topic = m_short.group(1).strip()
+            plat = "instagram_reels" if "reel" in lower[:18] else "youtube_shorts"
+            pkg = CreatorContentPipeline(self.ws).create_short_package(topic=topic, platform=plat)
+            script_preview = "\n".join(pkg["script"])
+            return (
+                f"Created {plat} package **`{pkg['package_id']}`** for **{pkg['topic']}** (`$0.00`):\n"
+                f"```\n{script_preview}\n```\n"
+                f"Subtitles saved to `{pkg['srt_path']}` (awaiting your review before publishing).",
+                "deterministic_creator_short",
+                0,
+                pkg,
+            )
+
+        if re.fullmatch(r"(?:creator\s+status|shorts\s+status)[.?!]*", lower):
+            from ..business.creator_pipeline import CreatorContentPipeline
+            st = CreatorContentPipeline(self.ws).get_status()
+            return (
+                f"**Creator Studio Status:** {st['total_packages']} package(s) total "
+                f"({st['ready_for_review']} awaiting review, {st['approved_or_published']} approved/published).",
+                "deterministic_creator_status",
+                0,
+                st,
+            )
+
+        m_spawn = re.match(
+            r"^spawn\s+agent\s+([a-zA-Z0-9_-]+)\s*[:\-]\s*(.+)$",
+            cleaned,
+            re.IGNORECASE,
+        )
+        if m_spawn:
+            from ..business.creator_pipeline import AgentOrchestrator
+            ag = AgentOrchestrator(self.ws).spawn_agent(name=m_spawn.group(1), role=m_spawn.group(2))
+            return (
+                f"Spawned agent **`{ag['name']}`** (`{ag['agent_id']}`) — Role: **{ag['role']}** (`{ag['model_tier']}`).",
+                "deterministic_agent_spawned",
+                0,
+                ag,
+            )
+
+        m_trig = re.match(r"^trigger\s+agent\s+([a-zA-Z0-9_-]+)(?:\s*[:\-]\s*(.+))?$", cleaned, re.IGNORECASE)
+        if m_trig:
+            from ..business.creator_pipeline import AgentOrchestrator
+            name = m_trig.group(1)
+            note = (m_trig.group(2) or "chat_trigger").strip()
+            try:
+                ag = AgentOrchestrator(self.ws).trigger_agent(name, task_note=note)
+                return (
+                    f"Triggered agent **`{ag['name']}`** (total runs: {ag['run_count']}, note: `{ag['last_task_note']}`).",
+                    "deterministic_agent_triggered",
+                    0,
+                    ag,
+                )
+            except KeyError:
+                return (f"Agent `{name}` not found. Say `spawn agent {name}: <role>` first.", "deterministic_agent_missing", 0, {"name": name})
+
+        if re.fullmatch(r"(?:list\s+agents|show\s+agents|agents\s+status)[.?!]*", lower):
+            from ..business.creator_pipeline import AgentOrchestrator
+            st = AgentOrchestrator(self.ws).list_agents()
+            lines = [f"- `{a['name']}` — **{a['role']}** (runs: {a['run_count']}, `{a['status']}`)" for a in st["agents"]]
+            body = "\n".join(lines) if lines else "- No custom agents spawned yet. Say `spawn agent <name>: <role>`."
+            return (f"**Active MILO Agents ({st['active']}):**\n{body}", "deterministic_agents_list", 0, st)
+
         # Read-only executive review, before broad venture/goal routing.
         if re.fullmatch(
             r"(?:(?:show|give)(?:\s+me)?(?:\s+(?:my|the))?\s+(?:business|executive|ceo)\s+"
