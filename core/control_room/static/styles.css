@@ -2635,3 +2635,23 @@ body.milo-state-working .milo-thinking-banner {
 .poster-kicker {
   color: var(--op-accent);
 }
+
+.welcome-title,
+.welcome-subtitle {
+  text-shadow: 0 2px 16px rgba(0, 0, 0, 0.92), 0 1px 4px rgba(0, 0, 0, 0.85);
+}
+
+.welcome-subtitle {
+  color: #e2e8f0;
+  background: rgba(8, 12, 18, 0.56);
+  backdrop-filter: blur(8px);
+  padding: 6px 14px;
+  border-radius: 999px;
+}
+
+.starter-chip {
+  background: rgba(10, 14, 21, 0.80);
+  backdrop-filter: blur(10px);
+  color: #e2e8f0;
+  border-color: rgba(255, 255, 255, 0.16);
+}
