@@ -801,10 +801,11 @@
 
       const starters = el("div", "starter-chips");
       for (const [label, promptText] of [
+        ["Guide me — what's next?", "guide me"],
         ["What's my schedule today?", "Aaj mera kya schedule hai?"],
-        ["Pending tasks & reminders", "Mere pending tasks batao"],
-        ["Remind tomorrow 9am", "Remind me tomorrow at 9am to review priorities"],
-        ["Business summary", "Show my business snapshot"],
+        ["Business & Outreach", "outreach status"],
+        ["Feature Builder Backlog", "feature backlog"],
+        ["Model Account Pool", "account pool status"],
       ]) {
         const b = el("button", "starter-chip", label);
         b.type = "button";

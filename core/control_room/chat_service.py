@@ -880,6 +880,93 @@ class MiloChatService:
             body = "\n".join(lines) if lines else "- No custom agents spawned yet. Say `spawn agent <name>: <role>`."
             return (f"**Active MILO Agents ({st['active']}):**\n{body}", "deterministic_agents_list", 0, st)
 
+        # 1f. Stage 5 Multi-Account / Multi-Email Quota Pool & Proactive Companion Guide
+        m_acc_add = re.match(
+            r"^add\s+model\s+account\s+([a-zA-Z0-9_-]+)\s*[:\-]\s*(.+)$",
+            cleaned,
+            re.IGNORECASE,
+        )
+        if m_acc_add:
+            from ..economy.account_pool import AccountPoolRotator
+            acc = AccountPoolRotator(self.ws).register_account(
+                provider=m_acc_add.group(1),
+                email_or_label=m_acc_add.group(2),
+            )
+            return (
+                f"Registered account **`{acc['email_or_label']}`** for provider `{acc['provider']}` "
+                f"(status: `{acc['status']}`). MILO will auto-rotate to it on 429 quota limits.",
+                "deterministic_account_registered",
+                0,
+                acc,
+            )
+
+        m_acc_rot = re.match(
+            r"^rotate\s+account\s+([a-zA-Z0-9_-]+)\s*[:\-]\s*(.+)$",
+            cleaned,
+            re.IGNORECASE,
+        )
+        if m_acc_rot:
+            from ..economy.account_pool import AccountPoolRotator
+            res = AccountPoolRotator(self.ws).mark_exhausted_and_rotate(
+                provider=m_acc_rot.group(1),
+                email_or_label=m_acc_rot.group(2),
+            )
+            if res["status"] == "ROTATED_TO_NEXT_ACCOUNT":
+                nxt = res["next_account"]["email_or_label"]
+                msg = f"Rotated `{res['provider']}` from `{res['previous_account']}` → **`{nxt}`**."
+            else:
+                msg = (
+                    f"All `{res['provider']}` accounts are in cooldown (next refill in ~{res.get('next_refill_in_sec', 0)}s). "
+                    "Add another account with `add model account <provider>: <email>` or switch provider."
+                )
+            return msg, "deterministic_account_rotated", 0, res
+
+        if re.fullmatch(r"(?:account\s+pool\s*(?:status)?|model\s+accounts|quota\s+accounts)[.?!]*", lower):
+            from ..economy.account_pool import AccountPoolRotator
+            st = AccountPoolRotator(self.ws).get_status()
+            lines = [
+                f"- `{a['provider']}` / **{a['email_or_label']}** — `{a['status']}` (rotations: {a['rotations_count']})"
+                for a in st["accounts"]
+            ]
+            body = "\n".join(lines) if lines else "- No secondary accounts registered yet. Say `add model account gemini_cli: backup@gmail.com`."
+            return (
+                f"**Model Account Pool** (Active: {st['active_accounts']}, Cooldown: {st['cooldown_accounts']}):\n{body}",
+                "deterministic_account_pool_status",
+                0,
+                st,
+            )
+
+        if re.fullmatch(
+            r"(?:guide\s+me|what\s+can\s+you\s+do|help|kya\s+kar\s+sakte\s+ho|next\s+step\s*(?:kya\s+hai)?|milo\s+guide)[.?!]*",
+            lower,
+        ):
+            from ..business.creator_pipeline import AgentOrchestrator, CreatorContentPipeline
+            from ..business.marketing_engine import ClientOutreachEngine
+            from ..economy.account_pool import AccountPoolRotator
+            from ..self_dev.feature_builder import FeatureBuilderEngine
+
+            feats = FeatureBuilderEngine(self.ws).list_features()
+            outreach = ClientOutreachEngine(self.ws).get_status()
+            creator = CreatorContentPipeline(self.ws).get_status()
+            agents = AgentOrchestrator(self.ws).list_agents()
+            pool = AccountPoolRotator(self.ws).get_status()
+            reply = (
+                "**MILO Companion Guide — Live Workspace Snapshot ($0.00):**\n"
+                f"- **Self-Building Features:** {feats['pending_count']} pending approval, {feats['approved_count']} approved (`build feature: <idea>` / `feature backlog`)\n"
+                f"- **Client Outreach:** {outreach['leads_count']} leads, {outreach['pending_drafts_count']} drafts awaiting sign-off (`draft cold email for Name (email): pitch`)\n"
+                f"- **Creator Studio:** {creator['total_packages']} Shorts/Reels packages (`create short about <topic>`)\n"
+                f"- **AI Agents:** {agents['active']} active (`spawn agent <name>: <role>`, `trigger agent <name>`)\n"
+                f"- **Token Account Pool:** {pool['active_accounts']} active / {pool['cooldown_accounts']} cooldown (`add model account <provider>: <email>`)\n"
+                "- **Desktop & Browser Control:** Open apps, read/write clipboard, run workflows, lock rules (`final rule: <rule>`), and toggle `beep on`."
+            )
+            return reply, "deterministic_companion_guide", 0, {
+                "features": feats["total"],
+                "leads": outreach["leads_count"],
+                "packages": creator["total_packages"],
+                "agents": agents["active"],
+                "accounts": pool["total_accounts"],
+            }
+
         # Read-only executive review, before broad venture/goal routing.
         if re.fullmatch(
             r"(?:(?:show|give)(?:\s+me)?(?:\s+(?:my|the))?\s+(?:business|executive|ceo)\s+"
