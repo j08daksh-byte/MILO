@@ -1192,6 +1192,21 @@ class MiloChatService:
                 {**bt, "data_source": source},
             )
 
+        if re.search(r"\b(?:change|switch|next|set)\s+(?:the\s+)?(?:theme|wallpaper|background|zoro|luffy|one\s+piece)\b", lower):
+            theme_key = "gear5_luffy"
+            if "zoro" in lower and "moon" in lower:
+                theme_key = "zoro_moon"
+            elif "zoro" in lower:
+                theme_key = "zoro_enma"
+            elif "crimson" in lower or "red" in lower or ("luffy" in lower and "gear" not in lower):
+                theme_key = "crimson_luffy"
+            return (
+                f"Switched live **One Piece visual theme** to **`{theme_key}`** — move your cursor over the backdrop to unleash the color Haki layer!",
+                "deterministic_theme_changed",
+                0,
+                {"ui_theme": theme_key},
+            )
+
         # Read-only executive review, before broad venture/goal routing.
         if re.fullmatch(
             r"(?:(?:show|give)(?:\s+me)?(?:\s+(?:my|the))?\s+(?:business|executive|ceo)\s+"

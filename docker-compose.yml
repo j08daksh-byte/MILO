@@ -1,0 +1,18 @@
+services:
+  milo-control-room:
+    build: .
+    container_name: milo-cloud-core
+    restart: unless-stopped
+    ports:
+      - "8770:8770"
+    environment:
+      - PYTHONDONTWRITEBYTECODE=1
+      - TELEGRAM_BOT_TOKEN=${TELEGRAM_BOT_TOKEN:-}
+      - MILO_SMTP_HOST=${MILO_SMTP_HOST:-}
+      - MILO_SMTP_USER=${MILO_SMTP_USER:-}
+      - MILO_SMTP_PASS=${MILO_SMTP_PASS:-}
+      - MILO_IMAP_HOST=${MILO_IMAP_HOST:-}
+      - MILO_IMAP_USER=${MILO_IMAP_USER:-}
+      - MILO_IMAP_PASS=${MILO_IMAP_PASS:-}
+    volumes:
+      - ./data:/app/data

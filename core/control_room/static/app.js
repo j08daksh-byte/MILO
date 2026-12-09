@@ -4,11 +4,33 @@
   const VIEW_ORDER = ["chat", "day", "business", "activity", "system"];
   const VIEW_LABELS = {
     chat: "Chat",
-    day: "My Day",
-    business: "Business",
-    activity: "Activity",
+    day: "Log Pose",
+    business: "Bounties",
+    activity: "Alerts",
     system: "Advanced Settings",
   };
+
+  const OP_THEMES = {
+    gear5_luffy: { label: "Theme: Gear 5", bw: "/static/themes/one_piece/gear5_luffy_bw.jpg", color: "/static/themes/one_piece/gear5_luffy_color.jpg" },
+    zoro_enma: { label: "Theme: Zoro Enma", bw: "/static/themes/one_piece/zoro_enma_bw.jpg", color: "/static/themes/one_piece/zoro_enma_color.jpg" },
+    zoro_moon: { label: "Theme: Zoro Moon", bw: "/static/themes/one_piece/zoro_moon_bw.jpg", color: "/static/themes/one_piece/zoro_moon_color.jpg" },
+    crimson_luffy: { label: "Theme: Crimson Luffy", bw: "/static/themes/one_piece/crimson_luffy_bw.jpg", color: "/static/themes/one_piece/crimson_luffy_color.jpg" },
+  };
+  const OP_THEME_KEYS = Object.keys(OP_THEMES);
+
+  function applyOnePieceTheme(themeKey) {
+    const key = OP_THEMES[themeKey] ? themeKey : "gear5_luffy";
+    const t = OP_THEMES[key];
+    document.documentElement.setAttribute("data-op-theme", key);
+    const bwEl = document.getElementById("op-bg-bw");
+    const colEl = document.getElementById("op-bg-color");
+    if (bwEl) bwEl.style.backgroundImage = `url('${t.bw}')`;
+    if (colEl) colEl.style.backgroundImage = `url('${t.color}')`;
+    const btn = document.getElementById("btn-theme-cycle");
+    if (btn) btn.textContent = t.label;
+    try { localStorage.setItem("milo_op_theme", key); } catch {}
+    return key;
+  }
 
   const state = {
     activeView: "chat",
@@ -850,7 +872,12 @@
       const banner = el("div", "milo-thinking-banner");
       banner.setAttribute("role", "status");
       banner.appendChild(el("span", "milo-thinking-orb"));
-      banner.appendChild(el("span", "", "MILO is working on that"));
+      const msgLabel = state.processingKind === "generating"
+        ? "Forging visual & deliverable bundle"
+        : state.processingKind === "working"
+        ? "Running Grand Line operator task"
+        : "MILO is channeling Conqueror's Haki";
+      banner.appendChild(el("span", "", msgLabel));
       const dots = el("span", "milo-thinking-dots");
       dots.appendChild(document.createElement("span"));
       dots.appendChild(document.createElement("span"));
@@ -892,6 +919,14 @@
   async function sendChatMessage(text, confirmGoalSubmit) {
     await stopSpeaking(true);
     const aiRequested = Boolean(state.allowAi);
+    const lowText = String(text || "").toLowerCase();
+    state.processingKind = /\b(assemble|short|poster|image|pdf|screenshot|build|site)\b/.test(lowText)
+      ? "generating"
+      : /\b(audit|backtest|heartbeat|find|outreach|trading|agent|laptop)\b/.test(lowText)
+      ? "working"
+      : "thinking";
+    document.body.classList.remove("milo-state-thinking", "milo-state-generating", "milo-state-working");
+    document.body.classList.add(`milo-state-${state.processingKind}`);
     state.aiRequestInFlight = true;
     syncLivePresenceMarks();
     if (state.activeView === "chat") renderChat();
@@ -907,6 +942,9 @@
         }),
       });
       if (res.thread_id) state.activeThreadId = res.thread_id;
+      if (res.assistant_message && res.assistant_message.metadata && res.assistant_message.metadata.ui_theme) {
+        applyOnePieceTheme(res.assistant_message.metadata.ui_theme);
+      }
       await loadChat();
       if (confirmGoalSubmit) {
         triggerCompletionPulse();
@@ -924,6 +962,8 @@
       showToast(err.message, true);
     } finally {
       state.aiRequestInFlight = false;
+      state.processingKind = "idle";
+      document.body.classList.remove("milo-state-thinking", "milo-state-generating", "milo-state-working");
       syncLivePresenceMarks();
       if (state.activeView === "chat") renderChat();
     }
@@ -1834,6 +1874,15 @@
     document.getElementById("btn-home-brand").addEventListener("click", () => switchView("chat"));
     document.getElementById("btn-new-chat").addEventListener("click", startNewConversation);
     document.getElementById("btn-toggle-sidebar").addEventListener("click", toggleSidebar);
+    const savedTheme = (() => { try { return localStorage.getItem("milo_op_theme"); } catch { return null; } })();
+    let activeThemeKey = applyOnePieceTheme(savedTheme || "gear5_luffy");
+    const themeBtn = document.getElementById("btn-theme-cycle");
+    if (themeBtn) {
+      themeBtn.addEventListener("click", () => {
+        const idx = OP_THEME_KEYS.indexOf(activeThemeKey);
+        activeThemeKey = applyOnePieceTheme(OP_THEME_KEYS[(idx + 1) % OP_THEME_KEYS.length]);
+      });
+    }
     const detailsBtn = document.getElementById("btn-details-toggle");
     if (detailsBtn) {
       detailsBtn.addEventListener("click", () => {
@@ -1842,6 +1891,15 @@
       });
     }
     document.getElementById("btn-focus-mode").addEventListener("click", toggleFocusMode);
+
+    document.addEventListener("pointerdown", (ev) => {
+      const ripple = document.createElement("span");
+      ripple.className = "haki-click-ripple";
+      ripple.style.left = `${ev.clientX}px`;
+      ripple.style.top = `${ev.clientY}px`;
+      document.body.appendChild(ripple);
+      setTimeout(() => ripple.remove(), 550);
+    }, { passive: true });
 
     let rafPending = false;
     document.addEventListener("pointermove", (ev) => {

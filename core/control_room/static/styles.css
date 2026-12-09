@@ -2485,3 +2485,156 @@ body.milo-processing .workspace-stage::after {
   line-height: 1.38;
   color: var(--text-secondary);
 }
+
+/* === One Piece High-Res Dual-Layer Cursor-Reveal Theme & State Animations === */
+:root {
+  --op-accent: #f5c451;
+  --op-haki: #c084fc;
+}
+
+[data-op-theme="gear5_luffy"] {
+  --op-accent: #f5c451;
+  --op-haki: #c084fc;
+}
+
+[data-op-theme="zoro_enma"] {
+  --op-accent: #4ade80;
+  --op-haki: #22c55e;
+}
+
+[data-op-theme="zoro_moon"] {
+  --op-accent: #38bdf8;
+  --op-haki: #93c5fd;
+}
+
+[data-op-theme="crimson_luffy"] {
+  --op-accent: #f87171;
+  --op-haki: #f59e0b;
+}
+
+.op-bg-layer {
+  position: fixed;
+  inset: 0;
+  background-size: cover;
+  background-position: center center;
+  background-repeat: no-repeat;
+  pointer-events: none;
+  z-index: 0;
+  transition: background-image 650ms ease, opacity 450ms ease;
+}
+
+.op-bg-bw {
+  opacity: 0.30;
+  filter: contrast(1.08);
+}
+
+.op-bg-color {
+  opacity: 0.88;
+  -webkit-mask-image: radial-gradient(
+    280px circle at var(--cursor-x, 50vw) var(--cursor-y, 45vh),
+    rgba(0, 0, 0, 1) 0%,
+    rgba(0, 0, 0, 0.72) 48%,
+    transparent 100%
+  );
+  mask-image: radial-gradient(
+    280px circle at var(--cursor-x, 50vw) var(--cursor-y, 45vh),
+    rgba(0, 0, 0, 1) 0%,
+    rgba(0, 0, 0, 0.72) 48%,
+    transparent 100%
+  );
+}
+
+.op-bg-vignette {
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+  z-index: 1;
+  background: radial-gradient(circle at 50% 35%, rgba(8, 12, 18, 0.42), rgba(7, 10, 15, 0.86) 80%);
+}
+
+@keyframes waterFlowDrift {
+  0% { background-position: 0% 50%; }
+  50% { background-position: 100% 50%; }
+  100% { background-position: 0% 50%; }
+}
+
+.op-water-flow {
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+  z-index: 1;
+  opacity: 0.16;
+  background: linear-gradient(120deg, transparent 20%, rgba(45, 212, 191, 0.14) 40%, rgba(245, 196, 81, 0.08) 60%, transparent 80%);
+  background-size: 240% 240%;
+  animation: waterFlowDrift 16s ease-in-out infinite;
+}
+
+.app-shell {
+  position: relative;
+  z-index: 2;
+  background: transparent;
+}
+
+.sidebar {
+  background: rgba(9, 13, 19, 0.76) !important;
+  backdrop-filter: blur(12px);
+}
+
+.workspace-stage {
+  background-color: rgba(8, 12, 18, 0.56);
+  backdrop-filter: blur(5px);
+}
+
+.turn-milo,
+.composer-surface,
+.poster-card {
+  background: rgba(13, 18, 26, 0.78);
+  backdrop-filter: blur(10px);
+}
+
+.turn-founder {
+  background: rgba(16, 38, 36, 0.84);
+  backdrop-filter: blur(8px);
+}
+
+/* Haki Click Ripple */
+@keyframes hakiRipple {
+  0% { transform: translate(-50%, -50%) scale(0.2); opacity: 0.75; }
+  100% { transform: translate(-50%, -50%) scale(2.6); opacity: 0; }
+}
+
+.haki-click-ripple {
+  position: fixed;
+  width: 64px;
+  height: 64px;
+  border-radius: 999px;
+  border: 2px solid var(--op-haki);
+  box-shadow: 0 0 18px var(--op-haki);
+  pointer-events: none;
+  z-index: 90;
+  animation: hakiRipple 520ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+/* Distinct Live State Animations */
+body.milo-state-thinking .milo-thinking-banner {
+  border-color: var(--op-haki);
+  background: linear-gradient(135deg, rgba(192, 132, 252, 0.16), rgba(245, 196, 81, 0.10));
+}
+
+body.milo-state-generating .milo-thinking-banner {
+  border-color: #4ade80;
+  background: linear-gradient(135deg, rgba(74, 222, 128, 0.18), rgba(16, 185, 129, 0.08));
+}
+
+body.milo-state-generating .workspace-stage::after {
+  background: linear-gradient(90deg, transparent, #22c55e, #fde047, transparent);
+}
+
+body.milo-state-working .milo-thinking-banner {
+  border-color: #38bdf8;
+  background: linear-gradient(135deg, rgba(56, 189, 248, 0.16), rgba(45, 212, 191, 0.08));
+}
+
+.poster-kicker {
+  color: var(--op-accent);
+}

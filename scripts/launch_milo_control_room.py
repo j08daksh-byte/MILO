@@ -290,6 +290,7 @@ def launch_control_room(
     session_file = assert_dev_path_contained(ws / "data" / "control_room" / "session.json", ws)
     port: Optional[int] = None
     token: Optional[str] = None
+    persisted_token: Optional[str] = None
     reused = False
 
     if session_file.exists():
@@ -298,6 +299,8 @@ def launch_control_room(
             e_port = int(existing.get("port") or 0)
             e_pid = int(existing.get("pid") or 0)
             e_token = str(existing.get("token") or "")
+            if e_token and not rotate_token:
+                persisted_token = e_token
             if rotate_token and e_pid > 0:
                 _kill_pid_safe(e_pid)
                 time.sleep(0.3)
@@ -310,7 +313,7 @@ def launch_control_room(
 
     if not reused:
         port = find_free_loopback_port(preferred_port)
-        token = secrets.token_urlsafe(32)
+        token = persisted_token or secrets.token_urlsafe(32)
         py_exe = _resolve_pythonw_exe()
         env = os.environ.copy()
         env["MILO_CR_SESSION_TOKEN"] = token
