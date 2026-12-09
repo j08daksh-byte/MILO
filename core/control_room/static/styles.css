@@ -2512,36 +2512,22 @@ body.milo-processing .workspace-stage::after {
   --op-haki: #f59e0b;
 }
 
-.op-bg-layer {
+.op-stage-svg {
   position: fixed;
   inset: 0;
-  background-size: cover;
-  background-position: center center;
-  background-repeat: no-repeat;
+  width: 100vw;
+  height: 100vh;
   pointer-events: none;
   z-index: 0;
-  transition: background-image 650ms ease, opacity 450ms ease;
 }
 
-.op-bg-bw {
-  opacity: 0.30;
-  filter: contrast(1.08);
+#op-svg-bw {
+  opacity: 0.94;
+  transition: opacity 400ms ease;
 }
 
-.op-bg-color {
-  opacity: 0.88;
-  -webkit-mask-image: radial-gradient(
-    280px circle at var(--cursor-x, 50vw) var(--cursor-y, 45vh),
-    rgba(0, 0, 0, 1) 0%,
-    rgba(0, 0, 0, 0.72) 48%,
-    transparent 100%
-  );
-  mask-image: radial-gradient(
-    280px circle at var(--cursor-x, 50vw) var(--cursor-y, 45vh),
-    rgba(0, 0, 0, 1) 0%,
-    rgba(0, 0, 0, 0.72) 48%,
-    transparent 100%
-  );
+#op-svg-color {
+  opacity: 1;
 }
 
 .op-bg-vignette {
@@ -2549,7 +2535,7 @@ body.milo-processing .workspace-stage::after {
   inset: 0;
   pointer-events: none;
   z-index: 1;
-  background: radial-gradient(circle at 50% 35%, rgba(8, 12, 18, 0.42), rgba(7, 10, 15, 0.86) 80%);
+  background: radial-gradient(ellipse at 55% 42%, transparent 38%, rgba(5, 8, 13, 0.42) 100%);
 }
 
 @keyframes waterFlowDrift {
@@ -2563,10 +2549,16 @@ body.milo-processing .workspace-stage::after {
   inset: 0;
   pointer-events: none;
   z-index: 1;
-  opacity: 0.16;
-  background: linear-gradient(120deg, transparent 20%, rgba(45, 212, 191, 0.14) 40%, rgba(245, 196, 81, 0.08) 60%, transparent 80%);
+  opacity: 0.14;
+  background: linear-gradient(120deg, transparent 22%, rgba(45, 212, 191, 0.12) 45%, rgba(245, 196, 81, 0.08) 62%, transparent 80%);
   background-size: 240% 240%;
   animation: waterFlowDrift 16s ease-in-out infinite;
+}
+
+.milo-medallion-img {
+  border-radius: 999px;
+  display: block;
+  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.45);
 }
 
 .app-shell {
@@ -2576,25 +2568,30 @@ body.milo-processing .workspace-stage::after {
 }
 
 .sidebar {
-  background: rgba(9, 13, 19, 0.76) !important;
+  background: rgba(8, 12, 18, 0.72) !important;
   backdrop-filter: blur(12px);
 }
 
 .workspace-stage {
-  background-color: rgba(8, 12, 18, 0.56);
-  backdrop-filter: blur(5px);
+  background-color: transparent !important;
+  backdrop-filter: none;
+}
+
+.ambient-header {
+  background: rgba(8, 12, 18, 0.56);
+  backdrop-filter: blur(10px);
 }
 
 .turn-milo,
 .composer-surface,
 .poster-card {
-  background: rgba(13, 18, 26, 0.78);
-  backdrop-filter: blur(10px);
+  background: rgba(10, 14, 21, 0.74);
+  backdrop-filter: blur(12px);
 }
 
 .turn-founder {
-  background: rgba(16, 38, 36, 0.84);
-  backdrop-filter: blur(8px);
+  background: rgba(14, 36, 35, 0.80);
+  backdrop-filter: blur(10px);
 }
 
 /* Haki Click Ripple */

@@ -14,6 +14,11 @@ def test_one_piece_dual_layer_assets_desktop_and_cloud_files() -> None:
         assert (theme_dir / f"{name}_bw.jpg").exists()
 
     assert (ws / "core" / "control_room" / "static" / "milo_onepiece.ico").exists()
+    assert (ws / "core" / "control_room" / "static" / "milo_logo.png").exists()
+    html = (ws / "core" / "control_room" / "static" / "index.html").read_text(encoding="utf-8")
+    js = (ws / "core" / "control_room" / "static" / "app.js").read_text(encoding="utf-8")
+    assert "op-liquid-goo" in html
+    assert "op-fluid-blob" in js
     assert (ws / "scripts" / "Launch_MILO_Desktop_App.cmd").exists()
     assert (ws / "Dockerfile").exists()
     assert (ws / "docker-compose.yml").exists()

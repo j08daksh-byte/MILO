@@ -22,10 +22,16 @@
     const key = OP_THEMES[themeKey] ? themeKey : "gear5_luffy";
     const t = OP_THEMES[key];
     document.documentElement.setAttribute("data-op-theme", key);
-    const bwEl = document.getElementById("op-bg-bw");
-    const colEl = document.getElementById("op-bg-color");
-    if (bwEl) bwEl.style.backgroundImage = `url('${t.bw}')`;
-    if (colEl) colEl.style.backgroundImage = `url('${t.color}')`;
+    const bwEl = document.getElementById("op-svg-bw");
+    const colEl = document.getElementById("op-svg-color");
+    if (bwEl) {
+      bwEl.setAttribute("href", t.bw);
+      bwEl.setAttributeNS("http://www.w3.org/1999/xlink", "href", t.bw);
+    }
+    if (colEl) {
+      colEl.setAttribute("href", t.color);
+      colEl.setAttributeNS("http://www.w3.org/1999/xlink", "href", t.color);
+    }
     const btn = document.getElementById("btn-theme-cycle");
     if (btn) btn.textContent = t.label;
     try { localStorage.setItem("milo_op_theme", key); } catch {}
@@ -1901,8 +1907,51 @@
       setTimeout(() => ripple.remove(), 550);
     }, { passive: true });
 
+    const fluidBlobs = Array.from(document.querySelectorAll(".op-fluid-blob")).map((elNode, idx) => ({
+      el: elNode,
+      x: window.innerWidth * 0.55,
+      y: window.innerHeight * 0.42,
+      ease: Math.max(0.08, 0.34 - idx * 0.048),
+      baseR: Number(elNode.getAttribute("r") || 90),
+    }));
+    let targetX = window.innerWidth * 0.55;
+    let targetY = window.innerHeight * 0.42;
+    let fluidLoopRunning = false;
+
+    function tickLiquidTrail() {
+      let maxDelta = 0;
+      let prevX = targetX;
+      let prevY = targetY;
+      for (let i = 0; i < fluidBlobs.length; i += 1) {
+        const b = fluidBlobs[i];
+        const dx = prevX - b.x;
+        const dy = prevY - b.y;
+        b.x += dx * b.ease;
+        b.y += dy * b.ease;
+        const speed = Math.hypot(dx, dy);
+        if (speed > maxDelta) maxDelta = speed;
+        const rDynamic = b.baseR + Math.min(48, speed * 0.38);
+        b.el.setAttribute("cx", b.x.toFixed(1));
+        b.el.setAttribute("cy", b.y.toFixed(1));
+        b.el.setAttribute("r", rDynamic.toFixed(1));
+        prevX = b.x;
+        prevY = b.y;
+      }
+      if (maxDelta > 0.6) {
+        requestAnimationFrame(tickLiquidTrail);
+      } else {
+        fluidLoopRunning = false;
+      }
+    }
+
     let rafPending = false;
     document.addEventListener("pointermove", (ev) => {
+      targetX = ev.clientX;
+      targetY = ev.clientY;
+      if (!fluidLoopRunning && fluidBlobs.length) {
+        fluidLoopRunning = true;
+        requestAnimationFrame(tickLiquidTrail);
+      }
       if (rafPending) return;
       rafPending = true;
       requestAnimationFrame(() => {
