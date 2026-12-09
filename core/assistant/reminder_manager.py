@@ -60,6 +60,29 @@ class ReminderManager:
         data = {k: v.to_dict() for k, v in self._reminders.items()}
         _atomic_write_json(self.store_file, data)
 
+    @staticmethod
+    def is_synthetic_title(title: str) -> bool:
+        low = " ".join(str(title or "").lower().split())
+        return (
+            "synthetic" in low
+            or "fixture" in low
+            or low.startswith("milo-task")
+            or low.startswith("test-")
+        )
+
+    def deduplicate_active_reminders(self, *, exclude_synthetic: bool = True) -> List[ReminderItem]:
+        seen_keys = set()
+        unique: List[ReminderItem] = []
+        for r in self._reminders.values():
+            if exclude_synthetic and self.is_synthetic_title(r.title):
+                continue
+            key = (" ".join(r.title.lower().split()), str(r.target_deadline or "")[:16])
+            if key in seen_keys:
+                continue
+            seen_keys.add(key)
+            unique.append(r)
+        return unique
+
     def add_reminder(
         self,
         reminder_id: str,
@@ -67,6 +90,12 @@ class ReminderManager:
         target_deadline: str,
         objective_id: Optional[str] = None,
     ) -> ReminderItem:
+        norm_key = (" ".join(str(title or "").lower().split()), str(target_deadline or "")[:16])
+        for existing in self._reminders.values():
+            ex_key = (" ".join(existing.title.lower().split()), str(existing.target_deadline or "")[:16])
+            if ex_key == norm_key:
+                self.evaluate_severity(existing)
+                return existing
         item = ReminderItem(
             reminder_id=reminder_id,
             title=title,
@@ -156,7 +185,7 @@ class ReminderManager:
         now_dt = now or datetime.now(timezone.utc)
         now_iso = now_dt.isoformat()
 
-        for item in self._reminders.values():
+        for item in self.deduplicate_active_reminders(exclude_synthetic=True):
             if item.reminder_id in already_delivered_ids:
                 if not item.notified:
                     item.notified = True
@@ -213,7 +242,7 @@ class ReminderManager:
         warning_entries: List[tuple[datetime, str]] = []
         invalid_deadline_ids: List[str] = []
 
-        for item in self._reminders.values():
+        for item in self.deduplicate_active_reminders(exclude_synthetic=True):
             try:
                 dl = datetime.fromisoformat(item.target_deadline.replace("Z", "+00:00"))
                 if dl.tzinfo is None:
@@ -238,7 +267,8 @@ class ReminderManager:
         warning_ids = [rid for _, rid in sorted(warning_entries, key=lambda x: (x[0], x[1]))]
         invalid_deadline_ids = sorted(invalid_deadline_ids)
 
-        total_reminders = len(self._reminders)
+        dedup_items = self.deduplicate_active_reminders(exclude_synthetic=True)
+        total_reminders = len(dedup_items)
         pending_count = len(overdue_ids) + len(critical_ids) + len(warning_ids)
         summary = (
             f"Reminders: {total_reminders} total, {pending_count} pending "

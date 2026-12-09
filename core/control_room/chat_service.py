@@ -606,26 +606,41 @@ class MiloChatService:
             if not rem_title:
                 return ("Sure — what should I remind you about, and when?", "deterministic_reminder_help", 0, {})
             rm = ReminderManager(self.ws, self.ws / "data" / "assistant" / "reminders.json")
+            due_dt = datetime.fromisoformat(due_iso.replace("Z", "+00:00"))
+            if due_dt.tzinfo is None:
+                due_dt = due_dt.replace(tzinfo=timezone.utc)
+            if has_explicit_due and due_dt <= datetime.now(timezone.utc):
+                return (
+                    "No reminder saved — that date/time is already in the past. Please specify a future time.",
+                    "deterministic_personal_input_required",
+                    0,
+                    {"saved": False, "past_time_rejected": True},
+                )
             rem_id = f"rem_{uuid.uuid4().hex[:8]}"
+            before_count = len(rm.deduplicate_active_reminders(exclude_synthetic=False))
             item = rm.add_reminder(
                 reminder_id=rem_id,
                 title=rem_title,
                 target_deadline=due_iso,
                 objective_id="companion_chat",
             )
+            created_new = len(rm.deduplicate_active_reminders(exclude_synthetic=False)) > before_count
             due_human = datetime.fromisoformat(due_iso).strftime("%Y-%m-%d %H:%M %Z").strip()
             due_note = f"Due: **{due_human}**" if has_explicit_due else f"Defaulted to **+24h ({due_human})** (mention a time like *tomorrow at 9am* to schedule precisely)"
             is_hinglish = "yaad" in lower
-            reply = (
-                f"Done Daksh — yaad rakh liya: **{rem_title}** ({due_note}, `{item.reminder_id}`)."
-                if is_hinglish
-                else f"Done, Daksh — reminder saved: **{rem_title}** ({due_note}, `{item.reminder_id}`)."
-            )
+            if created_new:
+                reply = (
+                    f"Done Daksh — yaad rakh liya: **{rem_title}** ({due_note}, `{item.reminder_id}`)."
+                    if is_hinglish
+                    else f"Done, Daksh — reminder saved: **{rem_title}** ({due_note}, `{item.reminder_id}`)."
+                )
+            else:
+                reply = f"Already saved, Daksh: **{item.title}** ({due_note}, `{item.reminder_id}`)."
             return (
                 reply,
                 "deterministic_reminder_created",
                 0,
-                {"reminder": item.to_dict(), "explicit_deadline_parsed": has_explicit_due},
+                {"reminder": item.to_dict(), "explicit_deadline_parsed": has_explicit_due, "created": created_new},
             )
 
         if re.search(r"\b(reminders?|yaad\s+dilana|yaad\s+rakhna)\b", lower) and any(
@@ -634,7 +649,8 @@ class MiloChatService:
             from ..assistant import ReminderManager
 
             rm = ReminderManager(self.ws, self.ws / "data" / "assistant" / "reminders.json")
-            active = rm.update_all_severities()
+            rm.update_all_severities()
+            active = rm.deduplicate_active_reminders(exclude_synthetic=True)
             if not active:
                 return (
                     "You don't have any active reminders right now. Say *\"remind me tomorrow at 9am to ...\"* or *\"yaad dilana in 2 hours ...\"* anytime!",
@@ -1874,7 +1890,8 @@ class MiloChatService:
         raw_objectives = list(seen.values())
         rm = ReminderManager(self.ws, self.ws / "data" / "assistant" / "reminders.json")
         try:
-            raw_reminders = rm.update_all_severities()
+            rm.update_all_severities()
+            raw_reminders = rm.deduplicate_active_reminders(exclude_synthetic=True)
         except Exception:
             raw_reminders = []
 
@@ -1957,8 +1974,20 @@ class MiloChatService:
         ]
         blocks = []
         if work_tasks:
-            sched = DailyScheduleOptimizer().optimize(tasks=work_tasks, commitments=[])
-            blocks = sched.to_dict().get("blocks", [])
+            from ..assistant.daily_schedule_optimizer import FixedCommitment
+            tz = self._get_configured_timezone()
+            now_local = datetime.now(tz) if tz is not None else datetime.now().astimezone()
+            now_min = now_local.hour * 60 + now_local.minute
+            past_commitments = (
+                [FixedCommitment(title="Elapsed Day", start_minute=0, end_minute=min(1380, now_min))]
+                if now_min > 0
+                else []
+            )
+            sched = DailyScheduleOptimizer().optimize(tasks=work_tasks, commitments=past_commitments)
+            blocks = [
+                b for b in sched.to_dict().get("blocks", [])
+                if b.get("category") != "commitment" and int(b.get("start_minute", 0)) >= now_min
+            ]
         return {
             "tasks": rec["tasks"],
             "reminders": rec["reminders"],
