@@ -581,7 +581,8 @@
       container.appendChild(tbl);
       tableRows = null;
     };
-    for (const raw of lines) {
+    for (let li = 0; li < lines.length; li += 1) {
+      const raw = lines[li];
       const trimmed = raw.trim();
       if (trimmed.startsWith("```")) {
         flushList();
@@ -599,6 +600,12 @@
         if (!tableRows) tableRows = [];
         tableRows.push(trimmed);
         continue;
+      }
+      if (!trimmed && tableRows) {
+        const nextLine = (lines[li + 1] || "").trim();
+        if (nextLine.startsWith("|") && nextLine.includes("|", 1)) {
+          continue;
+        }
       }
       flushTable();
       if (!trimmed) {
@@ -1987,6 +1994,45 @@
       }
     });
     outCard.appendChild(discForm);
+
+    const mailCfg = outData.mail_config || {};
+    const mailForm = el("form", "quick-add-row");
+    const mailStatus = el(
+      "span",
+      `tag ${mailCfg.configured ? "tag-ok" : "tag-warn"}`,
+      mailCfg.configured ? `Gmail Ready (${mailCfg.email})` : "Gmail Auto-Send Setup"
+    );
+    const gmUserIn = document.createElement("input");
+    gmUserIn.className = "input";
+    gmUserIn.type = "email";
+    gmUserIn.placeholder = mailCfg.email || "Your Gmail (e.g. you@gmail.com)";
+    if (mailCfg.email) gmUserIn.value = mailCfg.email;
+    const gmPassIn = document.createElement("input");
+    gmPassIn.className = "input";
+    gmPassIn.type = "password";
+    gmPassIn.placeholder = mailCfg.configured ? "Update App Password (DPAPI)" : "16-char Gmail App Password";
+    gmPassIn.required = true;
+    const gmSaveBtn = el("button", "btn btn-subtle btn-sm", "Save Gmail");
+    gmSaveBtn.type = "submit";
+    mailForm.appendChild(mailStatus);
+    mailForm.appendChild(gmUserIn);
+    mailForm.appendChild(gmPassIn);
+    mailForm.appendChild(gmSaveBtn);
+    mailForm.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      try {
+        const res = await apiFetch("/api/outreach/mail-config", {
+          method: "POST",
+          body: JSON.stringify({ email_address: gmUserIn.value.trim(), app_password: gmPassIn.value.trim() }),
+        });
+        gmPassIn.value = "";
+        await loadBusiness();
+        showToast(`Gmail connected (${res.email}) — stored encrypted via Windows DPAPI.`);
+      } catch (err) {
+        showToast(err.message, true);
+      }
+    });
+    outCard.appendChild(mailForm);
 
     const drafts = (outData.pending_drafts || []).slice(0, 6);
     for (const dr of drafts) {

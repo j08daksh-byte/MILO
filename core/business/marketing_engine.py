@@ -18,6 +18,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from ..paths import assert_dev_path_contained
 from ..self_dev.gate import cross_process_file_lock
 from .models import ContentCalendarItem, ContentFormat, MarketingCampaign
 
@@ -436,6 +437,17 @@ class ClientOutreachEngine:
                 user = str(env.get("MILO_SMTP_USER") or "").strip()
                 pwd = str(env.get("MILO_SMTP_PASS") or "").strip()
                 port = int(env.get("MILO_SMTP_PORT") or 587)
+                if not (host and user and pwd) and environ is None:
+                    try:
+                        from ..security.local_credential_store import LocalCredentialStore
+                        mc = LocalCredentialStore(self.ws).get_mail_config(include_secret=True)
+                        if mc.get("configured") and mc.get("smtp_pass"):
+                            host = str(mc.get("smtp_host") or "smtp.gmail.com")
+                            user = str(mc.get("email") or "")
+                            pwd = str(mc.get("smtp_pass") or "")
+                            port = int(mc.get("smtp_port") or 587)
+                    except Exception:
+                        pass
                 if not (host and user and pwd):
                     draft["status"] = "APPROVED_AWAITING_SMTP_CONFIG"
                     queue[draft_id] = draft
@@ -520,8 +532,71 @@ class ClientOutreachEngine:
 
         def _default_search(q: str, max_results: int) -> List[Dict[str, str]]:
             from ..operator.full_laptop_controller import FullLaptopController
-            res = FullLaptopController(self.ws).search_web(q, max_results=max_results)
-            return list(res.get("results") or [])
+            import requests
+
+            items: List[Dict[str, str]] = []
+            seen_keys: set[str] = set()
+            noise_hosts = ("wikipedia.org", "merriam-webster.com", "cambridge.org", "tripadvisor.", "nic.in", "mptourism.com")
+
+            # 1. Real local physical businesses via OpenStreetMap Nominatim (free, $0.00, no CAPTCHA)
+            nom_terms = []
+            low_niche = clean_niche.lower()
+            for kw in ("boutique", "store", "shop", "bakery", "cafe", "restaurant", "clinic", "jewellery", "furniture", "salon", "studio", "electronics"):
+                if kw in low_niche and kw not in nom_terms:
+                    nom_terms.append(kw)
+            if not nom_terms:
+                nom_terms = ["boutique", "store", "shop", "cafe"]
+            for term in nom_terms[:3]:
+                if len(items) >= max_results:
+                    break
+                try:
+                    nom_q = f"{term} {clean_region}" if clean_region.lower() != "local" else term
+                    nr = requests.get(
+                        "https://nominatim.openstreetmap.org/search",
+                        params={"q": nom_q, "format": "json", "extratags": 1, "limit": min(12, max_results)},
+                        headers={"User-Agent": "MILO-Outreach-Discovery/1.0"},
+                        timeout=6.0,
+                    )
+                    if nr.status_code == 200:
+                        for row in nr.json():
+                            disp = str(row.get("display_name") or "").strip()
+                            cname = disp.split(",")[0].strip()
+                            if not cname or cname.lower() in seen_keys:
+                                continue
+                            seen_keys.add(cname.lower())
+                            extra = row.get("extratags") or {}
+                            site = str(extra.get("website") or extra.get("contact:website") or "").strip()
+                            em = str(extra.get("email") or extra.get("contact:email") or "").strip()
+                            ph = str(extra.get("phone") or extra.get("contact:phone") or "").strip()
+                            items.append({
+                                "title": cname[:100],
+                                "url": site,
+                                "snippet": f"{disp[:160]} {em} {ph}".strip(),
+                                "address": disp[:180],
+                                "phone": ph[:40],
+                                "osm_email": em,
+                                "source": "osm_nominatim",
+                            })
+                            if len(items) >= max_results:
+                                break
+                except Exception:
+                    continue
+
+            # 2. Public web listings (DuckDuckGo + Bing fallback) filtering encyclopedias/travel portals
+            if len(items) < max_results:
+                res = FullLaptopController(self.ws).search_web(q, max_results=min(20, max_results + 6))
+                for it in res.get("results") or []:
+                    u_low = str(it.get("url") or "").lower()
+                    t_low = str(it.get("title") or "").strip().lower()
+                    if any(nh in u_low for nh in noise_hosts):
+                        continue
+                    if t_low in seen_keys:
+                        continue
+                    seen_keys.add(t_low)
+                    items.append(it)
+                    if len(items) >= max_results:
+                        break
+            return items
 
         def _default_fetch(url: str) -> Dict[str, Any]:
             from ..operator.full_laptop_controller import FullLaptopController
@@ -537,7 +612,8 @@ class ClientOutreachEngine:
 
         searcher = search_fn or _default_search
         fetcher = fetch_fn or _default_fetch
-        raw_results = searcher(query, max(1, min(int(limit), 10)))
+        cap_limit = max(1, min(int(limit), 30))
+        raw_results = searcher(query, cap_limit)
 
         directory_hosts = (
             "facebook.com", "instagram.com", "justdial.com", "indiamart.com",
@@ -550,22 +626,32 @@ class ClientOutreachEngine:
             discovered: List[Dict[str, Any]] = []
             email_leads_to_register: List[Dict[str, Any]] = []
 
-            for item in raw_results[:limit]:
+            for item in raw_results[:cap_limit]:
                 title = str(item.get("title") or "").strip()
                 url = str(item.get("url") or "").strip()
                 snippet = str(item.get("snippet") or "").strip()
+                phone = str(item.get("phone") or "").strip()
+                address = str(item.get("address") or "").strip()
                 if not title and not url:
                     continue
-                parsed = urllib.parse.urlparse(url)
+                parsed = urllib.parse.urlparse(url) if url else urllib.parse.urlparse("")
                 host = (parsed.netloc or "").lower().lstrip("www.")
                 is_directory_only = (not host) or any(d in host for d in directory_hosts)
 
                 site_gap = "NO_WEBSITE" if is_directory_only else "NEEDS_AUDIT"
                 found_emails: List[str] = []
                 audit_notes: List[str] = []
+                if item.get("osm_email"):
+                    osm_e = str(item["osm_email"]).strip().lower()
+                    if email_re.fullmatch(osm_e):
+                        found_emails.append(osm_e)
 
                 if is_directory_only:
-                    audit_notes.append("Listed only on directory/social profile; no dedicated website found")
+                    audit_notes.append(
+                        "Local business listing has no dedicated website"
+                        if not url
+                        else "Listed only on directory/social profile; no dedicated website found"
+                    )
                 else:
                     fetched = fetcher(url)
                     html = str(fetched.get("html") or "")
@@ -612,6 +698,8 @@ class ClientOutreachEngine:
                     "region": clean_region,
                     "scope": scope,
                     "url": url,
+                    "phone": phone,
+                    "address": address,
                     "site_gap": site_gap,
                     "audit_notes": audit_notes,
                     "public_emails": found_emails[:3],
@@ -631,6 +719,28 @@ class ClientOutreachEngine:
                     })
 
             _atomic_write_json(self.prospects_file, prospects_store)
+            csv_path = assert_dev_path_contained(self.ws / "data" / "business" / "outreach_prospects.csv", self.ws)
+            if discovered:
+                import csv
+                import io
+                buf = io.StringIO()
+                w = csv.writer(buf)
+                w.writerow(["prospect_id", "company", "region", "niche", "site_gap", "emails", "phone", "url", "address", "fit_score"])
+                for r in prospects_store.values():
+                    w.writerow([
+                        r.get("prospect_id", ""),
+                        r.get("company", ""),
+                        r.get("region", ""),
+                        r.get("niche", ""),
+                        r.get("site_gap", ""),
+                        "; ".join(r.get("public_emails") or []),
+                        r.get("phone", ""),
+                        r.get("url", ""),
+                        r.get("address", ""),
+                        r.get("fit_score", 0),
+                    ])
+                csv_path.parent.mkdir(parents=True, exist_ok=True)
+                csv_path.write_text(buf.getvalue(), encoding="utf-8")
             reg = self._register_leads_unlocked(email_leads_to_register) if email_leads_to_register else {"added": 0, "total_leads": len(self._load_json_dict(self.leads_file))}
         return {
             "query": query,
@@ -639,6 +749,7 @@ class ClientOutreachEngine:
             "discovered_count": len(discovered),
             "emails_found_count": len(email_leads_to_register),
             "leads_added": reg["added"],
+            "csv_export_path": "data/business/outreach_prospects.csv" if discovered else "",
             "prospects": discovered,
         }
 

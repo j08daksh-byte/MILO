@@ -232,6 +232,16 @@ class ImapInboxWatcher:
         host = os.environ.get("MILO_IMAP_HOST", "").strip()
         user = os.environ.get("MILO_IMAP_USER", "").strip()
         password = os.environ.get("MILO_IMAP_PASS", "").strip()
+        if not (host and user and password):
+            try:
+                from ..security.local_credential_store import LocalCredentialStore
+                mc = LocalCredentialStore(self.ws).get_mail_config(include_secret=True)
+                if mc.get("configured") and mc.get("imap_pass"):
+                    host = str(mc.get("imap_host") or "imap.gmail.com")
+                    user = str(mc.get("imap_user") or mc.get("email") or "")
+                    password = str(mc.get("imap_pass") or "")
+            except Exception:
+                pass
         if imap_factory is None and not (host and user and password):
             return {"status": "AWAITING_IMAP_CONFIG", "processed_count": 0, "results": []}
         conn = imap_factory(host) if imap_factory is not None else imaplib.IMAP4_SSL(host)

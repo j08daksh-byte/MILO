@@ -201,3 +201,38 @@ def test_natural_outreach_agent_creation_and_json_unwrap(tmp_path: Path) -> None
     )
     assert "never JSON" in pkg["system_part"]
     assert "Optional JSON" not in pkg["system_part"]
+
+    # 5. "email 30 clients of indore" triggers live outreach scan with limit=30 (does not ask user for contacts)
+    with patch.object(ClientOutreachEngine, "discover_website_prospects", return_value=fake_discovery) as mock_disc:
+        r3 = chat_svc.handle_user_message(
+            "on gmail use my mail and i want you to email 30 clients of indore they look and reply them and transfer me the final ones only",
+            allow_ai=False,
+        )
+    assert mock_disc.call_args.kwargs["region"] == "Indore"
+    assert mock_disc.call_args.kwargs["limit"] == 30
+    assert r3["assistant_message"]["mode"] == "deterministic_outreach_discovery"
+
+    # 6. Gmail DPAPI mail-config save & read never leak secret back over HTTP
+    tok = "gmail_dpapi_test_tok_abcdef0123456789"
+    app = create_app(tmp_path, session_token=tok)
+    cl = TestClient(app, base_url="http://127.0.0.1:8770")
+    cl.post("/api/auth/unlock", json={"token": tok})
+    hdrs = _csrf_headers(tok)
+    r_mc_save = cl.post(
+        "/api/outreach/mail-config",
+        headers=hdrs,
+        json={"email_address": "founder@example.com", "app_password": "abcd efgh ijkl mnop"},
+    )
+    assert r_mc_save.status_code == 200
+    assert r_mc_save.json()["configured"] is True
+    assert r_mc_save.json()["email"] == "founder@example.com"
+    r_mc_get = cl.get("/api/outreach/mail-config", headers=hdrs)
+    assert r_mc_get.status_code == 200
+    assert "abcdefghijklmnop" not in r_mc_get.text
+    assert "smtp_pass" not in r_mc_get.json()
+
+    # 7. SelfHealer distinguishes Python NameError from frontend JS ReferenceError
+    from core.self_dev.self_healer import SelfHealerWatchdog
+    diag_py = SelfHealerWatchdog(tmp_path).diagnose_and_solve_error("name 'assert_dev_path_contained' is not defined")
+    assert "Python" in diag_py["root_cause"] or "NameError" in diag_py["recommended_solution"] or "stack" in diag_py["recommended_solution"]
+    assert "app.js" not in diag_py["recommended_solution"]

@@ -73,7 +73,7 @@ _SECRET_FILENAME_RE = re.compile(
 )
 _INLINE_SECRET_RE = re.compile(r"(?i)(bearer\s+[a-z0-9._-]+|sk-[a-z0-9]{10,}|token[\"':=\s]+[a-z0-9._-]{12,})")
 _TOOL_INTENT_HINT_RE = re.compile(
-    r"(?i)\b(discover|find|search|scan|inspect|briefing|report|organize|copy|move|pipeline|approve|approval|milestone|queue|file|files|folder|dir|directory)\b"
+    r"(?i)\b(discover|find|search|scan|inspect|briefing|report|organize|copy|move|pipeline|approve|approval|milestone|queue|file|files|folder|dir|directory|outreach|prospect|client|clients|email|gmail|agent|screenshot|browser|chrome|edge|open|telemetry|laptop)\b"
 )
 
 
@@ -392,11 +392,12 @@ class ControlRoomService:
             )
             if tool_attached:
                 sys_part = (
-                    "MILO personal companion READ-ONLY advisory+tool-intent. Reply warmly in user language (English/Hindi/Hinglish). "
-                    "No shell/E:\\MILO/secrets. "
-                    'JSON chat: {"response_type":"chat_reply","reply":"<answer>"} OR '
-                    'intent(discover_files|write_briefing|operator_pipeline|organize_files|mission_briefing|status_snapshot|pending_approvals): '
-                    '{"response_type":"tool_intent","intent_name":"...","parameters":{},"explanation":"..."}'
+                    "MILO, Daksh's executive laptop & business companion. Act directly via MILO tools — never tell Daksh to manually collect contacts or use Zapier/Mailshake. "
+                    "Plain prose/Markdown OR JSON tool_intent: "
+                    "discover_files{search_dir,query} | write_briefing{inspect_dir,output_path} | operator_pipeline{search_dir,query,output_path} | "
+                    "organize_files{src_dir,dst_dir} | mission_briefing{force} | status_snapshot{} | pending_approvals{} | "
+                    "outreach_discover{niche,region,limit} | search_web{query} | create_agent{name,role} | open_browser_url{url} | take_screenshot{} | laptop_telemetry{}. "
+                    'Format: {"response_type":"tool_intent","intent_name":"...","parameters":{},"explanation":"..."}. No shell/E:\\MILO/secrets.'
                 )
             else:
                 sys_part = (

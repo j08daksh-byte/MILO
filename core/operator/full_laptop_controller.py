@@ -297,15 +297,17 @@ class FullLaptopController:
         max_results: int = 8,
         fetcher: Optional[Callable[[str], str]] = None,
     ) -> Dict[str, Any]:
-        """Search the public web ($0.00 DuckDuckGo HTML) returning structured title/url/snippet records."""
+        """Search the public web ($0.00 DuckDuckGo HTML with Bing fallback) returning title/url/snippet records."""
+        import base64
         import sys
         clean_q = " ".join(str(query or "").split()).strip()
         if not clean_q:
             raise ValueError("Search query cannot be empty.")
-        limit = max(1, min(int(max_results), 15))
+        limit = max(1, min(int(max_results), 20))
         search_url = f"https://html.duckduckgo.com/html/?q={quote_plus(clean_q)}"
         html = ""
         err_msg = ""
+        used_engine = "duckduckgo"
         if fetcher is not None:
             html = fetcher(search_url)
         else:
@@ -317,23 +319,25 @@ class FullLaptopController:
                     timeout=8.0,
                     headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) MILO-Companion/1.0"},
                 )
-                resp.raise_for_status()
-                self._validate_public_url(resp.url)
-                html = resp.text
+                if resp.status_code == 200:
+                    self._validate_public_url(resp.url)
+                    html = resp.text
+                else:
+                    err_msg = f"DDG HTTP {resp.status_code}"
             except Exception as exc:
                 err_msg = str(exc)[:180]
 
-        results: List[Dict[str, str]] = []
-        if html:
-            for base in (self.ws, Path(__file__).resolve().parent.parent.parent):
-                deps = base / "data" / "py_deps"
-                if deps.is_dir() and str(deps) not in sys.path:
-                    sys.path.insert(0, str(deps))
-            from bs4 import BeautifulSoup
+        for base in (self.ws, Path(__file__).resolve().parent.parent.parent):
+            deps = base / "data" / "py_deps"
+            if deps.is_dir() and str(deps) not in sys.path:
+                sys.path.insert(0, str(deps))
+        from bs4 import BeautifulSoup
 
+        results: List[Dict[str, str]] = []
+        seen_urls: set[str] = set()
+        if html:
             soup = BeautifulSoup(html, "html.parser")
             blocks = soup.select(".result, .web-result, article") or soup.select("a.result__a")
-            seen_urls: set[str] = set()
             for blk in blocks:
                 a_tag = blk if blk.name == "a" else (blk.select_one("a.result__a") or blk.select_one("a[href]"))
                 if not a_tag:
@@ -353,7 +357,53 @@ class FullLaptopController:
                 if len(results) >= limit:
                     break
 
-        return {"query": clean_q, "count": len(results), "results": results, "error": err_msg}
+        # Automatic Bing web fallback when DuckDuckGo returns HTTP 202 anti-bot or zero results
+        if not results and fetcher is None:
+            try:
+                import requests
+                bing_url = f"https://www.bing.com/search?q={quote_plus(clean_q)}&count={min(25, limit * 2)}"
+                self._validate_public_url(bing_url)
+                b_resp = requests.get(
+                    bing_url,
+                    timeout=8.0,
+                    headers={
+                        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+                        "Accept-Language": "en-US,en;q=0.9",
+                    },
+                )
+                if b_resp.status_code == 200:
+                    used_engine = "bing"
+                    err_msg = ""
+                    b_soup = BeautifulSoup(b_resp.text, "html.parser")
+                    for li in b_soup.select("li.b_algo"):
+                        a_tag = li.select_one("h2 a")
+                        if not a_tag:
+                            continue
+                        href = str(a_tag.get("href") or "").strip()
+                        if "bing.com/ck/a" in href:
+                            qs = parse_qs(urlparse(href).query)
+                            val = (qs.get("u") or [""])[0]
+                            if val.startswith("a1"):
+                                b64 = val[2:] + "=" * ((-len(val[2:])) % 4)
+                                try:
+                                    dec = base64.urlsafe_b64decode(b64.encode("ascii")).decode("utf-8", errors="ignore")
+                                    if dec.startswith(("http://", "https://")):
+                                        href = dec
+                                except Exception:
+                                    pass
+                        if not href.startswith(("http://", "https://")) or href in seen_urls:
+                            continue
+                        seen_urls.add(href)
+                        title = " ".join(a_tag.get_text(" ", strip=True).split())[:140]
+                        snip_el = li.select_one(".b_caption p") or li.select_one("p")
+                        snippet = " ".join(snip_el.get_text(" ", strip=True).split())[:260] if snip_el else ""
+                        results.append({"title": title, "url": href, "snippet": snippet})
+                        if len(results) >= limit:
+                            break
+            except Exception as b_exc:
+                err_msg = err_msg or str(b_exc)[:180]
+
+        return {"query": clean_q, "engine": used_engine, "count": len(results), "results": results, "error": err_msg}
 
     def summarize_webpage(
         self,

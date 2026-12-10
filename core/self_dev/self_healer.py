@@ -149,7 +149,7 @@ class SelfHealerWatchdog:
             cause = "Model provider hit rate/quota limit (429)."
             solution = "Rotate to backup account (`rotate account <provider>: <email>`) or switch to local/Groq free tier."
             auto_fix = "AccountPoolRotator & ModelRouter handle automatic fallback."
-        elif "is not defined" in low or "referenceerror" in low or "syntaxerror" in low:
+        elif ("is not defined" in low and not re.search(r"name\s+'[^']+'\s+is\s+not\s+defined", low)) or "referenceerror" in low or "syntaxerror" in low:
             cause = "Frontend JavaScript variable/syntax mismatch."
             solution = "Run `node --check core/control_room/static/app.js`, fix missing declaration, and hard-refresh browser."
             auto_fix = "Static asset check available in `run_full_system_audit()`."

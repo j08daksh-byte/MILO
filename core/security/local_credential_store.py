@@ -526,6 +526,99 @@ class LocalCredentialStore:
             self._write_vault(entries)
         return {"provider_id": pid, "removed": existed}
 
+    def save_mail_config(
+        self,
+        *,
+        email_address: str,
+        app_password: str,
+        smtp_host: str = "smtp.gmail.com",
+        smtp_port: int = 587,
+        imap_host: str = "imap.gmail.com",
+    ) -> Dict[str, Any]:
+        """Store Gmail/SMTP+IMAP credentials encrypted locally via Windows DPAPI."""
+        addr = str(email_address or "").strip().lower()
+        pwd = str(app_password or "").strip().replace(" ", "")
+        if "@" not in addr or "." not in addr.split("@", 1)[-1]:
+            raise ValueError("Please enter a valid email address.")
+        if len(pwd) < 8 or pwd.upper().startswith(("YOUR_", "PLACEHOLDER", "REDACTED")):
+            raise ValueError("Please enter a valid app password (at least 8 characters).")
+        protected = _dpapi_protect(pwd.encode("utf-8"))
+        entries = self._read_vault()
+        entries["__mail_config__"] = {
+            "email": addr,
+            "smtp_host": str(smtp_host or "smtp.gmail.com").strip(),
+            "smtp_port": int(smtp_port or 587),
+            "imap_host": str(imap_host or "imap.gmail.com").strip(),
+            "dpapi_b64": base64.b64encode(protected).decode("ascii"),
+            "updated_at": datetime.now(timezone.utc).isoformat(),
+        }
+        self._write_vault(entries)
+        return {
+            "configured": True,
+            "email": addr,
+            "smtp_host": entries["__mail_config__"]["smtp_host"],
+            "imap_host": entries["__mail_config__"]["imap_host"],
+        }
+
+    def get_mail_config(
+        self,
+        *,
+        environ: Optional[Mapping[str, str]] = None,
+        include_secret: bool = False,
+    ) -> Dict[str, Any]:
+        """Return configured SMTP/IMAP status; secret only populated for internal mail clients."""
+        env = environ if environ is not None else os.environ
+        smtp_host = str(env.get("MILO_SMTP_HOST") or "").strip()
+        smtp_user = str(env.get("MILO_SMTP_USER") or "").strip()
+        smtp_pass = str(env.get("MILO_SMTP_PASS") or "").strip()
+        smtp_port = int(env.get("MILO_SMTP_PORT") or 587)
+        imap_host = str(env.get("MILO_IMAP_HOST") or smtp_host.replace("smtp.", "imap.") or "").strip()
+        imap_user = str(env.get("MILO_IMAP_USER") or smtp_user or "").strip()
+        imap_pass = str(env.get("MILO_IMAP_PASS") or smtp_pass or "").strip()
+        if smtp_host and smtp_user and smtp_pass:
+            out: Dict[str, Any] = {
+                "configured": True,
+                "email": smtp_user,
+                "smtp_host": smtp_host,
+                "smtp_port": smtp_port,
+                "imap_host": imap_host,
+                "source": "environment",
+            }
+            if include_secret:
+                out["smtp_pass"] = smtp_pass
+                out["imap_user"] = imap_user
+                out["imap_pass"] = imap_pass
+            return out
+        if environ is None:
+            entries = self._read_vault()
+            rec = entries.get("__mail_config__")
+            if isinstance(rec, dict) and rec.get("email") and rec.get("dpapi_b64"):
+                out = {
+                    "configured": True,
+                    "email": str(rec.get("email") or ""),
+                    "smtp_host": str(rec.get("smtp_host") or "smtp.gmail.com"),
+                    "smtp_port": int(rec.get("smtp_port") or 587),
+                    "imap_host": str(rec.get("imap_host") or "imap.gmail.com"),
+                    "source": "local_dpapi_vault",
+                }
+                if include_secret:
+                    try:
+                        raw_p = _dpapi_unprotect(base64.b64decode(rec["dpapi_b64"])).decode("utf-8")
+                        out["smtp_pass"] = raw_p
+                        out["imap_user"] = out["email"]
+                        out["imap_pass"] = raw_p
+                    except Exception:
+                        out["configured"] = False
+                return out
+        return {
+            "configured": False,
+            "email": "",
+            "smtp_host": "smtp.gmail.com",
+            "smtp_port": 587,
+            "imap_host": "imap.gmail.com",
+            "source": "unconfigured",
+        }
+
     def get_key(
         self,
         provider_id: str,

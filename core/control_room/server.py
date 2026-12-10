@@ -171,7 +171,15 @@ class OutreachDiscoverBody(BaseModel):
     niche: str = Field(..., min_length=1, max_length=120)
     region: str = Field(default="local", max_length=120)
     scope: str = Field(default="local", pattern="^(local|national|international)$")
-    limit: int = Field(default=6, ge=1, le=10)
+    limit: int = Field(default=6, ge=1, le=30)
+
+
+class MailConfigBody(BaseModel):
+    email_address: str = Field(..., min_length=5, max_length=200)
+    app_password: str = Field(..., min_length=8, max_length=200)
+    smtp_host: str = Field(default="smtp.gmail.com", max_length=120)
+    smtp_port: int = Field(default=587, ge=1, le=65535)
+    imap_host: str = Field(default="imap.gmail.com", max_length=120)
 
 
 class OutreachDraftActionBody(BaseModel):
@@ -890,6 +898,7 @@ def create_app(
             drafts = list(eng._load_json_dict(eng.queue_file).values())
             status["recent_prospects"] = prospects[-12:]
             status["all_drafts"] = drafts[-12:]
+            status["mail_config"] = service.credential_store.get_mail_config(include_secret=False)
             return status
         except Exception as exc:
             raise _map_domain_error(exc)
@@ -940,6 +949,26 @@ def create_app(
             from ..connectors.remote_and_mail_bridge import ImapInboxWatcher
 
             return ImapInboxWatcher(service.ws).poll_live_imap(limit=10)
+        except Exception as exc:
+            raise _map_domain_error(exc)
+
+    @app.get("/api/outreach/mail-config")
+    def api_outreach_mail_config_get():
+        try:
+            return service.credential_store.get_mail_config(include_secret=False)
+        except Exception as exc:
+            raise _map_domain_error(exc)
+
+    @app.post("/api/outreach/mail-config")
+    def api_outreach_mail_config_save(body: MailConfigBody):
+        try:
+            return service.credential_store.save_mail_config(
+                email_address=body.email_address,
+                app_password=body.app_password,
+                smtp_host=body.smtp_host,
+                smtp_port=body.smtp_port,
+                imap_host=body.imap_host,
+            )
         except Exception as exc:
             raise _map_domain_error(exc)
 

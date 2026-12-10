@@ -167,6 +167,12 @@ ALLOWED_AI_TOOL_INTENTS = frozenset({
     "mission_briefing",
     "status_snapshot",
     "pending_approvals",
+    "outreach_discover",
+    "create_agent",
+    "search_web",
+    "open_browser_url",
+    "take_screenshot",
+    "laptop_telemetry",
 })
 
 
@@ -865,6 +871,26 @@ class MiloChatService:
             except PermissionError as sec_err:
                 return (f"Blocked: {sec_err}", "safety_refusal", 0, {"supported": False})
 
+        if re.fullmatch(r"(?:open\s+gmail|launch\s+gmail|gmail\s+kholo)[.?!]*", lower):
+            import webbrowser
+            webbrowser.open("https://mail.google.com")
+            return (
+                "Opened **Gmail** (`https://mail.google.com`) in your default browser on this laptop.",
+                "deterministic_operator_browser",
+                0,
+                {"opened_url": "https://mail.google.com", "milo_status": "done"},
+            )
+
+        if re.fullmatch(r"(?:take\s+(?:a\s+)?screenshot|screenshot\s*(?:lo|lelo|capture)?)[.?!]*", lower):
+            from ..operator.full_laptop_controller import FullLaptopController
+            sc = FullLaptopController(self.ws).take_screenshot()
+            return (
+                f"Captured live screenshot on your laptop -> `{sc.get('path')}`.",
+                "deterministic_operator_screenshot",
+                0,
+                {**sc, "milo_status": "done"},
+            )
+
         m_app_launch = re.fullmatch(
             r"(?:open|launch)\s+(notepad|calculator|calc|paint|mspaint|explorer|chrome|edge|msedge|vscode|code)[.?!]*",
             lower,
@@ -999,25 +1025,50 @@ class MiloChatService:
             re.IGNORECASE,
         )
         m_nat_outreach = None
+        req_limit = 8
         if not m_find_clients:
+            m_cnt = re.search(r"\b(\d{1,2})\s+(?:clients?|businesses|prospects?|leads?|contacts?|shops?|stores?)\b", lower)
+            if m_cnt:
+                req_limit = max(6, min(30, int(m_cnt.group(1))))
             has_outreach_goal = bool(re.search(
-                r"\b(?:cold\s*e?mail|cold\s*mail|outreach|prospects?|leads?|customers?|costomers|suromers|businesses?|stores?|shops?|brands?)\b",
+                r"\b(?:cold\s*e?mail|cold\s*mail|outreach|prospects?|leads?|customers?|costomers|suromers|businesses?|stores?|shops?|brands?|clients?)\b",
                 lower,
             ))
             has_action_verb = bool(re.search(
-                r"\b(?:find|search|scan|start|run|want\s+to|message|whoom|whom|around|target)\b",
+                r"\b(?:find|search|scan|start|run|want\s+to|message|email|mail|whoom|whom|around|target|automate|without\s+website|dont\s+have\s+website)\b",
                 lower,
             ))
+            # Avoid stealing introductory freelance pitch/meta-questions unless executing with a city/count
+            is_capability_ask_only = bool(re.match(r"^(?:can|could|will)\s+you\s+", lower)) and not any(
+                w in lower for w in ("automate", "on google", "no website", "dont have website", "of ", "in ", "around ", "30 ", "gmail")
+            )
             m_loc = re.search(
-                r"\b(?:around\s+(?:people|folks|shops|stores|businesses|clients|customers)\s+of|in|across|around)\s+([a-z][a-z\s]{1,24}?)(?=\s+(?:rn|right\s+now|and|tell|who|whoom|whom|keep|for|so|to|please)\b|[,.?!]|$)",
+                r"\b(?:around\s+(?:people|folks|shops|stores|businesses|clients|customers)\s+of|(?:clients?|businesses|shops|stores|customers|leads|people)\s+(?:of|in|from|around)|in|across|around)\s+([a-z][a-z\s]{1,24}?)(?=\s+(?:rn|right\s+now|and|they|then|who|whoom|whom|keep|for|so|to|please|that)\b|[,.?!]|$)",
                 lower,
             )
-            if has_outreach_goal and has_action_verb and m_loc:
-                cand_loc = m_loc.group(1).strip()
-                if cand_loc not in ("this", "that", "ind", "my", "the", "local", "your", "some", "india", "general"):
-                    m_nat_outreach = cand_loc
-                elif cand_loc == "india":
-                    m_nat_outreach = "India"
+            cand_loc = m_loc.group(1).strip() if m_loc else ""
+            if cand_loc in ("this", "that", "ind", "my", "the", "local", "your", "some", "general", "it", "google"):
+                cand_loc = ""
+            is_intro_role = bool(re.search(r"\b(?:i\s+am\s+a\s+(?:website\s+)?freelans?c?|i\s+freelanc\w*)", lower)) and not cand_loc
+            # Also handle follow-ups like "cannot milo automate and do this thing on its own ??" after outreach context
+            ctx_region = ""
+            ctx_is_outreach = False
+            if not cand_loc and (has_outreach_goal or "automate" in lower or "this thing" in lower or "without website" in lower or "dont have website" in lower):
+                try:
+                    hist_m = self.list_messages(limit=6, thread_id=thread_id, lane=lane)
+                    hist_txt = " ".join(str(hm.get("content") or "") for hm in hist_m).lower()
+                    if any(w in hist_txt for w in ("website", "cold mail", "outreach", "prospect", "client", "business", "indore", "jaipur")):
+                        ctx_is_outreach = True
+                        hm_loc = re.search(r"\b(?:in|of|around)\s+(indore|jaipur|pune|mumbai|delhi|bangalore|bengaluru|ahmedabad|surat|hyderabad|chennai|bhopal|india|dubai)\b", hist_txt)
+                        if hm_loc:
+                            ctx_region = hm_loc.group(1)
+                except Exception:
+                    pass
+            if not is_capability_ask_only and not is_intro_role and (
+                (has_outreach_goal and has_action_verb and (cand_loc or "dont have website" in lower or "no website" in lower or "on google" in lower or "gmail" in lower or req_limit > 8))
+                or ("automate" in lower and "on its own" in lower and ctx_is_outreach)
+            ):
+                m_nat_outreach = cand_loc or ctx_region or "Indore"
         if m_find_clients or m_nat_outreach:
             from ..business.marketing_engine import ClientOutreachEngine
             if m_find_clients:
@@ -1032,10 +1083,10 @@ class MiloChatService:
                 elif any(w in lower for w in ("restaurant", "cafe", "bakery")):
                     niche = "restaurants and cafes"
                 else:
-                    niche = "local businesses needing websites"
+                    niche = "local boutiques, shops, and businesses needing websites"
             scope = "international" if any(w in region.lower() for w in ("usa", "uk", "dubai", "global", "international", "europe", "canada")) else "local"
             eng = ClientOutreachEngine(self.ws)
-            res = eng.discover_website_prospects(niche=niche, region=region, scope=scope, limit=6)
+            res = eng.discover_website_prospects(niche=niche, region=region, scope=scope, limit=req_limit)
             staged_drafts = []
             for p in res.get("prospects", []):
                 emails = p.get("public_emails") or []
@@ -1050,45 +1101,65 @@ class MiloChatService:
                         staged_drafts.append(d_obj)
                     except Exception:
                         pass
-            smtp_ready = bool(os.environ.get("MILO_SMTP_HOST") and os.environ.get("MILO_SMTP_USER"))
+            try:
+                from ..security.local_credential_store import LocalCredentialStore
+                smtp_ready = bool(LocalCredentialStore(self.ws).get_mail_config(include_secret=False).get("configured"))
+            except Exception:
+                smtp_ready = bool(os.environ.get("MILO_SMTP_HOST") and os.environ.get("MILO_SMTP_USER"))
+            csv_rel = res.get("csv_export_path") or ""
             lines = [
-                f"**Website Prospect Scan & Outreach Plan — `{niche}` ({region}, {scope}):**",
-                f"- **What MILO did:** Scanned public web listings — found **{res['discovered_count']}** candidate(s), captured **{res['emails_found_count']}** public email(s), and queued **{len(staged_drafts)}** personalized draft(s) at **$0.00**.",
+                f"**Done — Live Business Discovery in {region} (`{res['discovered_count']}` found)**",
+                f"- **What MILO actually executed on your laptop:** Searched OpenStreetMap + live web listings for **{niche}** in **{region}**, verified website gaps, queued **{len(staged_drafts)}** email draft(s)" + (f", and exported **`{csv_rel}`**" if csv_rel else "") + ".",
             ]
-            for idx_p, p in enumerate(res.get("prospects", [])[:5], 1):
-                em_txt = p["public_emails"][0] if p["public_emails"] else (p.get("website") or "no public email exposed yet")
-                lines.append(f"{idx_p}. **{p['company']}** — `{p['site_gap']}` (`{em_txt}`) · Fit `{p['fit_score']}/100`")
+            for idx_p, p in enumerate(res.get("prospects", [])[:12], 1):
+                contact_bits = []
+                if p.get("public_emails"):
+                    contact_bits.append(p["public_emails"][0])
+                if p.get("phone"):
+                    contact_bits.append(f"Phone: {p['phone']}")
+                if p.get("url"):
+                    contact_bits.append(p["url"])
+                if not contact_bits:
+                    contact_bits.append("no public email/site listed")
+                addr_note = f" — {p['address'][:65]}" if p.get("address") else ""
+                lines.append(f"{idx_p}. **{p['company']}** · `{p['site_gap']}` · {' | '.join(contact_bits)}{addr_note}")
             if not res.get("prospects"):
-                lines.append(f"- No public business websites with open email turned up on that first scan for **{region}** yet — try a tighter niche like `find website clients: clothing boutiques in {region}` or `find website clients: jewellery shops in {region}`.")
+                lines.append(f"- No public listings returned on this query yet for **{region}** — try specifying a business category like `boutiques in {region}` or `clinics in {region}`.")
             lines.extend([
                 "",
-                "**Sample Outreach Message (short, natural, non-salesy):**",
+                "**Ready-to-Send Personalized Pitch:**",
                 "```",
-                f"Subject: Quick thought on {region} store orders online",
+                f"Subject: Quick thought on online orders for [Business Name]",
                 "",
                 "Hi [Name],",
                 "",
-                f"Saw your business in {region}. A lot of local shoppers search Google first before visiting — if someone wants to browse your catalog or order directly on WhatsApp/UPI, having a fast product site makes that easy.",
+                f"Saw [Business Name] in {region}. A lot of local customers check Google first before visiting — a fast site with WhatsApp/UPI ordering makes it easy for them to browse and buy from you directly.",
                 "",
-                "I help local brands set up simple e-commerce stores (domain, Google listing, and mobile checkout included). Happy to mock up a 1-page preview idea for you if useful — zero pressure.",
+                "I build simple, mobile-ready websites for local brands (domain, hosting, and Google indexing included). Want me to send a quick 1-page mockup idea?",
                 "",
                 "Best,",
                 "Daksh",
                 "```",
             ])
-            if staged_drafts:
-                lines.append(f"\n- **Status — Waiting on Your Approval:** Review & approve queued draft `{staged_drafts[0]['draft_id']}` below before anything sends externally" + ("" if smtp_ready else " (and set `MILO_SMTP_HOST`/`MILO_SMTP_USER`/`MILO_SMTP_PASS` when you want emails sent live)."))
+            if staged_drafts and smtp_ready:
+                lines.append(f"\n- **Waiting on You:** Gmail is connected. Click **Approve & Send Draft** below to start sending, and MILO's inbox watcher will auto-reply and shortlist warm leads.")
+                milo_state = "needs_approval"
+            elif staged_drafts:
+                lines.append(f"\n- **Next Step for Auto-Gmail Sending:** Drafts are ready below — MILO already scanned the prospects! To send automatically from your Gmail & monitor replies 24/7, save your Gmail + App Password once in **Business -> Gmail Auto-Send Setup** (encrypted locally via DPAPI), or open Gmail directly below.")
                 milo_state = "needs_approval"
             else:
-                lines.append("\n- **Status — Done (Your Turn Next):** Nothing was sent externally. Tell me a specific category (e.g. `boutiques`, `jewellery`, `cafes` in " + region + ") or paste any business email to draft a ready pitch.")
+                lines.append(
+                    f"\n- **Status:** Found **{res['discovered_count']}** local businesses in **{region}** (saved to **`{csv_rel or 'outreach_prospects.json'}`**). Most small local shops without websites don't publish a public email yet — so MILO captured their address/phone, and once you save your Gmail App Password in **Business -> Gmail Auto-Send Setup**, any email leads send automatically upon your approval."
+                )
                 milo_state = "done"
             meta_out = {
                 **res,
                 "staged_drafts": staged_drafts,
                 "milo_status": milo_state,
                 "suggested_actions": [
-                    {"label": "Open Business Outreach", "view": "business"},
-                    {"label": "Make recurring agent for this", "prompt": f"create an agent for {niche} outreach in {region}"},
+                    {"label": "Open Business & Gmail Setup", "view": "business"},
+                    {"label": "Open Gmail in Browser", "prompt": "open gmail"},
+                    {"label": "Make Recurring Agent", "prompt": f"create an agent for {niche} outreach in {region}"},
                 ],
             }
             if staged_drafts:
@@ -3960,6 +4031,50 @@ class MiloChatService:
                 f"pending_proposals=`{len(snapshot.get('pending_proposals') or [])}`"
             )
             mode, meta = "ai_tool_intent", {"runner_state": health.get("state")}
+        elif intent_name == "outreach_discover":
+            from ..business.marketing_engine import ClientOutreachEngine
+            niche = str(params.get("niche") or "local businesses needing websites")
+            region = str(params.get("region") or "Indore")
+            req_lim = max(1, min(int(params.get("limit") or 8), 30))
+            res = ClientOutreachEngine(self.ws).discover_website_prospects(niche=niche, region=region, scope="local", limit=req_lim)
+            lines = [f"**Live Prospect Discovery ({region}, {res['discovered_count']} found):**"]
+            for idx_p, p in enumerate(res.get("prospects", [])[:10], 1):
+                contact = (p.get("public_emails") or [p.get("phone") or p.get("url") or "listing only"])[0]
+                lines.append(f"{idx_p}. **{p['company']}** · `{p['site_gap']}` (`{contact}`)")
+            reply, mode, meta = "\n".join(lines), "ai_tool_intent", {**res, "milo_status": "done"}
+        elif intent_name == "create_agent":
+            from ..business.creator_pipeline import AgentOrchestrator
+            desc = str(params.get("role") or params.get("name") or "Specialist Agent").strip()
+            slug = re.sub(r"[^a-z0-9]+", "_", str(params.get("name") or desc).lower()).strip("_")[:28] or "custom_agent"
+            ag = AgentOrchestrator(self.ws).spawn_agent(name=slug, role=desc[:72], capabilities=list(params.get("capabilities") or [desc[:50]]))
+            reply = f"Created MILO agent **`{ag['name']}`** ({ag['role']}). Open **Agents** to run it."
+            mode, meta = "ai_tool_intent", {**ag, "milo_status": "done"}
+        elif intent_name == "search_web":
+            from ..operator.full_laptop_controller import FullLaptopController
+            q = str(params.get("query") or cleaned).strip()
+            sr = FullLaptopController(self.ws).search_web(q, max_results=6)
+            lines = [f"**Live Web Search (`{sr['count']}` results via `{sr.get('engine', 'web')}`):**"]
+            for it in sr.get("results", []):
+                lines.append(f"- [{it['title']}]({it['url']}): {it['snippet']}")
+            reply, mode, meta = "\n".join(lines), "ai_tool_intent", {**sr, "milo_status": "done"}
+        elif intent_name == "open_browser_url":
+            import webbrowser
+            from ..operator.full_laptop_controller import FullLaptopController
+            raw_url = str(params.get("url") or "https://mail.google.com").strip()
+            safe_u = FullLaptopController._validate_public_url(raw_url)
+            webbrowser.open(safe_u)
+            reply, mode, meta = f"Opened `{safe_u}` in your default browser.", "ai_tool_intent", {"opened_url": safe_u, "milo_status": "done"}
+        elif intent_name == "take_screenshot":
+            from ..operator.full_laptop_controller import FullLaptopController
+            sc = FullLaptopController(self.ws).take_screenshot()
+            reply, mode, meta = f"Captured desktop screenshot -> `{sc.get('path')}`.", "ai_tool_intent", {**sc, "milo_status": "done"}
+        elif intent_name == "laptop_telemetry":
+            from ..operator.full_laptop_controller import FullLaptopController
+            ctrl = FullLaptopController(self.ws)
+            tel = ctrl.get_laptop_telemetry()
+            apps = ctrl.list_running_apps(limit=8)
+            reply = f"**Laptop Telemetry:** RAM {tel.get('memory_percent', '?')}% used · Top running apps: {', '.join(a['name'] for a in apps.get('apps', [])[:6])}"
+            mode, meta = "ai_tool_intent", {**tel, **apps, "milo_status": "done"}
         else:  # pending_approvals
             pending_props = snapshot.get("pending_proposals") or []
             reply = f"**Verified Pending Approvals:** `{len(pending_props)}` proposal(s) awaiting review."
