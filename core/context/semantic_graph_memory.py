@@ -92,6 +92,31 @@ class SemanticGraphMemory:
             )
         return {"memory_id": mid, "namespace": namespace, "text": clean, "tags": tag_list, "created_at": now}
 
+    def forget_by_thread_or_texts(self, *, thread_id: str, texts: Optional[List[str]] = None) -> int:
+        """Delete memories tagged with thread_id or matching deleted chat message texts."""
+        clean_tid = str(thread_id or "").strip()
+        clean_texts = {str(t or "").strip() for t in (texts or []) if str(t or "").strip()}
+        if not clean_tid and not clean_texts:
+            return 0
+        removed = 0
+        with self._connect() as conn:
+            rows = conn.execute("SELECT memory_id, text, tags_json FROM memories").fetchall()
+            to_delete: List[str] = []
+            for r in rows:
+                mid = str(r["memory_id"])
+                txt = str(r["text"] or "").strip()
+                try:
+                    tags = [str(x) for x in json.loads(r["tags_json"] or "[]")]
+                except Exception:
+                    tags = []
+                if (clean_tid and clean_tid in tags) or (txt and txt in clean_texts):
+                    to_delete.append(mid)
+            for mid in to_delete:
+                conn.execute("DELETE FROM memories WHERE memory_id = ?", (mid,))
+                conn.execute("DELETE FROM memories_fts WHERE memory_id = ?", (mid,))
+                removed += 1
+        return removed
+
     def link_entities(
         self,
         *,

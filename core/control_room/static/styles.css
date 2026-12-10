@@ -3103,3 +3103,28 @@ body.op-calm-mode .op-water-flow {
   opacity: 1;
   color: #f5c451;
 }
+
+.thread-del-btn {
+  background: transparent;
+  border: none;
+  color: var(--text-secondary);
+  cursor: pointer;
+  padding: 4px 5px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  opacity: 0;
+  border-radius: 6px;
+  transition: opacity 140ms ease, color 140ms ease, background 140ms ease;
+}
+
+.thread-nav-row:hover .thread-del-btn,
+.thread-del-btn:focus-visible {
+  opacity: 0.78;
+}
+
+.thread-del-btn:hover {
+  opacity: 1 !important;
+  color: #f87171;
+  background: rgba(248, 113, 113, 0.12);
+}

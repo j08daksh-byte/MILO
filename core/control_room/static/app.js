@@ -710,6 +710,35 @@
           }
         });
         row.appendChild(pinBtn);
+
+        const delBtn = document.createElement("button");
+        delBtn.type = "button";
+        delBtn.className = "thread-del-btn";
+        delBtn.title = "Delete chat & clear from memory";
+        delBtn.setAttribute("aria-label", "Delete chat");
+        delBtn.innerHTML = "<svg viewBox='0 0 20 20' width='13' height='13' fill='none'><path d='M5.5 6.5h9M8 6.5V5a1 1 0 0 1 1-1h2a1 1 0 0 1 1 1v1.5M7 6.5l.6 8.5a1 1 0 0 0 1 .9h2.8a1 1 0 0 0 1-.9l.6-8.5' stroke='currentColor' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'/></svg>";
+        delBtn.addEventListener("click", async (ev) => {
+          ev.stopPropagation();
+          const res = await openConfirmModal({
+            title: "Delete Chat",
+            message: `Delete "${t.title || "Conversation"}" and remove it from MILO's memory?`,
+            submitLabel: "Delete",
+            danger: true,
+          });
+          if (!res || !res.confirmed) return;
+          try {
+            const out = await apiFetch(`/api/chat/threads/${encodeURIComponent(t.thread_id)}`, {
+              method: "DELETE",
+            });
+            state.activeThreadId = out.active_thread_id || null;
+            await loadChat();
+            if (state.activeView === "chat") renderChat();
+            showToast("Chat deleted and cleared from memory.");
+          } catch (err) {
+            showToast(err.message, true);
+          }
+        });
+        row.appendChild(delBtn);
         wrap.appendChild(row);
       }
     };

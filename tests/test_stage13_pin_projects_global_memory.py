@@ -58,3 +58,23 @@ def test_chatgpt_minimal_composer_and_no_clutter() -> None:
     assert "body.op-light-glass .surface" in css
     assert "body.op-light-glass .toggle-row" in css
     assert "body.op-light-glass .composer-send-circle" in css
+    assert "thread-del-btn" in js
+    assert "thread-del-btn" in css
+
+
+def test_delete_chat_thread_purges_messages_and_memory(tmp_path: Path) -> None:
+    svc = MiloChatService(tmp_path, lambda: {}, lambda _=None: {}, lambda *a, **k: {})
+    t = svc.create_thread(title="Secret Scratch Chat")["thread"]
+    tid = t["thread_id"]
+    svc.handle_user_message("remember my temp secret code 9944", thread_id=tid, allow_ai=False)
+    SemanticGraphMemory(tmp_path).remember(text="temp secret code 9944", tags=[tid])
+
+    assert any(x["thread_id"] == tid for x in svc.list_threads(lane="personal")["threads"])
+    assert len(SemanticGraphMemory(tmp_path).semantic_search("9944")["memories"]) >= 1
+
+    res = svc.delete_thread(thread_id=tid, purge_memory=True)
+    assert res["deleted_thread_id"] == tid
+    assert res["deleted_messages_count"] >= 2
+    assert res["purged_memories_count"] >= 1
+    assert not any(x["thread_id"] == tid for x in svc.list_threads(lane="personal")["threads"])
+    assert len(SemanticGraphMemory(tmp_path).semantic_search("9944")["memories"]) == 0

@@ -442,6 +442,76 @@ class MiloChatService:
             self.threads_path.write_text(json.dumps(reg, indent=2, ensure_ascii=False), encoding="utf-8")
             return dict(reg["threads"][thread_id])
 
+    def delete_thread(self, *, thread_id: str, purge_memory: bool = True) -> Dict[str, Any]:
+        """Delete a personal conversation thread, its messages, and linked semantic memories."""
+        tid = str(thread_id or "").strip()
+        if tid == "THR-ARCHIVE-DEV-TEST":
+            raise PermissionError("Preserved dev/synthetic audit archive cannot be deleted.")
+        now_iso = datetime.now(timezone.utc).isoformat()
+        with cross_process_file_lock(self.lock_path):
+            tagged = self._assign_legacy_thread(self._read_all_raw_entries())
+            reg = self._load_thread_registry(tagged)
+            if tid not in reg["threads"]:
+                raise KeyError(f"Thread '{tid}' not found.")
+            if reg["threads"][tid].get("lane") == "dev_synthetic":
+                raise PermissionError("Preserved dev/synthetic audit archive cannot be deleted.")
+
+            kept_entries: List[Dict[str, Any]] = []
+            deleted_texts: List[str] = []
+            for entry in tagged:
+                if str(entry.get("thread_id") or "") == tid:
+                    txt = str(entry.get("content") or "").strip()
+                    if txt:
+                        deleted_texts.append(txt)
+                else:
+                    kept_entries.append(entry)
+
+            self.history_path.parent.mkdir(parents=True, exist_ok=True)
+            serialized = "\n".join(json.dumps(e, ensure_ascii=False) for e in kept_entries)
+            if serialized:
+                serialized += "\n"
+            self.history_path.write_text(serialized, encoding="utf-8")
+
+            del reg["threads"][tid]
+            if reg.get("active_thread_id") == tid:
+                remaining_personal = [
+                    t for t in reg["threads"].values() if t.get("lane") == "personal"
+                ]
+                remaining_personal.sort(key=lambda t: str(t.get("updated_at") or ""), reverse=True)
+                if remaining_personal:
+                    reg["active_thread_id"] = remaining_personal[0]["thread_id"]
+                else:
+                    new_tid = f"THR-{uuid.uuid4().hex[:8].upper()}"
+                    reg["threads"][new_tid] = {
+                        "thread_id": new_tid,
+                        "title": "New conversation",
+                        "lane": "personal",
+                        "archived": False,
+                        "created_at": now_iso,
+                        "updated_at": now_iso,
+                    }
+                    reg["active_thread_id"] = new_tid
+
+            self.threads_path.write_text(json.dumps(reg, indent=2, ensure_ascii=False), encoding="utf-8")
+
+        purged_memories = 0
+        if purge_memory:
+            try:
+                from ..context.semantic_graph_memory import SemanticGraphMemory
+                purged_memories = SemanticGraphMemory(self.ws).forget_by_thread_or_texts(
+                    thread_id=tid,
+                    texts=deleted_texts,
+                )
+            except Exception:
+                purged_memories = 0
+
+        return {
+            "deleted_thread_id": tid,
+            "deleted_messages_count": len(deleted_texts),
+            "purged_memories_count": purged_memories,
+            "active_thread_id": reg["active_thread_id"],
+        }
+
     def create_project(self, *, name: str) -> Dict[str, Any]:
         clean_name = sanitize_text(" ".join(str(name or "").split()))[:60]
         if not clean_name:

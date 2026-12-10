@@ -508,6 +508,13 @@ def create_app(
         except Exception as exc:
             raise _map_domain_error(exc)
 
+    @app.delete("/api/chat/threads/{thread_id}")
+    def api_chat_thread_delete(thread_id: str):
+        try:
+            return service.chat_service.delete_thread(thread_id=thread_id, purge_memory=True)
+        except Exception as exc:
+            raise _map_domain_error(exc)
+
     @app.get("/api/chat/projects")
     def api_chat_projects_list():
         try:
