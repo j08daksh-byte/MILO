@@ -152,27 +152,62 @@ class ImapInboxWatcher:
             return "NOT_NOW"
         return "GENERAL_REPLY"
 
-    def process_incoming_messages(self, messages: List[Dict[str, str]]) -> Dict[str, Any]:
+    _AUTOMATED_SENDER_RE = re.compile(
+        r"(?i)(?:no[-_.]?reply|do[-_.]?not[-_.]?reply|mailer[-_]daemon|postmaster|notifications?@|updates?@|alerts?@|security@|billing@|receipts?@|accounts\.google\.com|googlecommunityteam|facebookmail\.com|instagram\.com|linkedin\.com)"
+    )
+
+    def process_incoming_messages(
+        self,
+        messages: List[Dict[str, str]],
+        *,
+        require_known_lead: bool = False,
+    ) -> Dict[str, Any]:
         processed: List[Dict[str, Any]] = []
+        known_emails: set[str] = set()
+        known_domains: set[str] = set()
+        if require_known_lead:
+            try:
+                for k in self.outreach._load_json_dict(self.outreach.leads_file).keys():
+                    em_k = str(k).strip().lower()
+                    known_emails.add(em_k)
+                    if "@" in em_k:
+                        known_domains.add(em_k.split("@", 1)[1])
+                for d in self.outreach._load_json_dict(self.outreach.queue_file).values():
+                    if d.get("status") == "SENT" and d.get("to_email"):
+                        em_d = str(d["to_email"]).strip().lower()
+                        known_emails.add(em_d)
+                        if "@" in em_d:
+                            known_domains.add(em_d.split("@", 1)[1])
+            except Exception:
+                pass
         for msg in messages:
             sender = str(msg.get("from_email") or "").strip().lower()
             subject = str(msg.get("subject") or "Re: Follow-up").strip()
             body = str(msg.get("body") or "").strip()
+            if not sender or self._AUTOMATED_SENDER_RE.search(sender):
+                processed.append({"from_email": sender, "intent": "IGNORED_AUTOMATED", "draft_id": None})
+                continue
             intent = self.classify_reply(body)
+            s_dom = sender.split("@", 1)[1] if "@" in sender else ""
+            is_known = (sender in known_emails) or (bool(s_dom) and s_dom in known_domains)
+            if require_known_lead and not is_known and intent not in ("INTERESTED", "ASK_PRICE"):
+                processed.append({"from_email": sender, "intent": "IGNORED_NON_LEAD", "draft_id": None})
+                continue
             draft_id = None
-            if sender and intent in ("INTERESTED", "ASK_PRICE", "GENERAL_REPLY"):
+            if intent in ("INTERESTED", "ASK_PRICE", "GENERAL_REPLY"):
                 suggested = (
-                    "Happy to share clear transparent pricing options and a 2-minute live preview link. When works for a quick chat?"
+                    "Happy to share clear pricing and how our team can help your brand stand out. When works for a quick 10-minute call or WhatsApp chat?"
                     if intent == "ASK_PRICE"
-                    else "Great to hear from you! Here is our live local demo summary — let me know which day works best for a quick walkthrough."
+                    else "Thanks for getting back! Let us know a good time for a quick call or WhatsApp chat to walk through ideas for your brand."
                 )
                 draft = self.outreach.draft_reply(
                     from_email=sender,
                     incoming_message=f"{subject}: {body}",
                     reply_goal=suggested,
+                    sender_name="Daksh Jain",
                 )
                 draft_id = draft["draft_id"]
-            processed.append({"from_email": sender, "intent": intent, "draft_id": draft_id})
+            processed.append({"from_email": sender, "intent": intent, "draft_id": draft_id, "body": body, "subject": subject})
         return {"processed_count": len(processed), "results": processed}
 
     @staticmethod
@@ -274,7 +309,7 @@ class ImapInboxWatcher:
             except Exception:
                 pass
 
-        triage_res = self.process_incoming_messages(fetched_msgs) if fetched_msgs else {"processed_count": 0, "results": []}
+        triage_res = self.process_incoming_messages(fetched_msgs, require_known_lead=True) if fetched_msgs else {"processed_count": 0, "results": []}
         return {
             "status": "POLLED",
             "unseen_count": len(ids),

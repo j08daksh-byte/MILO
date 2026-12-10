@@ -281,3 +281,20 @@ def test_natural_outreach_agent_creation_and_json_unwrap(tmp_path: Path) -> None
     ag_chat_now = cl.get("/api/agents/client_outreach_agent/chat", headers=hdrs).json()
     assert len(ag_chat_now["outreach_status"]["shortlisted"]) >= 1
     assert ag_chat_now["outreach_status"]["shortlisted"][0]["reply_draft_body"]
+
+    # 11. ImapInboxWatcher with require_known_lead=True ignores automated noreply & unrelated personal inbox mail
+    from core.connectors.remote_and_mail_bridge import ImapInboxWatcher
+    watcher = ImapInboxWatcher(tmp_path)
+    ClientOutreachEngine(tmp_path).register_leads([{"company": "Real Brand", "email": "reallead@brand.example", "source": "scan"}])
+    imap_res = watcher.process_incoming_messages(
+        [
+            {"from_email": "no-reply@accounts.google.com", "subject": "Terms of Service", "body": "Important update"},
+            {"from_email": "friend@personal.example", "subject": "Dinner tonight?", "body": "Are we meeting?"},
+            {"from_email": "reallead@brand.example", "subject": "Re: Brand website", "body": "Interested! How much does it cost?"},
+        ],
+        require_known_lead=True,
+    )
+    intents = {r["from_email"]: r["intent"] for r in imap_res["results"]}
+    assert intents["no-reply@accounts.google.com"] == "IGNORED_AUTOMATED"
+    assert intents["friend@personal.example"] == "IGNORED_NON_LEAD"
+    assert intents["reallead@brand.example"] == "ASK_PRICE"

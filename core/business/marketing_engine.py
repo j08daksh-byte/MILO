@@ -376,7 +376,7 @@ class ClientOutreachEngine:
         clean_email = from_email.strip().lower()
         clean_msg = sanitize_text(" ".join(incoming_message.split()))[:200]
         clean_goal = sanitize_text(reply_goal.strip())
-        subject = f"Re: Your inquiry ({clean_goal[:45]})"
+        subject = "Re: Quick Website & Brand Discussion"
         body = (
             f"Hi,\n\n"
             f"Thanks for reaching out regarding \"{clean_msg[:100]}\".\n"
