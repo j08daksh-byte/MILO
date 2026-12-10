@@ -64,6 +64,16 @@
     composerDraft: "",
     pendingAttachments: [],
     dictationReviewReady: false,
+    reasoningMode: (() => {
+      try {
+        const m = localStorage.getItem("milo_reasoning_mode");
+        return m === "instant" || m === "deep" || m === "auto" ? m : "auto";
+      } catch {
+        return "auto";
+      }
+    })(),
+    streamingAssistantText: "",
+    streamingPhaseLabel: "",
     autoSpeak: false,
     isSpeaking: false,
     micListening: false,
@@ -1085,7 +1095,7 @@
         const openAgBtn = el("button", "btn btn-accent btn-sm", "Open Agents & Run");
         openAgBtn.type = "button";
         openAgBtn.addEventListener("click", () => {
-          setView("agents");
+          switchView("agents");
         });
         agCard.appendChild(openAgBtn);
         turn.appendChild(agCard);
@@ -1139,6 +1149,24 @@
         actRow.appendChild(cBtn);
         box.appendChild(actRow);
         turn.appendChild(box);
+      }
+
+      if (m.role !== "founder" && m.metadata && Array.isArray(m.metadata.suggested_actions) && m.metadata.suggested_actions.length) {
+        const chipRow = el("div", "chat-followup-chips");
+        for (const act of m.metadata.suggested_actions.slice(0, 3)) {
+          if (!act || !act.label) continue;
+          const chip = el("button", "chat-followup-chip", act.label);
+          chip.type = "button";
+          chip.addEventListener("click", () => {
+            if (act.view && VIEW_LABELS[act.view]) {
+              switchView(act.view);
+            } else if (act.prompt) {
+              sendChatMessage(act.prompt, false);
+            }
+          });
+          chipRow.appendChild(chip);
+        }
+        turn.appendChild(chipRow);
       }
 
       frag.appendChild(turn);
@@ -1267,6 +1295,27 @@
     mainRow.appendChild(ta);
 
     const sendRow = el("div", "composer-actions-inline");
+    const depthMeta = {
+      auto: { label: "Auto", title: "Response depth: Auto (fast for quick chat, deeper for planning/strategy) — click to switch" },
+      instant: { label: "Fast", title: "Response depth: Fast (instant lightweight answers) — click to switch" },
+      deep: { label: "Deep", title: "Response depth: Deep Think (thorough reasoning) — click to switch" },
+    };
+    const depthOrder = ["auto", "instant", "deep"];
+    const curDepth = depthMeta[state.reasoningMode] || depthMeta.auto;
+    const depthBtn = el("button", `btn btn-subtle btn-xs composer-depth-btn${state.reasoningMode === "deep" ? " is-deep" : ""}`, curDepth.label);
+    depthBtn.type = "button";
+    depthBtn.title = curDepth.title;
+    depthBtn.addEventListener("click", () => {
+      const idx = (depthOrder.indexOf(state.reasoningMode) + 1) % depthOrder.length;
+      state.reasoningMode = depthOrder[idx];
+      try { localStorage.setItem("milo_reasoning_mode", state.reasoningMode); } catch {}
+      const info = depthMeta[state.reasoningMode];
+      depthBtn.textContent = info.label;
+      depthBtn.title = info.title;
+      depthBtn.classList.toggle("is-deep", state.reasoningMode === "deep");
+    });
+    sendRow.appendChild(depthBtn);
+
     const stopVoiceBtn = el("button", "btn btn-subtle btn-xs voice-stop-btn", "Stop");
     stopVoiceBtn.type = "button";
     stopVoiceBtn.style.display = state.isSpeaking ? "inline-flex" : "none";
@@ -1402,21 +1451,37 @@
     const stream = el("div", "thread-list full-height");
     stream.appendChild(buildConversationNodes(msgs));
     if (state.aiRequestInFlight) {
-      const banner = el("div", "milo-thinking-banner");
-      banner.setAttribute("role", "status");
-      banner.appendChild(el("span", "milo-thinking-orb"));
-      const msgLabel = state.processingKind === "generating"
-        ? "Creating..."
-        : state.processingKind === "working"
-        ? "Working on it..."
-        : "Thinking...";
-      banner.appendChild(el("span", "", msgLabel));
-      const dots = el("span", "milo-thinking-dots");
-      dots.appendChild(document.createElement("span"));
-      dots.appendChild(document.createElement("span"));
-      dots.appendChild(document.createElement("span"));
-      banner.appendChild(dots);
-      stream.appendChild(banner);
+      if (state.streamingAssistantText) {
+        const stTurn = el("div", "turn turn-milo turn-streaming");
+        const stMeta = el("div", "turn-meta");
+        stMeta.appendChild(el("span", "turn-sender", "MILO"));
+        stMeta.appendChild(el("span", "turn-status-pill working", state.streamingPhaseLabel || "Responding..."));
+        stTurn.appendChild(stMeta);
+        const stBody = el("div", "turn-body");
+        renderRichText(stBody, state.streamingAssistantText);
+        stBody.appendChild(el("span", "chat-streaming-cursor", ""));
+        stTurn.appendChild(stBody);
+        stream.appendChild(stTurn);
+      } else {
+        const banner = el("div", "milo-thinking-banner");
+        banner.setAttribute("role", "status");
+        banner.appendChild(el("span", "milo-thinking-orb"));
+        const msgLabel = state.streamingPhaseLabel
+          || (state.processingKind === "generating"
+            ? "Creating..."
+            : state.processingKind === "working"
+            ? "Working on it..."
+            : state.reasoningMode === "deep"
+            ? "Thinking deeply..."
+            : "Understanding your request...");
+        banner.appendChild(el("span", "", msgLabel));
+        const dots = el("span", "milo-thinking-dots");
+        dots.appendChild(document.createElement("span"));
+        dots.appendChild(document.createElement("span"));
+        dots.appendChild(document.createElement("span"));
+        banner.appendChild(dots);
+        stream.appendChild(banner);
+      }
     }
     pane.appendChild(stream);
 
@@ -1492,26 +1557,98 @@
     document.body.classList.remove("milo-state-thinking", "milo-state-generating", "milo-state-working");
     document.body.classList.add(`milo-state-${state.processingKind}`);
     state.aiRequestInFlight = true;
+    state.streamingAssistantText = "";
+    state.streamingPhaseLabel = state.reasoningMode === "deep" ? "Thinking deeply..." : "";
     state.forceScrollBottom = true;
     state.chatAbortController = new AbortController();
+    // Show user message immediately for responsive Astra-like chat flow
+    state.chatMessages = [...(state.chatMessages || []), {
+      message_id: `optimistic-${Date.now()}`,
+      role: "founder",
+      content: text,
+      created_at: new Date().toISOString(),
+      mode: "user_input",
+      metadata: {},
+    }];
     syncLivePresenceMarks();
     if (state.activeView === "chat") renderChat();
     try {
-      const res = await apiFetch("/api/chat", {
+      const headers = { "Content-Type": "application/json" };
+      if (state.csrfToken) headers["X-MILO-Token"] = state.csrfToken;
+      const resp = await fetch("/api/chat/stream", {
         method: "POST",
+        credentials: "same-origin",
         signal: state.chatAbortController.signal,
+        headers,
         body: JSON.stringify({
           text,
           confirm_goal_submit: confirmGoalSubmit,
           allow_ai: aiRequested,
           thread_id: state.activeThreadId,
           lane: "personal",
+          reasoning_mode: state.reasoningMode || "auto",
         }),
       });
+      if (resp.status === 401) {
+        document.getElementById("unlock-overlay").classList.remove("hidden");
+        throw new Error("Session authentication required.");
+      }
+      if (!resp.ok) {
+        const errData = await resp.json().catch(() => ({}));
+        throw new Error(errData.detail || `Chat error (${resp.status})`);
+      }
+
+      let res = null;
+      if (resp.body && typeof resp.body.getReader === "function") {
+        const reader = resp.body.getReader();
+        const dec = new TextDecoder();
+        let buf = "";
+        let lastRenderAt = 0;
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buf += dec.decode(value, { stream: true });
+          const frames = buf.split("\n\n");
+          buf = frames.pop() || "";
+          for (const frame of frames) {
+            if (!frame.trim()) continue;
+            let evName = "message";
+            const dataLines = [];
+            for (const ln of frame.split("\n")) {
+              if (ln.startsWith("event:")) evName = ln.slice(6).trim();
+              else if (ln.startsWith("data:")) dataLines.push(ln.slice(5).trim());
+            }
+            if (!dataLines.length) continue;
+            let payload = {};
+            try { payload = JSON.parse(dataLines.join("\n")); } catch { continue; }
+            if (evName === "status") {
+              if (payload.label) state.streamingPhaseLabel = payload.label;
+              if (state.activeView === "chat") renderChat();
+            } else if (evName === "token") {
+              state.streamingAssistantText += String(payload.delta || "");
+              const now = performance.now();
+              if (now - lastRenderAt > 60) {
+                lastRenderAt = now;
+                state.forceScrollBottom = true;
+                if (state.activeView === "chat") renderChat();
+              }
+            } else if (evName === "error") {
+              throw new Error(payload.detail || "Chat error");
+            } else if (evName === "done") {
+              res = payload;
+            }
+          }
+        }
+      } else {
+        res = await resp.json();
+      }
+      if (!res) res = {};
       if (res.thread_id) state.activeThreadId = res.thread_id;
       if (res.assistant_message && res.assistant_message.metadata && res.assistant_message.metadata.ui_theme) {
         applyOnePieceTheme(res.assistant_message.metadata.ui_theme);
       }
+      state.streamingAssistantText = "";
+      state.streamingPhaseLabel = "";
       state.forceScrollBottom = true;
       await loadChat();
       if (confirmGoalSubmit) {
@@ -1527,6 +1664,8 @@
         }
       }
     } catch (err) {
+      state.streamingAssistantText = "";
+      state.streamingPhaseLabel = "";
       if (err && err.name === "AbortError") {
         showToast("Request cancelled.");
       } else {
@@ -1536,6 +1675,8 @@
     } finally {
       state.chatAbortController = null;
       state.aiRequestInFlight = false;
+      state.streamingAssistantText = "";
+      state.streamingPhaseLabel = "";
       state.processingKind = "idle";
       document.body.classList.remove("milo-state-thinking", "milo-state-generating", "milo-state-working");
       syncLivePresenceMarks();

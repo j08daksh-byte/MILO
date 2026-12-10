@@ -3448,3 +3448,73 @@ body.op-light-glass .turn-status-pill.working {
 body.op-light-glass .markdown-table th {
   background: rgba(15, 23, 42, 0.06);
 }
+
+.composer-depth-btn {
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  padding: 3px 9px;
+  opacity: 0.85;
+}
+
+.composer-depth-btn.is-deep {
+  color: #38bdf8;
+  border-color: rgba(56, 189, 248, 0.45);
+  background: rgba(56, 189, 248, 0.14);
+}
+
+body.op-light-glass .composer-depth-btn.is-deep {
+  color: #0369a1;
+  background: rgba(14, 165, 233, 0.16);
+}
+
+.chat-followup-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 10px;
+}
+
+.chat-followup-chip {
+  border: 1px solid var(--border-hairline);
+  background: rgba(255, 255, 255, 0.06);
+  color: var(--text-primary);
+  border-radius: 999px;
+  padding: 4px 11px;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background 140ms ease, border-color 140ms ease, transform 120ms ease;
+}
+
+.chat-followup-chip:hover {
+  background: rgba(20, 184, 166, 0.18);
+  border-color: rgba(20, 184, 166, 0.45);
+  transform: translateY(-1px);
+}
+
+body.op-light-glass .chat-followup-chip {
+  background: rgba(15, 23, 42, 0.05);
+  border-color: rgba(15, 23, 42, 0.18);
+  color: #0f172a;
+}
+
+body.op-light-glass .chat-followup-chip:hover {
+  background: rgba(13, 148, 136, 0.14);
+}
+
+.chat-streaming-cursor {
+  display: inline-block;
+  width: 7px;
+  height: 15px;
+  margin-left: 3px;
+  vertical-align: middle;
+  border-radius: 2px;
+  background: var(--accent-teal, #14b8a6);
+  animation: miloCursorPulse 0.9s infinite ease-in-out;
+}
+
+@keyframes miloCursorPulse {
+  0%, 100% { opacity: 0.95; }
+  50% { opacity: 0.25; }
+}

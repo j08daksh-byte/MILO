@@ -667,6 +667,7 @@ class MiloChatService:
         allow_ai: bool = False,
         thread_id: Optional[str] = None,
         lane: Optional[str] = None,
+        reasoning_mode: str = "auto",
     ) -> Dict[str, Any]:
         cleaned = " ".join(str(text or "").strip().split())
         if not cleaned:
@@ -717,6 +718,7 @@ class MiloChatService:
                 allow_ai=allow_ai,
                 thread_id=active_tid,
                 lane=eff_lane,
+                reasoning_mode=reasoning_mode,
             )
         except Exception as route_exc:
             from ..self_dev.self_healer import SelfHealerWatchdog
@@ -753,6 +755,7 @@ class MiloChatService:
         allow_ai: bool,
         thread_id: Optional[str] = None,
         lane: str = "personal",
+        reasoning_mode: str = "auto",
     ) -> tuple[str, str, int, Dict[str, Any]]:
         lower = cleaned.lower()
         snapshot = self._get_state()
@@ -943,12 +946,19 @@ class MiloChatService:
             agent = AgentOrchestrator(self.ws).spawn_agent(name=slug, role=role, capabilities=caps)
             return (
                 f"Done — created your custom MILO agent **`{agent['name']}`** ({agent['role']}).\n\n"
-                f"- **Capabilities:** {', '.join(caps)}\n"
-                "- **Status:** Ready to run (not waiting on you)\n"
-                "- **Next Step:** Open **Agents** in the sidebar and click **Run** anytime, or tell me `trigger agent " + agent["name"] + ": <your instruction>` here.",
+                f"- **What it handles:** {', '.join(caps)}\n"
+                "- **Status:** Ready right now (nothing else needed from you)\n"
+                "- **Next:** Open **Agents** and click **Run**, or click the button below to manage it.",
                 "deterministic_agent_created",
                 0,
-                {**agent, "milo_status": "done"},
+                {
+                    **agent,
+                    "milo_status": "done",
+                    "suggested_actions": [
+                        {"label": "Open Agents Tab", "view": "agents"},
+                        {"label": "Find Indore e-commerce clients", "prompt": "find e-commerce clients in Indore"},
+                    ],
+                },
             )
 
         # 1d. Stage 3 Client Outreach, Website Prospect Discovery, Reply Triage & Shortlist
@@ -1076,6 +1086,10 @@ class MiloChatService:
                 **res,
                 "staged_drafts": staged_drafts,
                 "milo_status": milo_state,
+                "suggested_actions": [
+                    {"label": "Open Business Outreach", "view": "business"},
+                    {"label": "Make recurring agent for this", "prompt": f"create an agent for {niche} outreach in {region}"},
+                ],
             }
             if staged_drafts:
                 meta_out["draft_id"] = staged_drafts[0]["draft_id"]
@@ -2858,30 +2872,53 @@ class MiloChatService:
         if not is_open_ended_ai_query and is_milo_status_ask:
             runner_state = health.get("state", "STOPPED")
             active_ms = health.get("active_milestone_id")
-            mem_mb = health.get("working_set_mb")
-            mem_str = f"{mem_mb} MB" if mem_mb is not None else "n/a"
             mode = snapshot.get("economy_mode", "UNKNOWN")
             act_props = [p for p in pending_props if "DEMO" not in str(p.get("proposal_id") or "").upper()]
+            act_gates = list(snapshot.get("pending_subtask_gates") or [])
+            waiting_cnt = len(act_props) + len(act_gates)
             paused_flag = bool(ctrl.get("paused"))
             stopped_flag = bool(ctrl.get("stopped_by_founder"))
-            mood = (
-                "stopped cleanly at your request"
-                if stopped_flag
-                else "paused cleanly"
-                if paused_flag
-                else "running quietly in the background (0 idle tokens)"
-                if runner_state == "IDLE"
-                else f"currently {runner_state.lower()}"
+            if stopped_flag:
+                headline = "I'm stopped right now — nothing is running in the background."
+                milo_st = "done"
+            elif paused_flag:
+                headline = "I'm paused on background work (free-tier quota protection)."
+                milo_st = "done"
+            elif active_ms or runner_state == "RUNNING":
+                headline = f"I'm actively working in the background (`{active_ms or 'background task'}`)."
+                milo_st = "working"
+            else:
+                headline = "I'm idle and ready whenever you want me to run something."
+                milo_st = "done"
+            waiting_line = (
+                f"**{waiting_cnt} item(s)** waiting for your approval in Activity."
+                if waiting_cnt > 0
+                else "Nothing is waiting on you right now."
             )
+            mode_raw = str(snapshot.get("economy_mode") or "FREE_ONLY")
+            mode_human = {
+                "SUBSCRIPTION_ALLOWED": "Free-tier subscription active",
+                "FREE_ONLY": "Free tier only",
+                "PAUSED_QUOTA": "AI resting on quota limit",
+            }.get(mode_raw, mode_raw.replace("_", " ").title())
             return (
-                f"Hey Daksh — MILO's background supervisor is **{mood}**.\n\n"
-                f"- **Active mission:** {active_ms or 'None executing right now'}\n"
-                f"- **Actionable approvals:** {len(act_props)} proposal(s) & {len(snapshot.get('pending_subtask_gates', []))} subtask gate(s)\n"
-                f"- **Milestones recorded:** {counts.get('COMPLETED', 0)} completed, {counts.get('AWAITING_APPROVAL', 0)} awaiting sign-off\n"
-                f"- **Runtime & quota:** PID `{health.get('pid') or '-'}` · `{mem_str}` · `{mode}` · Unresolved alerts: {snapshot.get('unresolved_notifications', 0)}",
+                f"{headline}\n\n"
+                f"- **Waiting on you:** {waiting_line}\n"
+                f"- **Completed tasks:** {counts.get('COMPLETED', 0)} · **Cost / Quota:** `$0.00` ({mode_human})",
                 "deterministic_status",
                 0,
-                {"runner_state": runner_state},
+                {
+                    "runner_state": runner_state,
+                    "milo_status": milo_st,
+                    "suggested_actions": (
+                        [{"label": "Review Waiting Item", "view": "activity"}]
+                        if waiting_cnt > 0
+                        else [
+                            {"label": "Check My Day", "view": "day"},
+                            {"label": "Check Business Outreach", "view": "business"},
+                        ]
+                    ),
+                },
             )
 
         # 6. Optional user-initiated read-only AI conversation (only when allow_ai=True & quota permits)
@@ -2895,6 +2932,7 @@ class MiloChatService:
                 )
             try:
                 ai_snapshot = dict(snapshot)
+                ai_snapshot["reasoning_mode"] = reasoning_mode
                 ai_snapshot["bounded_history"] = self._get_bounded_history_snippet(thread_id=thread_id, lane=lane)
                 ai_snapshot["personal_records_summary"] = self._build_personal_records_ai_summary(query=cleaned)
                 ai_res = self._ai_responder(cleaned, ai_snapshot)

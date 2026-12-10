@@ -259,17 +259,42 @@ class ControlRoomService:
                 self._sched_cached_at = now
             return dict(self._sched_cache)
 
+    def _filter_actionable_approvals(self, approvals: Dict[str, Any]) -> tuple[List[Dict[str, Any]], List[Dict[str, Any]], List[Dict[str, Any]], List[Dict[str, Any]]]:
+        """Partition raw approvals into actionable vs historical/merged proposals and subtask gates."""
+        proposals_all = approvals.get("proposals", [])
+        actionable_props = [p for p in proposals_all if not _is_historical_demo_record(p.get("proposal_id"))]
+        demo_props = [p for p in proposals_all if _is_historical_demo_record(p.get("proposal_id"))]
+
+        gate_mgr = FounderApprovalGate(workspace_root=str(self.ws))
+        all_props_dict = {p.proposal_id: p for p in gate_mgr.list_proposals(status=None)}
+        gates_all = approvals.get("subtask_gates", [])
+        actionable_gates = []
+        for g in gates_all:
+            if str(g.get("state") or "") != MilestoneState.AWAITING_APPROVAL.value:
+                continue
+            if _is_historical_demo_record(g.get("milestone_id")):
+                continue
+            m_prop = re.search(r"\b(PROP-[A-Za-z0-9_-]+)\b", str(g.get("title") or ""))
+            if m_prop and m_prop.group(1) in all_props_dict:
+                p_ref = all_props_dict[m_prop.group(1)]
+                if p_ref.status == ProposalStatus.MERGED or p_ref.founder_approved:
+                    continue
+            actionable_gates.append(g)
+        demo_gates = [g for g in gates_all if g not in actionable_gates]
+        return actionable_props, demo_props, actionable_gates, demo_gates
+
     def _chat_state_snapshot(self) -> Dict[str, Any]:
         from scripts.milo_control import collect_approvals, collect_status
 
         status = collect_status(self.ws)
         approvals = collect_approvals(self.ws, include_all=False)
+        actionable_props, _, actionable_gates, _ = self._filter_actionable_approvals(approvals)
         ledger = UsageLedger(ledger_path=str(self.ws / "data" / "council_usage_ledger.jsonl"))
         entries = [e.to_dict() for e in reversed(ledger.list_entries()[-8:])]
         return {
             **status,
-            "pending_proposals": approvals.get("proposals", []),
-            "pending_subtask_gates": approvals.get("subtask_gates", []),
+            "pending_proposals": actionable_props,
+            "pending_subtask_gates": actionable_gates,
             "recent_activity": entries,
         }
 
@@ -375,8 +400,8 @@ class ControlRoomService:
                 )
             else:
                 sys_part = (
-                    "MILO, Daksh's companion. Reply warmly in EN/Hindi/Hinglish as plain prose/Markdown (never JSON). "
-                    "Ground tasks/records strictly in PersonalRecords/Recent; prefer MILO tools/agents over Zapier/Make. No shell/E:\\MILO/secrets."
+                    "MILO, Daksh's executive AI partner. Lead with the clearest direct answer, scannable Markdown, and exact next step (never JSON). "
+                    "Understand typos/Hinglish/context; ground tasks in PersonalRecords/Recent; use MILO's tools/agents over DIY advice. No shell/E:\\MILO/secrets."
                 )
             bounded_hist = _sanitize_public_text(snapshot.get("bounded_history") or "", limit=650)
             hist_line = f"\nRecent:\n{compactor.compact_prompt(bounded_hist, max_chars=600)}" if bounded_hist else ""
@@ -427,10 +452,18 @@ class ControlRoomService:
         from ..economy.account_pool import AccountPoolRotator
         from ..security.local_credential_store import detect_secret_in_text
 
+        req_mode = str(snapshot.get("reasoning_mode") or "auto").strip().lower()
+        deep_mode = req_mode == "deep" or (
+            req_mode == "auto"
+            and len(str(prompt or "").split()) > 14
+            and bool(re.search(r"\b(compare|strategy|analyze|debug|design|architecture|plan|explain\s+why|tradeoff)\b", str(prompt or ""), re.IGNORECASE))
+        )
+        use_speed_priority = False if deep_mode else True
+
         decision = CapabilityRouter.select_intelligence_route(
             prompt=prompt,
             workspace_root=self.ws,
-            speed_priority=True,
+            speed_priority=use_speed_priority,
             economy=econ,
             telemetry=self.provider_telemetry,
             probe_runtime=True,
@@ -614,8 +647,8 @@ class ControlRoomService:
                     if provider == "groq" and prompt_pkg.get("tool_schema_attached"):
                         adapter_meta["response_format"] = {"type": "json_object"}
                     elif provider == "groq" and "gpt-oss" in model_id.lower():
-                        # Prevent hidden reasoning tokens from starving normal chat output
-                        adapter_meta["reasoning_effort"] = "low"
+                        # Balance clarity vs thinking budget according to reasoning_mode
+                        adapter_meta["reasoning_effort"] = "medium" if deep_mode else "low"
                     req = AdapterRequest(
                         messages=[
                             ChatMessage(role="system", content=system_part),
@@ -623,7 +656,7 @@ class ControlRoomService:
                         ],
                         model=model_id,
                         temperature=0.35,
-                        max_tokens=2048,
+                        max_tokens=3072 if deep_mode else 2048,
                         estimated_cost_usd=0.0,
                         metadata=adapter_meta,
                     )
@@ -962,21 +995,7 @@ class ControlRoomService:
             notifs = self.list_notifications()
             approvals = collect_approvals(self.ws, include_all=False)
             m_counts = status.get("milestone_counts") or {}
-            actionable_props = [p for p in approvals.get("proposals", []) if not _is_historical_demo_record(p.get("proposal_id"))]
-            gate_mgr = FounderApprovalGate(workspace_root=str(self.ws))
-            all_props_dict = {p.proposal_id: p for p in gate_mgr.list_proposals(status=None)}
-            actionable_gates = []
-            for g in approvals.get("subtask_gates", []):
-                if str(g.get("state") or "") != MilestoneState.AWAITING_APPROVAL.value:
-                    continue
-                if _is_historical_demo_record(g.get("milestone_id")):
-                    continue
-                m_prop = re.search(r"\b(PROP-[A-Za-z0-9_-]+)\b", str(g.get("title") or ""))
-                if m_prop and m_prop.group(1) in all_props_dict:
-                    p_ref = all_props_dict[m_prop.group(1)]
-                    if p_ref.status == ProposalStatus.MERGED or p_ref.founder_approved:
-                        continue
-                actionable_gates.append(g)
+            actionable_props, _, actionable_gates, _ = self._filter_actionable_approvals(approvals)
             pending_titles = [
                 str(p.get("title") or p.get("proposal_id")) for p in actionable_props
             ] + [

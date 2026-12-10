@@ -101,6 +101,7 @@ class ChatMessageBody(BaseModel):
     allow_ai: bool = False
     thread_id: Optional[str] = Field(default=None, max_length=64)
     lane: Optional[str] = Field(default=None, pattern="^(personal|dev_synthetic)$")
+    reasoning_mode: str = Field(default="auto", pattern="^(auto|instant|deep)$")
 
 
 class ChatThreadCreateBody(BaseModel):
@@ -701,6 +702,7 @@ def create_app(
                 allow_ai=body.allow_ai,
                 thread_id=body.thread_id,
                 lane=body.lane,
+                reasoning_mode=body.reasoning_mode,
             )
         except Exception as exc:
             raise _map_domain_error(exc)
@@ -711,7 +713,8 @@ def create_app(
         from fastapi.responses import StreamingResponse
 
         def _event_gen():
-            yield f"event: status\ndata: {json.dumps({'phase': 'thinking'})}\n\n"
+            phase_label = "Thinking deeply..." if body.reasoning_mode == "deep" else "Understanding your request..."
+            yield f"event: status\ndata: {json.dumps({'phase': 'thinking', 'label': phase_label})}\n\n"
             try:
                 res = jsonable_encoder(
                     service.chat_service.handle_user_message(
@@ -720,6 +723,7 @@ def create_app(
                         allow_ai=body.allow_ai,
                         thread_id=body.thread_id,
                         lane=body.lane,
+                        reasoning_mode=body.reasoning_mode,
                     )
                 )
             except Exception as exc:

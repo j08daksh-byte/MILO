@@ -90,10 +90,12 @@ def test_step4_all_exposed_companion_and_business_apis(tmp_path: Path) -> None:
     assert r_msearch.status_code == 200
     assert "memories" in r_msearch.json()
 
-    r_stream = client.post("/api/chat/stream", headers=hdrs, json={"text": "hello milo", "thread_id": thr_id})
+    r_stream = client.post("/api/chat/stream", headers=hdrs, json={"text": "what are you doing", "thread_id": thr_id, "reasoning_mode": "deep"})
     assert r_stream.status_code == 200
     assert "event: status" in r_stream.text
+    assert "Thinking deeply..." in r_stream.text
     assert "event: done" in r_stream.text
+    assert "suggested_actions" in r_stream.text
 
     # 6. Outreach discover / draft approve-send gate / triage / inbox poll
     eng = ClientOutreachEngine(tmp_path)
