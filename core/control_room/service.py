@@ -375,9 +375,8 @@ class ControlRoomService:
                 )
             else:
                 sys_part = (
-                    "MILO, Daksh's personal AI companion. Reply naturally in user language (English/Hindi/Hinglish), warm and clear. "
-                    "Ground Daksh's tasks, reminders, schedule, or saved preferences strictly in PersonalRecords/Recent below; never invent records. "
-                    'No shell/E:\\MILO/secrets. Optional JSON: {"response_type":"chat_reply","reply":"..."}'
+                    "MILO, Daksh's companion. Reply warmly in EN/Hindi/Hinglish as plain prose/Markdown (never JSON). "
+                    "Ground tasks/records strictly in PersonalRecords/Recent; prefer MILO tools/agents over Zapier/Make. No shell/E:\\MILO/secrets."
                 )
             bounded_hist = _sanitize_public_text(snapshot.get("bounded_history") or "", limit=650)
             hist_line = f"\nRecent:\n{compactor.compact_prompt(bounded_hist, max_chars=600)}" if bounded_hist else ""
@@ -611,6 +610,12 @@ class ControlRoomService:
                         AntigravityAdapter._unlink_quietly(last_msg_tmp)
                 else:
                     adapter_obj = self.free_registry.get(provider)
+                    adapter_meta: Dict[str, Any] = {}
+                    if provider == "groq" and prompt_pkg.get("tool_schema_attached"):
+                        adapter_meta["response_format"] = {"type": "json_object"}
+                    elif provider == "groq" and "gpt-oss" in model_id.lower():
+                        # Prevent hidden reasoning tokens from starving normal chat output
+                        adapter_meta["reasoning_effort"] = "low"
                     req = AdapterRequest(
                         messages=[
                             ChatMessage(role="system", content=system_part),
@@ -618,13 +623,9 @@ class ControlRoomService:
                         ],
                         model=model_id,
                         temperature=0.35,
-                        max_tokens=1024,
+                        max_tokens=2048,
                         estimated_cost_usd=0.0,
-                        metadata=(
-                            {"response_format": {"type": "json_object"}}
-                            if provider == "groq" and prompt_pkg.get("tool_schema_attached")
-                            else {}
-                        ),
+                        metadata=adapter_meta,
                     )
                     resp = adapter_obj.invoke(req)
                     latency_ms = round(float(resp.latency_ms or (time.monotonic() - t0) * 1000.0), 2)
@@ -962,10 +963,24 @@ class ControlRoomService:
             approvals = collect_approvals(self.ws, include_all=False)
             m_counts = status.get("milestone_counts") or {}
             actionable_props = [p for p in approvals.get("proposals", []) if not _is_historical_demo_record(p.get("proposal_id"))]
-            actionable_gates = [
-                g for g in approvals.get("subtask_gates", [])
-                if str(g.get("state") or "") == MilestoneState.AWAITING_APPROVAL.value
-                and not _is_historical_demo_record(g.get("milestone_id"))
+            gate_mgr = FounderApprovalGate(workspace_root=str(self.ws))
+            all_props_dict = {p.proposal_id: p for p in gate_mgr.list_proposals(status=None)}
+            actionable_gates = []
+            for g in approvals.get("subtask_gates", []):
+                if str(g.get("state") or "") != MilestoneState.AWAITING_APPROVAL.value:
+                    continue
+                if _is_historical_demo_record(g.get("milestone_id")):
+                    continue
+                m_prop = re.search(r"\b(PROP-[A-Za-z0-9_-]+)\b", str(g.get("title") or ""))
+                if m_prop and m_prop.group(1) in all_props_dict:
+                    p_ref = all_props_dict[m_prop.group(1)]
+                    if p_ref.status == ProposalStatus.MERGED or p_ref.founder_approved:
+                        continue
+                actionable_gates.append(g)
+            pending_titles = [
+                str(p.get("title") or p.get("proposal_id")) for p in actionable_props
+            ] + [
+                str(g.get("title") or g.get("milestone_id")) for g in actionable_gates
             ]
             counts = {
                 "active": int(m_counts.get("IN_PROGRESS", 0)),
@@ -988,6 +1003,7 @@ class ControlRoomService:
                 "counts": counts,
                 "presence": self._build_human_status_summary(status, counts, []),
                 "founder_triage": self._build_founder_triage(status, counts, notifs),
+                "pending_titles": pending_titles,
                 "recent_notifications": notifs["grouped_alerts"][:6],
                 "active_campaign": self.get_active_campaign(),
             }

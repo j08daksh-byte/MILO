@@ -469,14 +469,53 @@
     }
   }
 
+  function unwrapJsonChatReply(rawText) {
+    let txt = String(rawText || "").trim();
+    if (!txt) return "";
+    if (!txt.includes('"response_type"') || !txt.includes('"reply"')) return String(rawText || "");
+    try {
+      let cand = txt;
+      const fence = txt.match(/```(?:json)?\s*(\{[\s\S]*\})\s*```/);
+      if (fence) cand = fence[1];
+      const parsed = JSON.parse(cand);
+      if (parsed && typeof parsed.reply === "string" && parsed.reply.trim()) {
+        return parsed.reply.trim();
+      }
+    } catch {
+      // Fallback for truncated JSON strings cut off by upstream max_tokens
+      const m = txt.match(/"reply"\s*:\s*"([\s\S]*)$/);
+      if (m) {
+        let ex = m[1].replace(/(?<!\\)"\s*(?:,\s*"[A-Za-z0-9_]+"\s*:[\s\S]*|\})?\s*$/, "");
+        if (ex.endsWith("\\") && !ex.endsWith("\\\\")) ex = ex.slice(0, -1);
+        ex = ex
+          .replace(/\\r\\n/g, "\n")
+          .replace(/\\n/g, "\n")
+          .replace(/\\t/g, "\t")
+          .replace(/\\"/g, '"')
+          .replace(/\\\//g, "/")
+          .replace(/\\\\/g, "\\")
+          .trim();
+        if (ex) return ex;
+      }
+    }
+    return String(rawText || "");
+  }
+
   function renderRichText(container, text) {
-    const lines = String(text || "").split("\n");
+    const cleanText = unwrapJsonChatReply(text);
+    const lines = String(cleanText || "").split("\n");
     let ul = null;
+    let ol = null;
     let codeBuf = null;
+    let tableRows = null;
     const flushList = () => {
       if (ul) {
         container.appendChild(ul);
         ul = null;
+      }
+      if (ol) {
+        container.appendChild(ol);
+        ol = null;
       }
     };
     const flushCode = () => {
@@ -487,10 +526,56 @@
         codeBuf = null;
       }
     };
+    const flushTable = () => {
+      if (!tableRows || !tableRows.length) {
+        tableRows = null;
+        return;
+      }
+      const parseCells = (ln) => ln.trim().replace(/^\|/, "").replace(/\|$/, "").split("|").map((c) => c.trim());
+      const tbl = el("table", "markdown-table");
+      const hasSep = tableRows.length >= 2 && /^[\s|:-]+$/.test(tableRows[1].replace(/[^|\s:-]/g, "X")) === false && /^[\|\s:-]+$/.test(tableRows[1].trim());
+      if (hasSep) {
+        const thead = document.createElement("thead");
+        const tr = document.createElement("tr");
+        for (const hCell of parseCells(tableRows[0])) {
+          const th = document.createElement("th");
+          appendFormattedInline(th, hCell);
+          tr.appendChild(th);
+        }
+        thead.appendChild(tr);
+        tbl.appendChild(thead);
+        const tbody = document.createElement("tbody");
+        for (const rowLn of tableRows.slice(2)) {
+          const btr = document.createElement("tr");
+          for (const cell of parseCells(rowLn)) {
+            const td = document.createElement("td");
+            appendFormattedInline(td, cell);
+            btr.appendChild(td);
+          }
+          tbody.appendChild(btr);
+        }
+        tbl.appendChild(tbody);
+      } else {
+        const tbody = document.createElement("tbody");
+        for (const rowLn of tableRows) {
+          const btr = document.createElement("tr");
+          for (const cell of parseCells(rowLn)) {
+            const td = document.createElement("td");
+            appendFormattedInline(td, cell);
+            btr.appendChild(td);
+          }
+          tbody.appendChild(btr);
+        }
+        tbl.appendChild(tbody);
+      }
+      container.appendChild(tbl);
+      tableRows = null;
+    };
     for (const raw of lines) {
       const trimmed = raw.trim();
       if (trimmed.startsWith("```")) {
         flushList();
+        flushTable();
         if (codeBuf === null) codeBuf = [];
         else flushCode();
         continue;
@@ -499,21 +584,41 @@
         codeBuf.push(raw);
         continue;
       }
+      if (trimmed.startsWith("|") && trimmed.includes("|", 1)) {
+        flushList();
+        if (!tableRows) tableRows = [];
+        tableRows.push(trimmed);
+        continue;
+      }
+      flushTable();
       if (!trimmed) {
         flushList();
         continue;
       }
+      if (/^[-*_]{3,}$/.test(trimmed)) {
+        flushList();
+        container.appendChild(el("hr", "markdown-hr"));
+        continue;
+      }
       const hm = trimmed.match(/^#{1,4}\s+(.+)$/);
+      const om = trimmed.match(/^\d+[.)]\s+(.+)$/);
       if (hm) {
         flushList();
         const h = el("h4", "markdown-h");
         appendFormattedInline(h, hm[1]);
         container.appendChild(h);
       } else if (trimmed.startsWith("- ") || trimmed.startsWith("• ") || trimmed.startsWith("* ")) {
+        if (ol) { container.appendChild(ol); ol = null; }
         if (!ul) ul = document.createElement("ul");
         const li = document.createElement("li");
         appendFormattedInline(li, trimmed.slice(2));
         ul.appendChild(li);
+      } else if (om) {
+        if (ul) { container.appendChild(ul); ul = null; }
+        if (!ol) ol = document.createElement("ol");
+        const li = document.createElement("li");
+        appendFormattedInline(li, om[1]);
+        ol.appendChild(li);
       } else {
         flushList();
         const p = document.createElement("p");
@@ -522,6 +627,7 @@
       }
     }
     flushCode();
+    flushTable();
     flushList();
   }
 
@@ -683,6 +789,7 @@
       const aiTag = quotaResting ? "AI Resting" : "AI Ready";
       let stateTag = "Idle";
       let dotCls = "status-dot ok";
+      const pendingList = Array.isArray(ov.pending_titles) ? ov.pending_titles : [];
       if (actionablePend > 0) {
         stateTag = `Needs You (${actionablePend})`;
         dotCls = "status-dot warn";
@@ -695,7 +802,12 @@
       }
       pDot.className = dotCls;
       pTxt.textContent = `${stateTag} · ${aiTag}`;
-      pill.title = `${stateTag} · ${aiTag} · ${usedTok} tokens used (5h free window, $0.00)`;
+      const detailTip = actionablePend > 0 && pendingList.length
+        ? `Waiting on you: ${pendingList[0]} (click to review)`
+        : ((counts.active || 0) > 0 && ov.presence?.headline)
+        ? `Background task running: ${ov.presence.headline}`
+        : `${stateTag} · ${aiTag} · ${usedTok} tokens used (5h free window, $0.00)`;
+      pill.title = detailTip;
       pill.dataset.targetView = actionablePend > 0 ? "activity" : "system";
     }
 
@@ -892,18 +1004,43 @@
       const meta = el("div", "turn-meta");
       meta.appendChild(el("span", "turn-sender", m.role === "founder" ? "Daksh" : "MILO"));
       const rightMeta = el("div", "row-gap turn-actions");
+      if (m.role !== "founder") {
+        const md = m.metadata || {};
+        const needsYou = Boolean(
+          md.requires_confirmation ||
+          md.draft_id ||
+          md.feature_id ||
+          md.onboarding_required ||
+          md.milo_status === "needs_approval"
+        );
+        const isWorkingBg = Boolean(md.submitted || md.milo_status === "working");
+        const isDoneAction = Boolean(
+          md.milo_status === "done" ||
+          md.agent_id ||
+          md.prospects ||
+          (m.mode && (m.mode.startsWith("deterministic_agent") || m.mode.startsWith("deterministic_outreach") || m.mode.startsWith("deterministic_operator")))
+        );
+        if (needsYou) {
+          rightMeta.appendChild(el("span", "turn-status-pill needs-you", "Waiting on You"));
+        } else if (isWorkingBg) {
+          rightMeta.appendChild(el("span", "turn-status-pill working", "Working in Background"));
+        } else if (isDoneAction) {
+          rightMeta.appendChild(el("span", "turn-status-pill done", "Done"));
+        }
+      }
       const timeTag = el("span", "subtle-id turn-detail-only", formatTime(m.created_at));
       rightMeta.appendChild(timeTag);
       if (m.mode && m.role !== "founder") {
         rightMeta.appendChild(el("span", "subtle-id turn-detail-only", m.mode.replace(/^deterministic_/, "")));
       }
       if (m.role !== "founder" && m.content) {
+        const cleanCopy = unwrapJsonChatReply(m.content);
         const copyBtn = el("button", "btn btn-subtle btn-xs copy-msg-btn", "Copy");
         copyBtn.type = "button";
         copyBtn.title = "Copy reply";
         copyBtn.addEventListener("click", async () => {
           try {
-            await navigator.clipboard.writeText(m.content);
+            await navigator.clipboard.writeText(cleanCopy);
             copyBtn.textContent = "Copied";
             setTimeout(() => { copyBtn.textContent = "Copy"; }, 1400);
           } catch {
@@ -915,7 +1052,7 @@
         const spkBtn = el("button", "btn btn-subtle btn-xs voice-btn turn-hover-speak", "Speak");
         spkBtn.type = "button";
         spkBtn.title = "Listen to MILO (screened via local voice security)";
-        spkBtn.addEventListener("click", () => speakText(m.content));
+        spkBtn.addEventListener("click", () => speakText(cleanCopy));
         turn.appendChild(spkBtn);
       }
       meta.appendChild(rightMeta);
@@ -940,6 +1077,18 @@
           pCard.appendChild(el("pre", "preview-excerpt", dp.preview_text));
         }
         turn.appendChild(pCard);
+      }
+
+      if (m.metadata && m.metadata.agent_id && m.metadata.name) {
+        const agCard = el("div", "confirm-action-card");
+        agCard.appendChild(el("strong", "", `Agent Saved: ${m.metadata.name}`));
+        const openAgBtn = el("button", "btn btn-accent btn-sm", "Open Agents & Run");
+        openAgBtn.type = "button";
+        openAgBtn.addEventListener("click", () => {
+          setView("agents");
+        });
+        agCard.appendChild(openAgBtn);
+        turn.appendChild(agCard);
       }
 
       const inlineDraftId = m.metadata && (m.metadata.draft_id || (m.metadata.reply_draft && m.metadata.reply_draft.draft_id));

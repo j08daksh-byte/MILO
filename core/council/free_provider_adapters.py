@@ -357,8 +357,11 @@ class OpenAICompatibleFreeAdapter(FreeProviderAdapter):
         }
         if request.max_tokens is not None:
             payload["max_tokens"] = request.max_tokens
-        if isinstance(request.metadata, dict) and request.metadata.get("response_format"):
-            payload["response_format"] = request.metadata["response_format"]
+        if isinstance(request.metadata, dict):
+            if request.metadata.get("response_format"):
+                payload["response_format"] = request.metadata["response_format"]
+            if request.metadata.get("reasoning_effort"):
+                payload["reasoning_effort"] = request.metadata["reasoning_effort"]
         return payload
 
     def parse_response(

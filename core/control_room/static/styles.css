@@ -3376,3 +3376,75 @@ body.op-calm-mode .op-water-flow {
 .agent-run-row .input {
   flex: 1 1 auto;
 }
+
+.turn-status-pill {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  letter-spacing: 0.01em;
+}
+
+.turn-status-pill.done {
+  color: #34d399;
+  background: rgba(16, 185, 129, 0.14);
+  border-color: rgba(16, 185, 129, 0.35);
+}
+
+.turn-status-pill.needs-you {
+  color: #fbbf24;
+  background: rgba(245, 158, 11, 0.16);
+  border-color: rgba(245, 158, 11, 0.42);
+}
+
+.turn-status-pill.working {
+  color: #38bdf8;
+  background: rgba(56, 189, 248, 0.15);
+  border-color: rgba(56, 189, 248, 0.38);
+}
+
+body.op-light-glass .turn-status-pill.done {
+  color: #065f46;
+  background: rgba(16, 185, 129, 0.16);
+}
+
+body.op-light-glass .turn-status-pill.needs-you {
+  color: #92400e;
+  background: rgba(245, 158, 11, 0.2);
+}
+
+body.op-light-glass .turn-status-pill.working {
+  color: #075985;
+  background: rgba(14, 165, 233, 0.16);
+}
+
+.markdown-hr {
+  border: 0;
+  border-top: 1px solid var(--border-hairline);
+  margin: 10px 0;
+}
+
+.markdown-table {
+  width: 100%;
+  border-collapse: collapse;
+  margin: 10px 0;
+  font-size: 13px;
+}
+
+.markdown-table th,
+.markdown-table td {
+  border: 1px solid var(--border-hairline);
+  padding: 6px 10px;
+  text-align: left;
+  vertical-align: top;
+}
+
+.markdown-table th {
+  font-weight: 600;
+  background: rgba(255, 255, 255, 0.05);
+}
+
+body.op-light-glass .markdown-table th {
+  background: rgba(15, 23, 42, 0.06);
+}

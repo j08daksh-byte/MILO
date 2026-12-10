@@ -125,3 +125,77 @@ def test_step4_all_exposed_companion_and_business_apis(tmp_path: Path) -> None:
     r_fapp = client.post(f"/api/features/{fb['feature_id']}/approve", headers=hdrs, json={"confirm": True})
     assert r_fapp.status_code == 200
     assert r_fapp.json()["founder_approved"] is True
+
+
+def test_natural_outreach_agent_creation_and_json_unwrap(tmp_path: Path) -> None:
+    from core.control_room.chat_service import MiloChatService
+    from core.control_room.service import ControlRoomService
+
+    # 1. Truncated raw JSON {"response_type": "chat_reply", "reply": "..."} must cleanly unwrap
+    truncated_json = (
+        '{\n  "response_type": "chat_reply",\n  "reply": "Hey Daksh!\\n\\n'
+        'Here is your outreach step:\\nfor row in reader:\\n    pass'
+    )
+    unwrapped = MiloChatService._extract_chat_reply_text(truncated_json)
+    assert unwrapped is not None
+    assert unwrapped.startswith("Hey Daksh!")
+    assert '"response_type"' not in unwrapped
+
+    # 2. Natural city outreach ask discovers prospects, stages draft, and avoids 1-line AI stub
+    (tmp_path / "config").mkdir(parents=True, exist_ok=True)
+    svc = ControlRoomService(tmp_path)
+    chat_svc = svc.chat_service
+    fake_discovery = {
+        "niche": "retail boutiques and local stores needing e-commerce",
+        "region": "Indore",
+        "scope": "local",
+        "discovered_count": 1,
+        "emails_found_count": 1,
+        "prospects": [
+            {
+                "company": "Malwa Silk House",
+                "website": "https://malwasilk.example",
+                "public_emails": ["owner@malwasilk.example"],
+                "site_gap": "no_online_checkout",
+                "fit_score": 88,
+            }
+        ],
+    }
+    with patch.object(ClientOutreachEngine, "discover_website_prospects", return_value=fake_discovery):
+        r1 = chat_svc.handle_user_message(
+            "i want to build e commers platform cold mail around people of indore rn and tell me whoom you message keep it profeshnal not too long should not sound ai generated",
+            allow_ai=False,
+        )
+    a1 = r1["assistant_message"]
+    assert a1["mode"] == "deterministic_outreach_discovery"
+    assert "Malwa Silk House" in a1["content"]
+    assert "owner@malwasilk.example" in a1["content"]
+    assert a1["metadata"].get("draft_id")
+    assert a1["metadata"].get("milo_status") == "needs_approval"
+
+    # 3. Conversational "can you make an agent for this" creates real MILO agent using thread context
+    r2 = chat_svc.handle_user_message(
+        "can you make an agent for this, this would be my regular work in some while",
+        thread_id=r1["thread_id"],
+        allow_ai=False,
+    )
+    a2 = r2["assistant_message"]
+    assert a2["mode"] == "deterministic_agent_created"
+    assert a2["metadata"].get("agent_id")
+    assert a2["metadata"].get("milo_status") == "done"
+    assert "Zapier" not in a2["content"]
+    assert "Agents" in a2["content"]
+
+    # 4. Compact overview carries pending_titles and concise chat prompt omits JSON wrapper when no tool attached
+    ov_compact = svc.get_overview(compact=True)
+    assert "pending_titles" in ov_compact
+    pkg = ControlRoomService.build_compact_chat_prompt(
+        prompt="Explain cold email subject line best practices",
+        snapshot={"runner_health": {"state": "IDLE"}, "economy_mode": "FREE_ONLY"},
+        provider="groq",
+        model_id="openai/gpt-oss-120b",
+        classification_value="CONFIDENTIAL_PRIVATE",
+        include_tool_schema=False,
+    )
+    assert "never JSON" in pkg["system_part"]
+    assert "Optional JSON" not in pkg["system_part"]

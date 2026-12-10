@@ -895,22 +895,60 @@ class MiloChatService:
 
         # 1c-agent. Natural-language Specialist Agent Creation (preserves `spawn agent slug: role`)
         m_mk_agent = re.match(
-            r"^(?:create|make|build|add)\s+(?:an?\s+|new\s+)?(?:ai\s+)?agent\s+(?:for|to|about)\s+(.+)$",
+            r"^(?:(?:can|could|will|would)\s+you\s+|please\s+|hey\s+milo\s*[,:\s]+|milo\s*[,:\s]+)?(?:create|make|build|spawn|set\s*up|add)\s+(?:an?\s+|new\s+|one\s+|my\s+)?(?:recurring\s+|regular\s+|custom\s+|ai\s+)?agent\b(?:\s*(?:for|to|about|that)\s+(.+))?$",
             cleaned,
             re.IGNORECASE,
         )
-        if m_mk_agent:
+        if m_mk_agent and not re.search(r"\b(?:explain|how\s+do|what\s+agents?|example)\b", lower):
             from ..business.creator_pipeline import AgentOrchestrator
-            desc = m_mk_agent.group(1).strip()
-            slug = re.sub(r"[^a-z0-9]+", "_", desc.lower()).strip("_")[:28] or "custom_agent"
+            raw_desc = (m_mk_agent.group(1) or "").strip()
+            raw_desc = re.sub(r"[,.;!?]+$", "", raw_desc).strip()
+            generic_ref = (
+                not raw_desc
+                or bool(re.match(r"^(?:this|that|it|this\s+work|that\s+work|my\s+regular\s+work|regular\s+work|same)(?:\b|[,.\s])", raw_desc, re.IGNORECASE))
+            )
+            desc = raw_desc
+            if generic_ref:
+                recent_ctx = []
+                try:
+                    hist_msgs = self.list_messages(limit=8, thread_id=thread_id, lane=lane)
+                    for hm in reversed(hist_msgs):
+                        if hm.get("role") == "founder":
+                            txt_h = sanitize_text(str(hm.get("content") or "")).strip()
+                            if txt_h and txt_h.lower() != lower:
+                                recent_ctx.append(txt_h)
+                            if len(recent_ctx) >= 2:
+                                break
+                except Exception:
+                    recent_ctx = []
+                combined_ctx = " ".join(recent_ctx).lower()
+                if any(w in combined_ctx for w in ("cold mail", "cold email", "prospect", "client", "customer", "costomer", "e commers", "ecommerce", "website")):
+                    loc_m = re.search(r"\b(?:in|of|around)\s+([a-z]{3,24})\b", combined_ctx)
+                    loc_label = loc_m.group(1).title() if loc_m and loc_m.group(1) not in ("this", "that", "your", "some") else ""
+                    desc = f"Web & E-commerce Client Outreach{' (' + loc_label + ')' if loc_label else ''}"
+                elif recent_ctx:
+                    desc = recent_ctx[0][:72]
+                else:
+                    desc = "Recurring Business & Automation Assistant"
+            low_d = desc.lower()
+            caps = [desc[:60]]
+            if any(w in low_d for w in ("outreach", "mail", "email", "client", "lead", "prospect", "ecom", "website")):
+                caps = ["web_prospect_discovery", "cold_email_drafting", "reply_triage", "shortlist_calls"]
+            elif any(w in low_d for w in ("trad", "stock", "market", "nifty", "crypto")):
+                caps = ["market_data", "technical_analysis", "position_sizing"]
+            elif any(w in low_d for w in ("short", "reel", "youtube", "instagram", "video", "creator")):
+                caps = ["script_research", "tts_voiceover", "video_assembly", "thumbnail_spec"]
+            slug = re.sub(r"[^a-z0-9]+", "_", low_d).strip("_")[:28] or "custom_agent"
             role = desc[:72]
-            agent = AgentOrchestrator(self.ws).spawn_agent(name=slug, role=role, capabilities=[role])
+            agent = AgentOrchestrator(self.ws).spawn_agent(name=slug, role=role, capabilities=caps)
             return (
-                f"Created agent **`{agent['name']}`** ({agent['role']}).\n"
-                "Open **Agents** in the sidebar to run tasks on it and see what it has done.",
+                f"Done — created your custom MILO agent **`{agent['name']}`** ({agent['role']}).\n\n"
+                f"- **Capabilities:** {', '.join(caps)}\n"
+                "- **Status:** Ready to run (not waiting on you)\n"
+                "- **Next Step:** Open **Agents** in the sidebar and click **Run** anytime, or tell me `trigger agent " + agent["name"] + ": <your instruction>` here.",
                 "deterministic_agent_created",
                 0,
-                agent,
+                {**agent, "milo_status": "done"},
             )
 
         # 1d. Stage 3 Client Outreach, Website Prospect Discovery, Reply Triage & Shortlist
@@ -950,23 +988,98 @@ class MiloChatService:
             cleaned,
             re.IGNORECASE,
         )
-        if m_find_clients:
+        m_nat_outreach = None
+        if not m_find_clients:
+            has_outreach_goal = bool(re.search(
+                r"\b(?:cold\s*e?mail|cold\s*mail|outreach|prospects?|leads?|customers?|costomers|suromers|businesses?|stores?|shops?|brands?)\b",
+                lower,
+            ))
+            has_action_verb = bool(re.search(
+                r"\b(?:find|search|scan|start|run|want\s+to|message|whoom|whom|around|target)\b",
+                lower,
+            ))
+            m_loc = re.search(
+                r"\b(?:around\s+(?:people|folks|shops|stores|businesses|clients|customers)\s+of|in|across|around)\s+([a-z][a-z\s]{1,24}?)(?=\s+(?:rn|right\s+now|and|tell|who|whoom|whom|keep|for|so|to|please)\b|[,.?!]|$)",
+                lower,
+            )
+            if has_outreach_goal and has_action_verb and m_loc:
+                cand_loc = m_loc.group(1).strip()
+                if cand_loc not in ("this", "that", "ind", "my", "the", "local", "your", "some", "india", "general"):
+                    m_nat_outreach = cand_loc
+                elif cand_loc == "india":
+                    m_nat_outreach = "India"
+        if m_find_clients or m_nat_outreach:
             from ..business.marketing_engine import ClientOutreachEngine
-            niche = m_find_clients.group(1).strip()
-            region = (m_find_clients.group(2) or "local").strip()
+            if m_find_clients:
+                niche = m_find_clients.group(1).strip()
+                region = (m_find_clients.group(2) or "local").strip()
+            else:
+                region = str(m_nat_outreach).strip().title()
+                if any(w in lower for w in ("e commers", "e-commerce", "ecommerce", "ecommers", "online store")):
+                    niche = "retail boutiques and local stores needing e-commerce"
+                elif any(w in lower for w in ("clinic", "dental", "doctor", "hospital")):
+                    niche = "clinics and healthcare practices"
+                elif any(w in lower for w in ("restaurant", "cafe", "bakery")):
+                    niche = "restaurants and cafes"
+                else:
+                    niche = "local businesses needing websites"
             scope = "international" if any(w in region.lower() for w in ("usa", "uk", "dubai", "global", "international", "europe", "canada")) else "local"
             eng = ClientOutreachEngine(self.ws)
             res = eng.discover_website_prospects(niche=niche, region=region, scope=scope, limit=6)
+            staged_drafts = []
+            for p in res.get("prospects", []):
+                emails = p.get("public_emails") or []
+                if emails:
+                    em = str(emails[0]).strip().lower()
+                    try:
+                        eng.register_leads([{"company": p["company"], "email": em, "source": "live_outreach_scan"}])
+                        d_obj = eng.draft_cold_email(
+                            lead_email=em,
+                            value_proposition=f"clean e-commerce & Google-indexed website setup for {p['company']} ({region})",
+                        )
+                        staged_drafts.append(d_obj)
+                    except Exception:
+                        pass
+            smtp_ready = bool(os.environ.get("MILO_SMTP_HOST") and os.environ.get("MILO_SMTP_USER"))
             lines = [
-                f"**Website Prospect Scan — `{niche}` ({region}, {scope}):**",
-                f"- Discovered **{res['discovered_count']}** business listing(s); **{res['emails_found_count']}** public email(s) captured ($0.00).",
+                f"**Website Prospect Scan & Outreach Plan — `{niche}` ({region}, {scope}):**",
+                f"- **What MILO did:** Scanned public web listings — found **{res['discovered_count']}** candidate(s), captured **{res['emails_found_count']}** public email(s), and queued **{len(staged_drafts)}** personalized draft(s) at **$0.00**.",
             ]
-            for p in res["prospects"][:5]:
-                em_txt = p["public_emails"][0] if p["public_emails"] else "no public email exposed yet"
-                lines.append(f"- **{p['company']}** — `{p['site_gap']}` (`{em_txt}`) | Fit `{p['fit_score']}/100`")
-            if not res["prospects"]:
-                lines.append("- Tip: Try a clearer query like `find website clients: dental clinics in Jaipur`.")
-            return "\n".join(lines), "deterministic_outreach_discovery", 0, res
+            for idx_p, p in enumerate(res.get("prospects", [])[:5], 1):
+                em_txt = p["public_emails"][0] if p["public_emails"] else (p.get("website") or "no public email exposed yet")
+                lines.append(f"{idx_p}. **{p['company']}** — `{p['site_gap']}` (`{em_txt}`) · Fit `{p['fit_score']}/100`")
+            if not res.get("prospects"):
+                lines.append(f"- No public business websites with open email turned up on that first scan for **{region}** yet — try a tighter niche like `find website clients: clothing boutiques in {region}` or `find website clients: jewellery shops in {region}`.")
+            lines.extend([
+                "",
+                "**Sample Outreach Message (short, natural, non-salesy):**",
+                "```",
+                f"Subject: Quick thought on {region} store orders online",
+                "",
+                "Hi [Name],",
+                "",
+                f"Saw your business in {region}. A lot of local shoppers search Google first before visiting — if someone wants to browse your catalog or order directly on WhatsApp/UPI, having a fast product site makes that easy.",
+                "",
+                "I help local brands set up simple e-commerce stores (domain, Google listing, and mobile checkout included). Happy to mock up a 1-page preview idea for you if useful — zero pressure.",
+                "",
+                "Best,",
+                "Daksh",
+                "```",
+            ])
+            if staged_drafts:
+                lines.append(f"\n- **Status — Waiting on Your Approval:** Review & approve queued draft `{staged_drafts[0]['draft_id']}` below before anything sends externally" + ("" if smtp_ready else " (and set `MILO_SMTP_HOST`/`MILO_SMTP_USER`/`MILO_SMTP_PASS` when you want emails sent live)."))
+                milo_state = "needs_approval"
+            else:
+                lines.append("\n- **Status — Done (Your Turn Next):** Nothing was sent externally. Tell me a specific category (e.g. `boutiques`, `jewellery`, `cafes` in " + region + ") or paste any business email to draft a ready pitch.")
+                milo_state = "done"
+            meta_out = {
+                **res,
+                "staged_drafts": staged_drafts,
+                "milo_status": milo_state,
+            }
+            if staged_drafts:
+                meta_out["draft_id"] = staged_drafts[0]["draft_id"]
+            return "\n".join(lines), "deterministic_outreach_discovery", 0, meta_out
 
         m_rep_triage = re.match(
             r"^(?:client\s+reply|prospect\s+reply|triage\s+reply)\s+([^\s:]+@[^\s:]+)\s*[:\-]\s*(.+)$",
@@ -2814,6 +2927,8 @@ class MiloChatService:
                 clean_reply = self._extract_chat_reply_text(raw_text) or str(
                     ai_res.get("text") or ai_res.get("reply") or "No response returned."
                 )
+                if clean_reply.strip().startswith("{") and '"reply"' in clean_reply:
+                    clean_reply = self._extract_chat_reply_text(clean_reply) or clean_reply
                 return (
                     clean_reply,
                     "ai_read_only",
@@ -3718,6 +3833,26 @@ class MiloChatService:
         obj = cls._parse_json_envelope(raw_text)
         if obj and obj.get("response_type") == "chat_reply" and isinstance(obj.get("reply"), str):
             return obj["reply"].strip()
+        txt = (raw_text or "").strip()
+        if '"response_type"' in txt and '"reply"' in txt:
+            m_rep = re.search(r'"reply"\s*:\s*"(.*)', txt, re.DOTALL)
+            if m_rep:
+                extracted = m_rep.group(1)
+                # Strip complete closing JSON quote/brace or trailing partial key/escape artifact
+                extracted = re.sub(r'(?<!\\)"\s*(?:,\s*"[A-Za-z0-9_]+"\s*:.*|\})?\s*$', "", extracted, flags=re.DOTALL)
+                if extracted.endswith("\\") and not extracted.endswith("\\\\"):
+                    extracted = extracted[:-1]
+                extracted = (
+                    extracted.replace("\\r\\n", "\n")
+                    .replace("\\n", "\n")
+                    .replace("\\t", "\t")
+                    .replace('\\"', '"')
+                    .replace("\\/", "/")
+                    .replace("\\\\", "\\")
+                    .strip()
+                )
+                if extracted:
+                    return extracted
         return None
 
     def _try_execute_typed_ai_intent(
