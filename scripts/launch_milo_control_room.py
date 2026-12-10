@@ -127,8 +127,9 @@ def run_server_blocking(ws: Path, port: int, session_token: str) -> int:
         )
 
         import logging
+        from logging.handlers import RotatingFileHandler
         log_path = ws / "data" / "control_room" / "server.log"
-        file_handler = logging.FileHandler(str(log_path), mode="a", encoding="utf-8")
+        file_handler = RotatingFileHandler(str(log_path), maxBytes=2_000_000, backupCount=3, encoding="utf-8")
         file_handler.setLevel(logging.INFO)
         file_handler.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s"))
         root_logger = logging.getLogger()
@@ -214,7 +215,7 @@ def ensure_background_supervisor(ws: Path, *, poll_interval: int = 10) -> Dict[s
     if is_production_root(ws):
         raise PermissionError(f"Refusing to start background supervisor for production '{ws}'.")
 
-    health_file = assert_dev_path_contained(ws / "data" / "runner" / "health.json", ws)
+    health_file = assert_dev_path_contained(ws / "data" / "worker_jobs" / "runner_health.json", ws)
     if health_file.exists():
         try:
             data = json.loads(health_file.read_text(encoding="utf-8"))
@@ -242,7 +243,7 @@ def ensure_background_supervisor(ws: Path, *, poll_interval: int = 10) -> Dict[s
             | getattr(subprocess, "CREATE_NO_WINDOW", 0)
         )
 
-    sup_log = assert_dev_path_contained(ws / "data" / "runner" / "launcher_supervisor.log", ws)
+    sup_log = assert_dev_path_contained(ws / "data" / "worker_jobs" / "launcher_supervisor.log", ws)
     sup_log.parent.mkdir(parents=True, exist_ok=True)
     env = os.environ.copy()
     env["PYTHONDONTWRITEBYTECODE"] = "1"

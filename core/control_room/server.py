@@ -28,7 +28,14 @@ from pydantic import BaseModel, Field
 from ..self_dev.gate import GateApprovalError
 from ..self_dev.goal_intake import GoalValidationError
 from ..self_dev.patch_pipeline import PatchPipelineError
-from .service import ControlRoomService
+from .service import ControlRoomService, SAFE_ID_RE
+
+
+def _assert_safe_id(value: str, label: str = "id") -> str:
+    clean = str(value or "").strip()
+    if not SAFE_ID_RE.fullmatch(clean) or ".." in clean or "/" in clean or "\\" in clean:
+        raise HTTPException(status_code=400, detail=f"Invalid {label}")
+    return clean
 
 
 STATIC_DIR = (Path(__file__).resolve().parent / "static").resolve()
@@ -57,7 +64,7 @@ class NotificationPrefsBody(BaseModel):
 
 
 class NotificationsReadBody(BaseModel):
-    ids: List[str] = Field(default_factory=list)
+    ids: List[str] = Field(default_factory=list, max_length=200)
     read: bool = True
 
 
@@ -89,7 +96,7 @@ class SiteGenerateBody(BaseModel):
 
 
 class ChatMessageBody(BaseModel):
-    text: str = Field(..., min_length=1, max_length=2000)
+    text: str = Field(..., min_length=1, max_length=16000)
     confirm_goal_submit: bool = False
     allow_ai: bool = False
     thread_id: Optional[str] = Field(default=None, max_length=64)
@@ -99,11 +106,86 @@ class ChatMessageBody(BaseModel):
 class ChatThreadCreateBody(BaseModel):
     title: str = Field(default="New conversation", min_length=1, max_length=80)
     lane: str = Field(default="personal", pattern="^(personal|dev_synthetic)$")
+    project_id: Optional[str] = Field(default=None, max_length=64)
+
+
+class ChatThreadRenameBody(BaseModel):
+    title: str = Field(..., min_length=1, max_length=80)
+
+
+class ChatThreadPinBody(BaseModel):
+    pinned: bool = True
+
+
+class ProjectCreateBody(BaseModel):
+    name: str = Field(..., min_length=1, max_length=60)
+
+
+class ProjectRenameBody(BaseModel):
+    name: str = Field(..., min_length=1, max_length=60)
+
+
+class ThreadProjectAssignBody(BaseModel):
+    project_id: Optional[str] = Field(default=None, max_length=64)
+
+
+class AgentCreateBody(BaseModel):
+    name: str = Field(..., min_length=1, max_length=80)
+    role: str = Field(default="Specialist Agent", max_length=120)
+    capabilities: Optional[List[str]] = Field(default=None, max_length=20)
+
+
+class AgentRunBody(BaseModel):
+    task: str = Field(..., min_length=1, max_length=2000)
+    allow_ai: bool = False
+
+
+class PortalIntakeBody(BaseModel):
+    client_name: str = Field(..., min_length=1, max_length=120)
+    company_name: str = Field(..., min_length=1, max_length=120)
+    contact_email: str = Field(..., min_length=3, max_length=200)
+    project_title: str = Field(..., min_length=1, max_length=200)
+    notes: Optional[str] = Field(default="", max_length=2000)
+    budget_usd: Optional[float] = Field(default=None, gt=0)
+
+
+class PortalProjectStatusBody(BaseModel):
+    status: str = Field(..., min_length=1, max_length=32)
 
 
 class CompanionTaskCreateBody(BaseModel):
     title: str = Field(..., min_length=1, max_length=200)
     deadline_hint: Optional[str] = Field(default=None, max_length=120)
+
+
+class CompanionTaskPatchBody(BaseModel):
+    title: Optional[str] = Field(default=None, min_length=1, max_length=200)
+    status: Optional[str] = Field(default=None, max_length=32)
+    priority: Optional[str] = Field(default=None, max_length=16)
+    target_deadline: Optional[str] = Field(default=None, max_length=64)
+    clear_deadline: bool = False
+
+
+class OutreachDiscoverBody(BaseModel):
+    niche: str = Field(..., min_length=1, max_length=120)
+    region: str = Field(default="local", max_length=120)
+    scope: str = Field(default="local", pattern="^(local|national|international)$")
+    limit: int = Field(default=6, ge=1, le=10)
+
+
+class OutreachDraftActionBody(BaseModel):
+    confirm: bool = False
+
+
+class OutreachTriageBody(BaseModel):
+    from_email: str = Field(..., min_length=3, max_length=200)
+    incoming_message: str = Field(..., min_length=1, max_length=2000)
+    company: str = Field(default="", max_length=120)
+    region: str = Field(default="", max_length=120)
+
+
+class FeatureApproveBody(BaseModel):
+    confirm: bool = False
 
 
 class VoicePrefsBody(BaseModel):
@@ -118,7 +200,7 @@ class VoiceSpeakBody(BaseModel):
 
 class CampaignDecideBody(BaseModel):
     decision: str = Field(..., pattern=r"^(?i)(APPROVED|REJECTED)$")
-    notes: Optional[str] = None
+    notes: Optional[str] = Field(default=None, max_length=1000)
 
 
 class AuthUnlockBody(BaseModel):
@@ -312,10 +394,19 @@ def create_app(
             return resp
         return FileResponse(str(STATIC_DIR / "index.html"))
 
+    _unlock_failures: List[float] = []
+
     @app.post("/api/auth/unlock")
     def unlock_session(body: AuthUnlockBody):
+        import time as _time
+        now_t = _time.monotonic()
+        _unlock_failures[:] = [t for t in _unlock_failures if (now_t - t) < 60.0]
+        if len(_unlock_failures) >= 10:
+            raise HTTPException(status_code=429, detail="Too many unlock attempts; retry in 60 seconds")
         if not hmac.compare_digest(body.token.strip(), token):
+            _unlock_failures.append(now_t)
             raise HTTPException(status_code=403, detail="Invalid session token")
+        _unlock_failures.clear()
         resp = JSONResponse({"authenticated": True, "csrf_token": csrf_expected})
         resp.set_cookie(
             key="milo_cr_session",
@@ -346,9 +437,9 @@ def create_app(
         return HTTPException(status_code=500, detail=f"Control Room error: {exc}")
 
     @app.get("/api/overview")
-    def api_overview():
+    def api_overview(compact: bool = Query(default=False)):
         try:
-            return service.get_overview()
+            return service.get_overview(compact=compact)
         except Exception as exc:
             raise _map_domain_error(exc)
 
@@ -373,7 +464,7 @@ def create_app(
     def api_decide_proposal(proposal_id: str, body: ProposalDecisionBody):
         try:
             return service.decide_proposal(
-                proposal_id=proposal_id,
+                proposal_id=_assert_safe_id(proposal_id, "proposal_id"),
                 decision=body.decision,
                 notes=body.notes,
                 confirm=body.confirm,
@@ -385,8 +476,8 @@ def create_app(
     def api_decide_subtask(milestone_id: str, subtask_id: str, body: SubtaskDecisionBody):
         try:
             return service.decide_subtask(
-                milestone_id=milestone_id,
-                subtask_id=subtask_id,
+                milestone_id=_assert_safe_id(milestone_id, "milestone_id"),
+                subtask_id=_assert_safe_id(subtask_id, "subtask_id"),
                 decision=body.decision,
                 notes=body.notes,
                 confirm=body.confirm,
@@ -419,7 +510,7 @@ def create_app(
     @app.post("/api/notifications/{item_id}/resolve")
     def api_notifications_resolve(item_id: str, body: NotificationResolveBody):
         try:
-            return service.resolve_notification(item_id=item_id, state=body.state, note=body.note)
+            return service.resolve_notification(item_id=_assert_safe_id(item_id, "item_id"), state=body.state, note=body.note)
         except Exception as exc:
             raise _map_domain_error(exc)
 
@@ -497,21 +588,32 @@ def create_app(
     @app.post("/api/chat/threads")
     def api_chat_threads_create(body: ChatThreadCreateBody):
         try:
-            return service.chat_service.create_thread(title=body.title, lane=body.lane)
+            pid = _assert_safe_id(body.project_id, "project_id") if body.project_id else None
+            return service.chat_service.create_thread(title=body.title, lane=body.lane, project_id=pid)
+        except Exception as exc:
+            raise _map_domain_error(exc)
+
+    @app.patch("/api/chat/threads/{thread_id}")
+    def api_chat_thread_rename(thread_id: str, body: ChatThreadRenameBody):
+        try:
+            return service.chat_service.rename_thread(
+                thread_id=_assert_safe_id(thread_id, "thread_id"),
+                title=body.title,
+            )
         except Exception as exc:
             raise _map_domain_error(exc)
 
     @app.post("/api/chat/threads/{thread_id}/pin")
-    def api_chat_thread_pin(thread_id: str, body: Dict[str, Any]):
+    def api_chat_thread_pin(thread_id: str, body: ChatThreadPinBody):
         try:
-            return service.chat_service.pin_thread(thread_id=thread_id, pinned=bool(body.get("pinned", True)))
+            return service.chat_service.pin_thread(thread_id=_assert_safe_id(thread_id, "thread_id"), pinned=body.pinned)
         except Exception as exc:
             raise _map_domain_error(exc)
 
     @app.delete("/api/chat/threads/{thread_id}")
     def api_chat_thread_delete(thread_id: str):
         try:
-            return service.chat_service.delete_thread(thread_id=thread_id, purge_memory=True)
+            return service.chat_service.delete_thread(thread_id=_assert_safe_id(thread_id, "thread_id"), purge_memory=True)
         except Exception as exc:
             raise _map_domain_error(exc)
 
@@ -524,22 +626,22 @@ def create_app(
             raise _map_domain_error(exc)
 
     @app.post("/api/agents")
-    def api_agents_create(body: Dict[str, Any]):
+    def api_agents_create(body: AgentCreateBody):
         try:
             from ..business.creator_pipeline import AgentOrchestrator
-            name = str(body.get("name") or "").strip()
-            role = str(body.get("role") or "Specialist Agent").strip()
-            caps = body.get("capabilities") if isinstance(body.get("capabilities"), list) else None
-            return AgentOrchestrator(service.ws).spawn_agent(name=name, role=role, capabilities=caps)
+            return AgentOrchestrator(service.ws).spawn_agent(name=body.name.strip(), role=body.role.strip(), capabilities=body.capabilities)
         except Exception as exc:
             raise _map_domain_error(exc)
 
     @app.post("/api/agents/{name}/run")
-    def api_agents_run(name: str, body: Dict[str, Any]):
+    def api_agents_run(name: str, body: AgentRunBody):
         try:
             from ..business.creator_pipeline import AgentOrchestrator
-            task_text = str(body.get("task") or "").strip()
-            return AgentOrchestrator(service.ws).run_agent_task(name, task_text=task_text)
+            return AgentOrchestrator(service.ws).run_agent_task(
+                _assert_safe_id(name, "agent"),
+                task_text=body.task.strip(),
+                allow_ai=body.allow_ai,
+            )
         except Exception as exc:
             raise _map_domain_error(exc)
 
@@ -547,7 +649,7 @@ def create_app(
     def api_agents_delete(name: str):
         try:
             from ..business.creator_pipeline import AgentOrchestrator
-            return AgentOrchestrator(service.ws).delete_agent(name)
+            return AgentOrchestrator(service.ws).delete_agent(_assert_safe_id(name, "agent"))
         except Exception as exc:
             raise _map_domain_error(exc)
 
@@ -559,18 +661,33 @@ def create_app(
             raise _map_domain_error(exc)
 
     @app.post("/api/chat/projects")
-    def api_chat_projects_create(body: Dict[str, Any]):
+    def api_chat_projects_create(body: ProjectCreateBody):
         try:
-            return {"project": service.chat_service.create_project(name=str(body.get("name") or ""))}
+            return {"project": service.chat_service.create_project(name=body.name.strip())}
+        except Exception as exc:
+            raise _map_domain_error(exc)
+
+    @app.patch("/api/chat/projects/{project_id}")
+    def api_chat_projects_rename(project_id: str, body: ProjectRenameBody):
+        try:
+            return {"project": service.chat_service.rename_project(project_id=_assert_safe_id(project_id, "project_id"), name=body.name.strip())}
+        except Exception as exc:
+            raise _map_domain_error(exc)
+
+    @app.delete("/api/chat/projects/{project_id}")
+    def api_chat_projects_delete(project_id: str):
+        try:
+            return service.chat_service.delete_project(project_id=_assert_safe_id(project_id, "project_id"))
         except Exception as exc:
             raise _map_domain_error(exc)
 
     @app.post("/api/chat/threads/{thread_id}/project")
-    def api_chat_thread_assign_project(thread_id: str, body: Dict[str, Any]):
+    def api_chat_thread_assign_project(thread_id: str, body: ThreadProjectAssignBody):
         try:
+            pid = _assert_safe_id(body.project_id, "project_id") if body.project_id else None
             return service.chat_service.assign_thread_project(
-                thread_id=thread_id,
-                project_id=body.get("project_id"),
+                thread_id=_assert_safe_id(thread_id, "thread_id"),
+                project_id=pid,
             )
         except Exception as exc:
             raise _map_domain_error(exc)
@@ -593,17 +710,21 @@ def create_app(
         from fastapi.encoders import jsonable_encoder
         from fastapi.responses import StreamingResponse
 
-        res = jsonable_encoder(
-            service.chat_service.handle_user_message(
-                body.text,
-                confirm_goal_submit=body.confirm_goal_submit,
-                allow_ai=body.allow_ai,
-                thread_id=body.thread_id,
-                lane=body.lane,
-            )
-        )
-
         def _event_gen():
+            yield f"event: status\ndata: {json.dumps({'phase': 'thinking'})}\n\n"
+            try:
+                res = jsonable_encoder(
+                    service.chat_service.handle_user_message(
+                        body.text,
+                        confirm_goal_submit=body.confirm_goal_submit,
+                        allow_ai=body.allow_ai,
+                        thread_id=body.thread_id,
+                        lane=body.lane,
+                    )
+                )
+            except Exception as exc:
+                yield f"event: error\ndata: {json.dumps({'detail': str(exc)})}\n\n"
+                return
             content = str((res.get("assistant_message") or {}).get("content") or "")
             words = content.split(" ")
             for idx in range(0, len(words), 6):
@@ -637,17 +758,68 @@ def create_app(
             from ..assistant import PersonalObjectivesManager
             from ..assistant.models import ObjectiveStatus
 
+            oid = _assert_safe_id(objective_id, "objective_id")
             updated = None
             for store_path in (
                 service.ws / "data" / "assistant" / "objectives.json",
                 service.ws / "data" / "personal_assistant" / "objectives.json",
             ):
                 pm = PersonalObjectivesManager(service.ws, store_path)
-                if pm.get_objective(objective_id) is not None:
-                    updated = pm.update_status(objective_id, ObjectiveStatus.COMPLETED)
+                if pm.get_objective(oid) is not None:
+                    updated = pm.update_status(oid, ObjectiveStatus.COMPLETED)
             if updated is None:
-                raise KeyError(f"Task '{objective_id}' not found.")
+                raise KeyError(f"Task '{oid}' not found.")
             return {"objective": updated.to_dict(), "day": service.chat_service.get_my_day_overview()}
+        except Exception as exc:
+            raise _map_domain_error(exc)
+
+    @app.patch("/api/companion/tasks/{objective_id}")
+    def api_companion_patch_task(objective_id: str, body: CompanionTaskPatchBody):
+        try:
+            from ..assistant import PersonalObjectivesManager
+            from ..assistant.models import ObjectivePriority, ObjectiveStatus
+
+            oid = _assert_safe_id(objective_id, "objective_id")
+            st_enum = ObjectiveStatus(body.status.strip().upper()) if body.status else None
+            pr_enum = ObjectivePriority(body.priority.strip().upper()) if body.priority else None
+            updated = None
+            for store_path in (
+                service.ws / "data" / "assistant" / "objectives.json",
+                service.ws / "data" / "personal_assistant" / "objectives.json",
+            ):
+                pm = PersonalObjectivesManager(service.ws, store_path)
+                if pm.get_objective(oid) is not None:
+                    updated = pm.update_objective(
+                        oid,
+                        title=body.title,
+                        priority=pr_enum,
+                        status=st_enum,
+                        target_deadline=body.target_deadline,
+                        clear_deadline=body.clear_deadline,
+                    )
+            if updated is None:
+                raise KeyError(f"Task '{oid}' not found.")
+            return {"objective": updated.to_dict(), "day": service.chat_service.get_my_day_overview()}
+        except Exception as exc:
+            raise _map_domain_error(exc)
+
+    @app.delete("/api/companion/tasks/{objective_id}")
+    def api_companion_delete_task(objective_id: str):
+        try:
+            from ..assistant import PersonalObjectivesManager
+
+            oid = _assert_safe_id(objective_id, "objective_id")
+            deleted = None
+            for store_path in (
+                service.ws / "data" / "assistant" / "objectives.json",
+                service.ws / "data" / "personal_assistant" / "objectives.json",
+            ):
+                pm = PersonalObjectivesManager(service.ws, store_path)
+                if pm.get_objective(oid) is not None:
+                    deleted = pm.delete_objective(oid)
+            if deleted is None:
+                raise KeyError(f"Task '{oid}' not found.")
+            return {"deleted": deleted, "day": service.chat_service.get_my_day_overview()}
         except Exception as exc:
             raise _map_domain_error(exc)
 
@@ -660,10 +832,36 @@ def create_app(
         except Exception as exc:
             raise _map_domain_error(exc)
 
+    @app.post("/api/companion/reminders/{reminder_id}/complete")
+    def api_companion_complete_reminder(reminder_id: str):
+        try:
+            from ..assistant import ReminderManager
+
+            rid = _assert_safe_id(reminder_id, "reminder_id")
+            rm = ReminderManager(service.ws, service.ws / "data" / "assistant" / "reminders.json")
+            res = rm.complete_reminder(rid)
+            return {"completed": res, "day": service.chat_service.get_my_day_overview()}
+        except Exception as exc:
+            raise _map_domain_error(exc)
+
+    @app.delete("/api/companion/reminders/{reminder_id}")
+    def api_companion_delete_reminder(reminder_id: str):
+        try:
+            from ..assistant import ReminderManager
+
+            rid = _assert_safe_id(reminder_id, "reminder_id")
+            rm = ReminderManager(service.ws, service.ws / "data" / "assistant" / "reminders.json")
+            res = rm.delete_reminder(rid)
+            return {"deleted": res, "day": service.chat_service.get_my_day_overview()}
+        except Exception as exc:
+            raise _map_domain_error(exc)
+
     @app.get("/api/companion/business")
     def api_companion_business():
         try:
             from ..business.executive_snapshot import build_executive_snapshot, format_executive_snapshot
+            from ..business.marketing_engine import ClientOutreachEngine
+            from ..self_dev.feature_builder import FeatureBuilderEngine
 
             snap = build_executive_snapshot(service.ws)
             return {
@@ -671,7 +869,93 @@ def create_app(
                 "narrative": format_executive_snapshot(snap),
                 "sites": service.list_sites(),
                 "briefings": service.list_briefings(limit=4),
+                "outreach": ClientOutreachEngine(service.ws).get_status(),
+                "features": FeatureBuilderEngine(service.ws).list_features(),
             }
+        except Exception as exc:
+            raise _map_domain_error(exc)
+
+    @app.get("/api/outreach/status")
+    def api_outreach_status():
+        try:
+            from ..business.marketing_engine import ClientOutreachEngine
+
+            eng = ClientOutreachEngine(service.ws)
+            status = eng.get_status()
+            prospects = list(eng._load_json_dict(eng.prospects_file).values())
+            drafts = list(eng._load_json_dict(eng.queue_file).values())
+            status["recent_prospects"] = prospects[-12:]
+            status["all_drafts"] = drafts[-12:]
+            return status
+        except Exception as exc:
+            raise _map_domain_error(exc)
+
+    @app.post("/api/outreach/discover")
+    def api_outreach_discover(body: OutreachDiscoverBody):
+        try:
+            from ..business.marketing_engine import ClientOutreachEngine
+
+            return ClientOutreachEngine(service.ws).discover_website_prospects(
+                niche=body.niche.strip(),
+                region=body.region.strip(),
+                scope=body.scope,
+                limit=body.limit,
+            )
+        except Exception as exc:
+            raise _map_domain_error(exc)
+
+    @app.post("/api/outreach/drafts/{draft_id}/approve-send")
+    def api_outreach_approve_send(draft_id: str, body: OutreachDraftActionBody):
+        try:
+            from ..business.marketing_engine import ClientOutreachEngine
+
+            return ClientOutreachEngine(service.ws).approve_and_send_draft(
+                _assert_safe_id(draft_id, "draft_id"),
+                founder_approved=bool(body.confirm),
+            )
+        except Exception as exc:
+            raise _map_domain_error(exc)
+
+    @app.post("/api/outreach/triage")
+    def api_outreach_triage(body: OutreachTriageBody):
+        try:
+            from ..business.marketing_engine import ClientOutreachEngine
+
+            return ClientOutreachEngine(service.ws).triage_prospect_reply(
+                from_email=body.from_email.strip(),
+                incoming_message=body.incoming_message.strip(),
+                company=body.company.strip(),
+                region=body.region.strip(),
+            )
+        except Exception as exc:
+            raise _map_domain_error(exc)
+
+    @app.post("/api/outreach/poll-inbox")
+    def api_outreach_poll_inbox():
+        try:
+            from ..connectors.remote_and_mail_bridge import ImapInboxWatcher
+
+            return ImapInboxWatcher(service.ws).poll_live_imap(limit=10)
+        except Exception as exc:
+            raise _map_domain_error(exc)
+
+    @app.get("/api/features")
+    def api_features_list():
+        try:
+            from ..self_dev.feature_builder import FeatureBuilderEngine
+
+            return FeatureBuilderEngine(service.ws).list_features()
+        except Exception as exc:
+            raise _map_domain_error(exc)
+
+    @app.post("/api/features/{feature_id}/approve")
+    def api_features_approve(feature_id: str, body: FeatureApproveBody):
+        try:
+            from ..self_dev.feature_builder import FeatureBuilderEngine
+
+            if not body.confirm:
+                raise PermissionError("Explicit confirm=True is required to approve a feature proposal.")
+            return FeatureBuilderEngine(service.ws).approve_feature(_assert_safe_id(feature_id, "feature_id"))
         except Exception as exc:
             raise _map_domain_error(exc)
 
@@ -679,6 +963,15 @@ def create_app(
     def api_memory():
         try:
             return service.list_memory_and_workspaces()
+        except Exception as exc:
+            raise _map_domain_error(exc)
+
+    @app.get("/api/memory/search")
+    def api_memory_search(q: str = Query(..., min_length=1, max_length=200), limit: int = Query(default=8, ge=1, le=20)):
+        try:
+            from ..context.semantic_graph_memory import SemanticGraphMemory
+
+            return SemanticGraphMemory(service.ws).semantic_search(q.strip(), top_k=limit)
         except Exception as exc:
             raise _map_domain_error(exc)
 
@@ -733,9 +1026,10 @@ def create_app(
     @app.get("/api/sites/{site_id}")
     def api_site_get(site_id: str):
         try:
-            site = service.get_site(site_id)
+            sid = _assert_safe_id(site_id, "site_id")
+            site = service.get_site(sid)
             if not site:
-                raise HTTPException(status_code=404, detail=f"Site '{site_id}' not found")
+                raise HTTPException(status_code=404, detail=f"Site '{sid}' not found")
             return {"site": site}
         except Exception as exc:
             raise _map_domain_error(exc)
@@ -743,16 +1037,18 @@ def create_app(
     @app.get("/api/sites/{site_id}/quality")
     def api_site_quality(site_id: str):
         try:
-            return {"site_id": site_id, "quality_checklist": service.get_site_quality(site_id)}
+            sid = _assert_safe_id(site_id, "site_id")
+            return {"site_id": sid, "quality_checklist": service.get_site_quality(sid)}
         except Exception as exc:
             raise _map_domain_error(exc)
 
     @app.get("/api/sites/{site_id}/screenshots/{filename}")
     def api_site_screenshot(site_id: str, filename: str):
         try:
-            shot_path = service.get_site_screenshot_path(site_id, filename)
+            sid = _assert_safe_id(site_id, "site_id")
+            shot_path = service.get_site_screenshot_path(sid, filename)
             if not shot_path or not shot_path.exists():
-                raise HTTPException(status_code=404, detail=f"Screenshot '{filename}' not found for site '{site_id}'")
+                raise HTTPException(status_code=404, detail=f"Screenshot '{filename}' not found for site '{sid}'")
             return FileResponse(str(shot_path), media_type="image/png")
         except Exception as exc:
             raise _map_domain_error(exc)
@@ -760,8 +1056,15 @@ def create_app(
     @app.post("/api/sites/{site_id}/preview")
     def api_site_preview(site_id: str):
         try:
-            res = service.start_site_preview(site_id)
+            res = service.start_site_preview(_assert_safe_id(site_id, "site_id"))
             return {"status": "SUCCESS", "preview": res}
+        except Exception as exc:
+            raise _map_domain_error(exc)
+
+    @app.post("/api/sites/{site_id}/preview/stop")
+    def api_site_preview_stop(site_id: str):
+        try:
+            return {"status": "SUCCESS", **service.stop_site_preview(_assert_safe_id(site_id, "site_id"))}
         except Exception as exc:
             raise _map_domain_error(exc)
 
@@ -790,7 +1093,7 @@ def create_app(
     @app.post("/api/campaign/{campaign_id}/decide")
     def api_campaign_decide(campaign_id: str, body: CampaignDecideBody):
         try:
-            return service.decide_campaign(campaign_id, decision=body.decision, notes=body.notes)
+            return service.decide_campaign(_assert_safe_id(campaign_id, "campaign_id"), decision=body.decision, notes=body.notes)
         except Exception as exc:
             raise _map_domain_error(exc)
 
@@ -843,24 +1146,16 @@ def create_app(
         }
 
     @app.post("/api/portal/intake")
-    def api_portal_intake(payload: Dict[str, Any]):
+    def api_portal_intake(payload: PortalIntakeBody):
         import uuid
         from ..business.client_project_manager import ClientProjectManager
 
-        client_name = str(payload.get("client_name") or "").strip()
-        company_name = str(payload.get("company_name") or "").strip()
-        contact_email = str(payload.get("contact_email") or "").strip()
-        project_title = str(payload.get("project_title") or "").strip()
-        notes = str(payload.get("notes") or "").strip()
-        raw_budget = payload.get("budget_usd")
-        budget_usd: Optional[float] = None
-        if raw_budget not in (None, ""):
-            try:
-                budget_usd = float(raw_budget)
-                if budget_usd <= 0:
-                    raise ValueError("budget_usd must be positive")
-            except Exception:
-                raise HTTPException(status_code=422, detail="Invalid budget_usd")
+        client_name = payload.client_name.strip()
+        company_name = payload.company_name.strip()
+        contact_email = payload.contact_email.strip()
+        project_title = payload.project_title.strip()
+        notes = (payload.notes or "").strip()
+        budget_usd = payload.budget_usd
 
         if not client_name or not company_name or not project_title:
             raise HTTPException(status_code=422, detail="client_name, company_name, and project_title are required")
@@ -887,33 +1182,34 @@ def create_app(
         return {"client": client.to_dict(), "project": proj.to_dict()}
 
     @app.post("/api/portal/projects/{project_id}/status")
-    def api_portal_project_status(project_id: str, payload: Dict[str, Any]):
+    def api_portal_project_status(project_id: str, payload: PortalProjectStatusBody):
         from ..business.client_project_manager import ClientProjectManager
 
-        new_status = str(payload.get("status") or "").strip().upper()
+        pid = _assert_safe_id(project_id, "project_id")
+        new_status = payload.status.strip().upper()
         if new_status not in ("SCOPED", "IN_PROGRESS", "COMPLETED"):
             raise HTTPException(status_code=422, detail="Invalid status; use SCOPED, IN_PROGRESS, or COMPLETED")
         cm = ClientProjectManager(service.ws)
-        proj = cm._projects.get(project_id)
+        proj = cm._projects.get(pid)
         if proj is None:
             raise HTTPException(status_code=404, detail="Project not found")
         if new_status == "COMPLETED":
             from ..business.coo_executor import COOProjectExecutor
 
-            tasks = COOProjectExecutor(service.ws)._load_tasks().get(project_id, [])
+            tasks = COOProjectExecutor(service.ws)._load_tasks().get(pid, [])
             verified_done = [t for t in tasks if t.get("status") == "COMPLETED" and t.get("acceptance_evidence") and t.get("evidence_sha256")]
             if not verified_done or any(t.get("status") in ("FAILED", "BLOCKED") for t in tasks):
                 raise HTTPException(status_code=409, detail="Cannot mark project COMPLETED without verified milestone evidence")
         proj.status = new_status
         cm.save()
-        return {"project_id": project_id, "status": proj.status}
+        return {"project_id": pid, "status": proj.status}
 
     @app.get("/api/portal/workflows/{project_id}")
     def api_portal_workflow_status(project_id: str):
         from ..business.autonomous_orchestrator import get_autonomous_workflow_status
 
         try:
-            return get_autonomous_workflow_status(service.ws, project_id)
+            return get_autonomous_workflow_status(service.ws, _assert_safe_id(project_id, "project_id"))
         except ValueError as exc:
             raise HTTPException(status_code=404, detail=str(exc))
 
@@ -922,7 +1218,7 @@ def create_app(
         from ..business.autonomous_orchestrator import cancel_autonomous_business_workflow
 
         try:
-            return cancel_autonomous_business_workflow(service.ws, project_id)
+            return cancel_autonomous_business_workflow(service.ws, _assert_safe_id(project_id, "project_id"))
         except ValueError as exc:
             raise HTTPException(status_code=404, detail=str(exc))
 
@@ -989,7 +1285,13 @@ loadState();"""
     @app.get("/portal", response_class=HTMLResponse)
     def portal_page(request: Request):
         cookie_tok = request.cookies.get("milo_cr_session") or ""
-        csrf_val = csrf_expected if (cookie_tok and hmac.compare_digest(cookie_tok, token)) else ""
+        if not (cookie_tok and hmac.compare_digest(cookie_tok, token)):
+            return HTMLResponse(
+                "<!DOCTYPE html><html><head><meta charset='utf-8'><title>MILO Portal Locked</title></head>"
+                "<body><h1>MILO Session Locked</h1><p>Launch MILO via Desktop shortcut or unlock at <a href='/'>Control Room</a> first.</p></body></html>",
+                status_code=401,
+            )
+        csrf_val = csrf_expected
         return HTMLResponse(
             f"""<!DOCTYPE html>
 <html lang="en">

@@ -328,8 +328,15 @@ class CapabilityRouter:
             agy_model = "gemini-4-hydrogen-low" if speed_priority else "gemini-4-hydrogen-medium"
             agy_effort = "low" if agy_model.endswith("-low") else "medium"
 
+        ollama_models = list(
+            ((inventory.get("providers") or {}).get("ollama") or {}).get("models_installed")
+            or (inventory.get("cli_status") or {}).get("ollama_models")
+            or []
+        )
+        ollama_model = str(ollama_models[0]) if ollama_models else "llama3.2:3b"
+
         candidate_specs: List[Tuple[str, str, str, str]] = [
-            ("ollama", "llama3.2:3b", "advisory_model", "local"),
+            ("ollama", ollama_model, "advisory_model", "local"),
             (
                 "antigravity",
                 agy_model,
@@ -425,6 +432,10 @@ class CapabilityRouter:
                         score += 8.0
                 elif pid == "openrouter":
                     score += 20.0 if category in (TaskCategory.CONVERSATION_QA, TaskCategory.STRUCTURED_PLANNING) else 8.0
+                elif pid == "cerebras":
+                    score += 18.0 if category in (TaskCategory.CONVERSATION_QA, TaskCategory.STRUCTURED_PLANNING) else 8.0
+                    if speed_priority:
+                        score += 6.0
                 elif pid == "groq":
                     if not needs_tools and category in (TaskCategory.CONVERSATION_QA, TaskCategory.STRUCTURED_PLANNING, TaskCategory.SENSITIVE_PRIVATE):
                         score += 30.0

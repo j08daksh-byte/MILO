@@ -66,11 +66,12 @@ def _is_port_in_use(port: int, host: str = "127.0.0.1") -> bool:
             return False
 
 
-def _check_bridge_health(port: int = BRIDGE_PORT, timeout: float = 1.0) -> Tuple[bool, Dict[str, Any]]:
+def _check_bridge_health(port: int = BRIDGE_PORT, timeout: float = 1.0, ws: Optional[Path] = None) -> Tuple[bool, Dict[str, Any]]:
     """Probe bridge daemon health on localhost."""
     url = f"http://127.0.0.1:{port}/health"
     try:
-        token_file = DEV_ROOT / "memory" / "bridge_token.json"
+        base_dir = ws.resolve() if ws is not None else DEV_ROOT
+        token_file = base_dir / "memory" / "bridge_token.json"
         auth_tok = ""
         ext_id = ""
         if token_file.exists():
@@ -104,16 +105,35 @@ def _check_bridge_health(port: int = BRIDGE_PORT, timeout: float = 1.0) -> Tuple
         return False, {"error": str(ex)}
 
 
-def _check_control_room_health(port: int = CONTROL_ROOM_PORT, timeout: float = 1.0) -> Tuple[bool, Dict[str, Any]]:
-    """Probe Control Room server health on localhost."""
-    url = f"http://127.0.0.1:{port}/healthz"
-    try:
-        with urllib.request.urlopen(url, timeout=timeout) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-            ok = data.get("status") == "ok" and data.get("service") == "milo-control-room"
-            return ok, data
-    except Exception as ex:
-        return False, {"error": str(ex)}
+def _check_control_room_health(port: int = CONTROL_ROOM_PORT, timeout: float = 1.0, ws: Optional[Path] = None) -> Tuple[bool, Dict[str, Any]]:
+    """Probe Control Room server health on localhost, respecting active session.json port."""
+    candidate_ports: List[int] = []
+    if ws is not None:
+        sess_file = Path(ws).resolve() / "data" / "control_room" / "session.json"
+        if sess_file.exists():
+            try:
+                sess = json.loads(sess_file.read_text(encoding="utf-8"))
+                s_port = int(sess.get("port") or 0)
+                if s_port > 0:
+                    candidate_ports.append(s_port)
+            except Exception:
+                pass
+    if int(port) not in candidate_ports:
+        candidate_ports.append(int(port))
+
+    last_err = "unreachable"
+    for p in candidate_ports:
+        url = f"http://127.0.0.1:{p}/healthz"
+        try:
+            with urllib.request.urlopen(url, timeout=timeout) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+                ok = data.get("status") == "ok" and data.get("service") == "milo-control-room"
+                if ok:
+                    data.setdefault("port", p)
+                    return True, data
+        except Exception as ex:
+            last_err = str(ex)
+    return False, {"error": last_err}
 
 
 def _check_supervisor_health(ws: Path) -> Tuple[bool, Dict[str, Any]]:
@@ -223,6 +243,8 @@ def start_bridge_daemon(ws: Path, port: int = BRIDGE_PORT, wait_seconds: float =
     log_file = ws / "data" / "bridge_daemon.log"
     log_file.parent.mkdir(parents=True, exist_ok=True)
     script_path = ws / "scripts" / "run_bridge_daemon.py"
+    if not script_path.exists():
+        return {"status": "SCRIPT_NOT_PRESENT", "port": port, "error": f"Missing {script_path.name} in workspace."}
 
     creationflags = 0
     if sys.platform == "win32":
@@ -256,9 +278,9 @@ def start_bridge_daemon(ws: Path, port: int = BRIDGE_PORT, wait_seconds: float =
 
 def start_control_room(ws: Path, port: int = CONTROL_ROOM_PORT, wait_seconds: float = 12.0) -> Dict[str, Any]:
     """Start Control Room server as an independent detached background process."""
-    is_up, info = _check_control_room_health(port)
+    is_up, info = _check_control_room_health(port, ws=ws)
     if is_up:
-        return {"status": "ALREADY_RUNNING", "port": port, "reused": True, "details": info}
+        return {"status": "ALREADY_RUNNING", "port": info.get("port", port), "reused": True, "details": info}
 
     try:
         from scripts.launch_milo_control_room import _resolve_pythonw_exe
@@ -267,7 +289,9 @@ def start_control_room(ws: Path, port: int = CONTROL_ROOM_PORT, wait_seconds: fl
         py_exe = Path(sys.executable)
     log_file = ws / "data" / "control_room" / "server.log"
     log_file.parent.mkdir(parents=True, exist_ok=True)
-    script_path = ws / "scripts" / "run_control_room_daemon.py"
+    script_path = ws / "scripts" / "launch_milo_control_room.py"
+    if not script_path.exists():
+        return {"status": "SCRIPT_NOT_PRESENT", "port": port, "error": f"Missing {script_path.name} in workspace."}
 
     creationflags = 0
     if sys.platform == "win32":
@@ -278,7 +302,7 @@ def start_control_room(ws: Path, port: int = CONTROL_ROOM_PORT, wait_seconds: fl
         )
 
     proc = subprocess.Popen(
-        [str(py_exe), str(script_path)],
+        [str(py_exe), "-B", str(script_path), "--workspace", str(ws), "--port", str(port), "--serve-only"],
         cwd=str(ws),
         stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
@@ -289,9 +313,9 @@ def start_control_room(ws: Path, port: int = CONTROL_ROOM_PORT, wait_seconds: fl
 
     deadline = time.monotonic() + wait_seconds
     while time.monotonic() < deadline:
-        is_up, info = _check_control_room_health(port)
+        is_up, info = _check_control_room_health(port, ws=ws)
         if is_up:
-            return {"status": "STARTED", "pid": proc.pid, "port": port, "reused": False, "details": info}
+            return {"status": "STARTED", "pid": proc.pid, "port": info.get("port", port), "reused": False, "details": info}
         time.sleep(0.3)
 
     return {"status": "FAILED_TO_START", "port": port, "pid": proc.pid}
@@ -433,8 +457,8 @@ def reconcile_dependent_services(
                 "consecutive_failures": b_state["consecutive_failures"],
             }
 
-    # 2. Reconcile Control Room Server (Port 8766)
-    cr_up, cr_info = _check_control_room_health(CONTROL_ROOM_PORT)
+    # 2. Reconcile Control Room Server
+    cr_up, cr_info = _check_control_room_health(CONTROL_ROOM_PORT, ws=ws)
     cr_state = recovery_state.setdefault("control_room", {"consecutive_failures": 0, "last_restart_at": None, "last_status": "UNKNOWN"})
     if cr_up:
         cr_state["consecutive_failures"] = 0
@@ -479,8 +503,8 @@ def reconcile_dependent_services(
 
 def get_all_services_status(ws: Path) -> Dict[str, Any]:
     """Collect truthful, live status for all 3 MILO services."""
-    b_up, b_info = _check_bridge_health(BRIDGE_PORT)
-    cr_up, cr_info = _check_control_room_health(CONTROL_ROOM_PORT)
+    b_up, b_info = _check_bridge_health(BRIDGE_PORT, ws=ws)
+    cr_up, cr_info = _check_control_room_health(CONTROL_ROOM_PORT, ws=ws)
     sup_up, sup_info = _check_supervisor_health(ws)
     sched = _get_scheduled_task_info(SUPERVISOR_TASK_NAME, ws=ws)
 

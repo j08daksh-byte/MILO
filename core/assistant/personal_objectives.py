@@ -181,6 +181,14 @@ class PersonalObjectivesManager:
         self.save()
         return obj
 
+    def delete_objective(self, objective_id: str) -> Dict[str, Any]:
+        """Delete a personal objective cleanly from disk."""
+        obj = self._objectives.pop(objective_id, None)
+        if obj is None:
+            raise KeyError(f"Objective '{objective_id}' not found.")
+        self.save()
+        return {"deleted": objective_id, "title": obj.title}
+
     def revert_last_edit(self, objective_id: str) -> PersonalObjective:
         """Revert the most recent reversible edit recorded in edit_history."""
         obj = self._objectives.get(objective_id)
@@ -199,6 +207,14 @@ class PersonalObjectivesManager:
         obj.updated_at = datetime.now(timezone.utc).isoformat()
         self.save()
         return obj
+
+    def delete_objective(self, objective_id: str) -> Dict[str, Any]:
+        """Delete a personal objective cleanly from disk."""
+        obj = self._objectives.pop(objective_id, None)
+        if obj is None:
+            raise KeyError(f"Objective '{objective_id}' not found.")
+        self.save()
+        return {"deleted": objective_id, "title": obj.title}
 
     def get_prioritized_plan(self, blockers: Optional[List[Any]] = None) -> Dict[str, Any]:
         """Prioritize active objectives via TaskPrioritizer while distinguishing missing deadline/store data."""

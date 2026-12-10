@@ -137,3 +137,36 @@ class TradingAnalystEngine:
         with cross_process_file_lock(self.lock_path):
             items = list(self._load().get("analyses", []))
         return {"total": len(items), "recent": items[-5:]}
+
+    @staticmethod
+    def calculate_position_size(
+        *,
+        capital: float,
+        risk_pct: float,
+        entry_price: float,
+        stop_loss: float,
+        target_price: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        """Compute exact risk-capped position size and Risk:Reward ratio."""
+        cap = max(100.0, float(capital))
+        rpct = max(0.1, min(10.0, float(risk_pct)))
+        entry = float(entry_price)
+        sl = float(stop_loss)
+        risk_per_unit = abs(entry - sl)
+        if risk_per_unit <= 0:
+            raise ValueError("Entry price and stop_loss must differ cleanly.")
+        max_risk_amt = cap * (rpct / 100.0)
+        units = max_risk_amt / risk_per_unit
+        notional = units * entry
+        rr = (abs(float(target_price) - entry) / risk_per_unit) if target_price is not None else None
+        return {
+            "capital": round(cap, 2),
+            "risk_pct": round(rpct, 2),
+            "max_risk_amount": round(max_risk_amt, 2),
+            "entry_price": entry,
+            "stop_loss": sl,
+            "risk_per_unit": round(risk_per_unit, 4),
+            "position_units": round(units, 4),
+            "position_notional": round(notional, 2),
+            "risk_reward_ratio": round(rr, 2) if rr is not None else None,
+        }

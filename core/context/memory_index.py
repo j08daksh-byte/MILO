@@ -271,8 +271,8 @@ class MemoryIndex:
 
     @staticmethod
     def _build_fts_query(query: str) -> str:
-        """Convert natural-language query into a safe FTS5 OR expression."""
-        tokens = re.findall(r"[A-Za-z0-9_]{2,}", query or "")
+        """Convert natural-language EN/Hinglish/Devanagari query into a safe FTS5 OR expression."""
+        tokens = re.findall(r"[A-Za-z0-9_\u0900-\u097F]{2,}", query or "")
         if not tokens:
             return ""
         # Deduplicate while preserving order

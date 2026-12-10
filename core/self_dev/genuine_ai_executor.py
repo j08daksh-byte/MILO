@@ -1463,7 +1463,9 @@ class GenuineAIExecutor:
                     required_target_files=required_targets,
                 )
                 for rel_k, content_v in extracted_map.items():
-                    if "@@" not in content_v and not content_v.lstrip().startswith("{"):
+                    stripped_v = content_v.lstrip()
+                    is_patch_diff = bool(re.match(r"^(?:---\s|\+\+\+\s|@@\s+-\d+)", stripped_v))
+                    if rel_k.endswith(".py") and not is_patch_diff:
                         compile(textwrap.dedent(content_v), rel_k, "exec")
                 return extracted_map
 
@@ -1624,7 +1626,8 @@ class GenuineAIExecutor:
                 if re.search(r"\braise\s+NotImplementedError\b", content):
                     incomplete_issues.append(f"not_implemented_error:{rel}")
 
-            if rel.endswith(".py") and "@@" not in content and not content.lstrip().startswith("{"):
+            is_patch_diff = bool(re.match(r"^(?:---\s|\+\+\+\s|@@\s+-\d+)", content.lstrip()))
+            if rel.endswith(".py") and not is_patch_diff:
                 try:
                     tree = _ast.parse(_textwrap.dedent(content), filename=rel)
                 except SyntaxError as syn_err:

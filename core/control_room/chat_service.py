@@ -550,6 +550,48 @@ class MiloChatService:
             self.threads_path.write_text(json.dumps(reg, indent=2, ensure_ascii=False), encoding="utf-8")
             return dict(reg["threads"][thread_id])
 
+    def rename_thread(self, *, thread_id: str, title: str) -> Dict[str, Any]:
+        clean_title = sanitize_text(" ".join(str(title or "").split()))[:80]
+        if not clean_title:
+            raise ValueError("Thread title cannot be empty.")
+        with cross_process_file_lock(self.lock_path):
+            tagged = self._assign_legacy_thread(self._read_all_raw_entries())
+            reg = self._load_thread_registry(tagged)
+            if thread_id not in reg["threads"]:
+                raise KeyError(f"Thread '{thread_id}' not found.")
+            reg["threads"][thread_id]["title"] = clean_title
+            reg["threads"][thread_id]["updated_at"] = datetime.now(timezone.utc).isoformat()
+            self.threads_path.write_text(json.dumps(reg, indent=2, ensure_ascii=False), encoding="utf-8")
+            return dict(reg["threads"][thread_id])
+
+    def rename_project(self, *, project_id: str, name: str) -> Dict[str, Any]:
+        clean_name = sanitize_text(" ".join(str(name or "").split()))[:60]
+        if not clean_name:
+            raise ValueError("Project name cannot be empty.")
+        with cross_process_file_lock(self.lock_path):
+            tagged = self._assign_legacy_thread(self._read_all_raw_entries())
+            reg = self._load_thread_registry(tagged)
+            projs = reg.get("projects") or {}
+            if project_id not in projs:
+                raise KeyError(f"Project '{project_id}' not found.")
+            projs[project_id]["name"] = clean_name
+            self.threads_path.write_text(json.dumps(reg, indent=2, ensure_ascii=False), encoding="utf-8")
+            return dict(projs[project_id])
+
+    def delete_project(self, *, project_id: str) -> Dict[str, Any]:
+        with cross_process_file_lock(self.lock_path):
+            tagged = self._assign_legacy_thread(self._read_all_raw_entries())
+            reg = self._load_thread_registry(tagged)
+            projs = reg.get("projects") or {}
+            if project_id not in projs:
+                raise KeyError(f"Project '{project_id}' not found.")
+            del projs[project_id]
+            for info in (reg.get("threads") or {}).values():
+                if info.get("project_id") == project_id:
+                    info["project_id"] = None
+            self.threads_path.write_text(json.dumps(reg, indent=2, ensure_ascii=False), encoding="utf-8")
+            return {"deleted": project_id, "remaining_projects": len(projs)}
+
     def list_messages(
         self,
         limit: int = 80,
@@ -1581,11 +1623,11 @@ class MiloChatService:
 
         # Conversational preferences & memory recall (MultiTierMemoryManager + chat history)
         m_pref_store = re.match(
-            r"^(?:please\s+)?(?:my\s+preference\s+is\s+|i\s+prefer\s+|always\s+|merko\s+(.+?)\s+pasand\s+hai)(.+)?$",
+            r"^(?:please\s+)?(?:my\s+preference\s+is\s+|i\s+prefer\s+|always\s+(?=(?:use|reply|answer|speak|format|keep|write|default\s+to)\b)|merko\s+(.+?)\s+pasand\s+hai)(.+)?$",
             cleaned,
             re.IGNORECASE,
         )
-        if m_pref_store and len(cleaned) <= 240:
+        if m_pref_store and len(cleaned) <= 240 and not cleaned.endswith("?"):
             from ..intelligence.memory_manager import MemoryTier, MultiTierMemoryManager
 
             pref_raw = (m_pref_store.group(1) or m_pref_store.group(2) or "").strip()
@@ -1609,7 +1651,7 @@ class MiloChatService:
                 )
 
         m_mem_store = re.match(r"^(?:please\s+)?(?:remember\s+(?:that\s+)?|yaad\s+rakhna\s+(?:ki\s+)?)(.+)$", cleaned, re.IGNORECASE)
-        if m_mem_store:
+        if m_mem_store and not cleaned.endswith("?"):
             from ..intelligence.memory_manager import MemoryTier, MultiTierMemoryManager
 
             fact = sanitize_text(" ".join(m_mem_store.group(1).strip().split()))[:400]
@@ -2507,7 +2549,21 @@ class MiloChatService:
             )
 
         # 3. Deterministic autonomy & capability transparency queries
-        if re.search(r"\b(autonomy|boundaries|boundary|sandbox\s+status)\b", lower):
+        is_open_ended_ai_query = bool(
+            allow_ai
+            and (
+                _FOLLOWUP_RE.match(lower)
+                or re.search(
+                    r"\b(explain|plan|compare|suggest|recommend|strategy|roadmap|analyze|analyse|write|design|prioritize|why does|how does)\b",
+                    lower,
+                )
+            )
+        )
+        if (
+            re.search(r"\b(?:milo'?s?\s+)?(?:autonomy\s+boundaries|autonomy\s+mode|sandbox\s+status|capability\s+truth)\b", lower)
+            or (re.search(r"\bmilo\b", lower) and re.search(r"\b(autonomy|boundaries|boundary)\b", lower))
+            or (not is_open_ended_ai_query and re.search(r"\b(autonomy|sandbox\s+status)\b", lower))
+        ):
             appcontainer_ok = False
             try:
                 from ..self_dev.isolation import OSIsolationManager
@@ -2554,7 +2610,7 @@ class MiloChatService:
             )
 
         # 4. Deterministic engineering approval / M4 proposal / blocker queries
-        if re.search(r"\b(pending\s+approvals?|pending\s+proposals?|approve\s+proposal|reject\s+proposal|m4|get_stats|blocked\s+tasks?|milestone\s+gate|pending\s+code|pending\s+dev)\b", lower):
+        if re.search(r"\b(pending\s+approvals?|pending\s+proposals?|approve\s+proposal|reject\s+proposal|m4\s+(?:proposal|gate|status|control|milestone)|get_stats|blocked\s+tasks?|milestone\s+gate|pending\s+code|pending\s+dev)\b", lower):
             act_props = [p for p in pending_props if "DEMO" not in str(p.get("proposal_id") or "").upper()]
             demo_props = [p for p in pending_props if "DEMO" in str(p.get("proposal_id") or "").upper()]
             gates = snapshot.get("pending_subtask_gates", [])
@@ -2603,7 +2659,16 @@ class MiloChatService:
                 )
 
         # 5. Deterministic engineering summary / milestone / recent task results queries
-        if any(k in lower for k in ("summary", "milestone", "mission", "task result", "recent result", "execution ledger", "accomplish", "engineering progress")):
+        if (
+            re.search(
+                r"\b(?:milo'?s?\s+(?:summary|progress|status\s+summary)|milestone(?:\s+summary|\s+status|\s+results?)?|mission\s+(?:summary|briefing|status|progress)|task\s+results?|recent\s+results?|execution\s+ledger|what\s+(?:did\s+milo|has\s+milo)\s+accomplish|engineering\s+progress)\b",
+                lower,
+            )
+            and not (
+                is_open_ended_ai_query
+                and any(x in lower for x in ("summarize", "summary of ", "write a summary", "executive summary", "mission statement"))
+            )
+        ):
             sdata = self._get_summary(None)
             comp = ", ".join(sdata.get("completed_autonomously") or ["none recorded"])
             blk = ", ".join(sdata.get("remains_blocked") or ["none"])
@@ -2646,16 +2711,6 @@ class MiloChatService:
                 {"greeting_language": "hinglish" if is_hinglish else "en"},
             )
 
-        is_open_ended_ai_query = bool(
-            allow_ai
-            and (
-                _FOLLOWUP_RE.match(lower)
-                or re.search(
-                    r"\b(explain|plan|compare|suggest|recommend|strategy|roadmap|analyze|analyse|write|design|prioritize|why does|how does)\b",
-                    lower,
-                )
-            )
-        )
         if not is_open_ended_ai_query and _PROVIDER_QUOTA_QUERY_RE.search(lower):
             try:
                 from ..security.local_credential_store import LocalCredentialStore
@@ -2677,10 +2732,17 @@ class MiloChatService:
                 )
             except Exception:
                 pass
-        if not is_open_ended_ai_query and re.search(
-            r"\b(status|doing|health|runner|quota|pause|paused|stop|stopped|idle|working|alive)\b",
-            lower,
-        ):
+        is_milo_status_ask = bool(
+            re.fullmatch(
+                r"(?:status|health|runner\s+status|quota|are\s+you\s+(?:alive|working|idle|paused|stopped|there)|what\s+are\s+you\s+doing|kya\s+kar\s+rahe\s+ho)[?!.\s]*",
+                lower,
+            )
+            or (
+                re.search(r"\b(?:milo|supervisor|daemon|runner|worker|bot|server|companion)\b", lower)
+                and re.search(r"\b(status|doing|health|runner|quota|pause|paused|stop|stopped|idle|working|alive)\b", lower)
+            )
+        )
+        if not is_open_ended_ai_query and is_milo_status_ask:
             runner_state = health.get("state", "STOPPED")
             active_ms = health.get("active_milestone_id")
             mem_mb = health.get("working_set_mb")

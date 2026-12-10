@@ -726,13 +726,9 @@ class LocalCredentialStore:
                 block_reason = groq_reason if not groq_ok else ("Missing GROQ_API_KEY" if not cred_present else "")
             elif pid == "cerebras":
                 cred_present, cred_source = self._key_presence(desc, environ=environ)
-                eligible = False
+                eligible = cred_present
                 active_verified = False
-                block_reason = (
-                    "Missing CEREBRAS_API_KEY."
-                    if not cred_present
-                    else "CEREBRAS_API_KEY present but requires explicit free-tier plan & privacy terms verification."
-                )
+                block_reason = "" if cred_present else "Missing CEREBRAS_API_KEY."
             else:
                 cred_present, cred_source = self._key_presence(desc, environ=environ)
                 eligible = cred_present
@@ -748,6 +744,8 @@ class LocalCredentialStore:
                 "block_reason": block_reason,
                 "can_onboard_locally": pid in _ONBOARDABLE_PROVIDERS,
             }
+            if pid == "ollama":
+                entry["models_installed"] = list(ollama_probe.get("models") or [])
             if pid == "groq" and eligible:
                 entry["display_name"] = "Groq API (Free Tier · ZDR)"
                 entry["privacy_note"] = "Zero Data Retention enabled under Groq Policy v1.2.0 ($0.00 free tier)."

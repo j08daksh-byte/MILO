@@ -134,7 +134,7 @@ class CostAwarePlanner:
         is_high_uncertainty = residual_uncertainty > 0.65
         is_repeated_failure = retry_count >= 2
 
-        if (is_high_uncertainty or is_repeated_failure) and not is_repeated_failure >= 4:
+        if (is_high_uncertainty or is_repeated_failure) and retry_count < 4:
             t2 = tiers.get("tier_2_advanced_reasoning", {})
             # Check permissions
             req_perm = budget_perms.get("require_permission_for_paid_tier", True)

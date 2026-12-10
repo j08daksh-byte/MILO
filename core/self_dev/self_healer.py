@@ -16,6 +16,8 @@ import compileall
 import json
 import os
 import re
+import shutil
+import subprocess
 import tempfile
 import time
 import uuid
@@ -237,11 +239,34 @@ class SelfHealerWatchdog:
             static_dir = Path(__file__).resolve().parent.parent / "control_room" / "static"
         ui_files_ok = all((static_dir / name).exists() for name in ("index.html", "app.js", "styles.css"))
 
+        js_ok = True
+        js_error: Optional[str] = None
+        node_bin = shutil.which("node")
+        app_js = static_dir / "app.js"
+        if node_bin and app_js.exists():
+            cflags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if os.name == "nt" else 0
+            try:
+                proc = subprocess.run(
+                    [node_bin, "--check", str(app_js)],
+                    capture_output=True,
+                    text=True,
+                    timeout=8,
+                    creationflags=cflags,
+                )
+                js_ok = proc.returncode == 0
+                if not js_ok:
+                    js_error = (proc.stderr or proc.stdout or "JS syntax check failed").strip()[:240]
+            except Exception as exc:
+                js_ok = False
+                js_error = str(exc)[:240]
+
         stalled = self.inspect_stalled_tasks()
         return {
             "workspace": str(self.ws),
             "python_compile_ok": py_ok,
             "ui_assets_present": ui_files_ok,
+            "js_syntax_ok": js_ok,
+            "js_error": js_error,
             "stalled_recovered_count": stalled["stalled_recovered_count"],
-            "status": "HEALTHY" if (py_ok and ui_files_ok) else "NEEDS_REPAIR",
+            "status": "HEALTHY" if (py_ok and ui_files_ok and js_ok) else "NEEDS_REPAIR",
         }

@@ -8,14 +8,17 @@ of verified facts, assumptions, missing information, and recommendations.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
 import tempfile
+import threading
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from ..self_dev.gate import cross_process_file_lock
 from .models import ContentCalendarItem, ContentFormat, MarketingCampaign
 
 logger = logging.getLogger("milo.business.marketing")
@@ -205,11 +208,18 @@ class ClientOutreachEngine:
         self.ws = Path(workspace_root).resolve()
         self.biz_dir = self.ws / "data" / "business"
         self.biz_dir.mkdir(parents=True, exist_ok=True)
+        self.lock_file = self.biz_dir / ".outreach.lock"
+        self._lock = threading.RLock()
         self.leads_file = self.biz_dir / "outreach_leads.json"
         self.queue_file = self.biz_dir / "outreach_queue.json"
         self.ledger_file = self.biz_dir / "outreach_send_ledger.json"
         self.prospects_file = self.biz_dir / "outreach_prospects.json"
         self.shortlist_file = self.biz_dir / "outreach_shortlist.json"
+
+    @staticmethod
+    def _stable_id(prefix: str, seed: str) -> str:
+        digest = hashlib.sha1(seed.encode("utf-8", errors="ignore")).hexdigest()[:8].upper()
+        return f"{prefix}-{digest}"
 
     def _load_json_dict(self, path: Path) -> Dict[str, Any]:
         if not path.exists():
@@ -222,6 +232,10 @@ class ClientOutreachEngine:
 
     def register_leads(self, leads: List[Dict[str, Any]]) -> Dict[str, Any]:
         """Deduplicate, score, and persist real/provided client leads (zero fabricated entries)."""
+        with self._lock, cross_process_file_lock(self.lock_file):
+            return self._register_leads_unlocked(leads)
+
+    def _register_leads_unlocked(self, leads: List[Dict[str, Any]]) -> Dict[str, Any]:
         import re as _re
 
         existing = self._load_json_dict(self.leads_file)
@@ -244,7 +258,7 @@ class ClientOutreachEngine:
             if lead_key not in existing:
                 added += 1
             existing[lead_key] = {
-                "lead_id": f"LEAD-{abs(hash(lead_key)) % 1000000:06d}",
+                "lead_id": self._stable_id("LEAD", lead_key),
                 "company": company,
                 "email": email,
                 "niche": niche,
@@ -312,22 +326,23 @@ class ClientOutreachEngine:
             f"If helpful, I can share a concise 2-step plan or walkthrough this week — no obligation.\n\n"
             f"Best regards,\n{sanitize_text(sender_name)}"
         )
-        queue = self._load_json_dict(self.queue_file)
-        draft_id = f"OUT-{abs(hash(clean_email + subject)) % 1000000:06d}"
-        draft = {
-            "draft_id": draft_id,
-            "kind": "cold_email",
-            "lead_id": lead["lead_id"],
-            "to_email": clean_email,
-            "company": company,
-            "subject": subject,
-            "body": body,
-            "founder_approved": False,
-            "status": "PENDING_FOUNDER_APPROVAL",
-            "created_at": datetime.now(timezone.utc).isoformat(),
-        }
-        queue[draft_id] = draft
-        _atomic_write_json(self.queue_file, queue)
+        with self._lock, cross_process_file_lock(self.lock_file):
+            queue = self._load_json_dict(self.queue_file)
+            draft_id = self._stable_id("OUT", f"{clean_email}|{subject}")
+            draft = {
+                "draft_id": draft_id,
+                "kind": "cold_email",
+                "lead_id": lead["lead_id"],
+                "to_email": clean_email,
+                "company": company,
+                "subject": subject,
+                "body": body,
+                "founder_approved": False,
+                "status": "PENDING_FOUNDER_APPROVAL",
+                "created_at": datetime.now(timezone.utc).isoformat(),
+            }
+            queue[draft_id] = draft
+            _atomic_write_json(self.queue_file, queue)
         return draft
 
     def draft_reply(
@@ -339,6 +354,22 @@ class ClientOutreachEngine:
         sender_name: str = "Daksh",
     ) -> Dict[str, Any]:
         """Draft a contextual reply to an incoming client inquiry pending founder approval."""
+        with self._lock, cross_process_file_lock(self.lock_file):
+            return self._draft_reply_unlocked(
+                from_email=from_email,
+                incoming_message=incoming_message,
+                reply_goal=reply_goal,
+                sender_name=sender_name,
+            )
+
+    def _draft_reply_unlocked(
+        self,
+        *,
+        from_email: str,
+        incoming_message: str,
+        reply_goal: str,
+        sender_name: str = "Daksh",
+    ) -> Dict[str, Any]:
         from ..antigravity import sanitize_text
 
         clean_email = from_email.strip().lower()
@@ -353,7 +384,7 @@ class ClientOutreachEngine:
             f"Best regards,\n{sanitize_text(sender_name)}"
         )
         queue = self._load_json_dict(self.queue_file)
-        draft_id = f"REP-{abs(hash(clean_email + clean_goal)) % 1000000:06d}"
+        draft_id = self._stable_id("REP", f"{clean_email}|{clean_goal}")
         draft = {
             "draft_id": draft_id,
             "kind": "client_reply",
@@ -384,64 +415,65 @@ class ClientOutreachEngine:
         if founder_approved is not True:
             raise PermissionError("External email sending blocked: explicit founder_approved=True required.")
 
-        queue = self._load_json_dict(self.queue_file)
-        if draft_id not in queue:
-            raise KeyError(f"Outreach draft '{draft_id}' not found.")
-        draft = queue[draft_id]
+        with self._lock, cross_process_file_lock(self.lock_file):
+            queue = self._load_json_dict(self.queue_file)
+            if draft_id not in queue:
+                raise KeyError(f"Outreach draft '{draft_id}' not found.")
+            draft = queue[draft_id]
 
-        today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-        ledger = self._load_json_dict(self.ledger_file)
-        sent_today = int(ledger.get(today, 0))
-        if sent_today >= int(max_daily_sends):
-            raise RuntimeError(f"Daily cold-email cap reached ({sent_today}/{max_daily_sends}); refusing additional send.")
+            today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+            ledger = self._load_json_dict(self.ledger_file)
+            sent_today = int(ledger.get(today, 0))
+            if sent_today >= int(max_daily_sends):
+                raise RuntimeError(f"Daily cold-email cap reached ({sent_today}/{max_daily_sends}); refusing additional send.")
 
-        draft["founder_approved"] = True
-        if smtp_sender is not None:
-            smtp_sender(to_email=draft["to_email"], subject=draft["subject"], body=draft["body"])
-        else:
-            env = environ if environ is not None else os.environ
-            host = str(env.get("MILO_SMTP_HOST") or "").strip()
-            user = str(env.get("MILO_SMTP_USER") or "").strip()
-            pwd = str(env.get("MILO_SMTP_PASS") or "").strip()
-            port = int(env.get("MILO_SMTP_PORT") or 587)
-            if not (host and user and pwd):
-                draft["status"] = "APPROVED_AWAITING_SMTP_CONFIG"
-                queue[draft_id] = draft
-                _atomic_write_json(self.queue_file, queue)
-                return {
-                    "status": "APPROVED_AWAITING_SMTP_CONFIG",
-                    "draft_id": draft_id,
-                    "sent": False,
-                    "sent_today": sent_today,
-                    "daily_cap": max_daily_sends,
-                }
-            import smtplib
-            from email.message import EmailMessage
+            draft["founder_approved"] = True
+            if smtp_sender is not None:
+                smtp_sender(to_email=draft["to_email"], subject=draft["subject"], body=draft["body"])
+            else:
+                env = environ if environ is not None else os.environ
+                host = str(env.get("MILO_SMTP_HOST") or "").strip()
+                user = str(env.get("MILO_SMTP_USER") or "").strip()
+                pwd = str(env.get("MILO_SMTP_PASS") or "").strip()
+                port = int(env.get("MILO_SMTP_PORT") or 587)
+                if not (host and user and pwd):
+                    draft["status"] = "APPROVED_AWAITING_SMTP_CONFIG"
+                    queue[draft_id] = draft
+                    _atomic_write_json(self.queue_file, queue)
+                    return {
+                        "status": "APPROVED_AWAITING_SMTP_CONFIG",
+                        "draft_id": draft_id,
+                        "sent": False,
+                        "sent_today": sent_today,
+                        "daily_cap": max_daily_sends,
+                    }
+                import smtplib
+                from email.message import EmailMessage
 
-            msg = EmailMessage()
-            msg["From"] = user
-            msg["To"] = draft["to_email"]
-            msg["Subject"] = draft["subject"]
-            msg.set_content(draft["body"])
-            with smtplib.SMTP(host, port, timeout=15) as server:
-                server.starttls()
-                server.login(user, pwd)
-                server.send_message(msg)
+                msg = EmailMessage()
+                msg["From"] = user
+                msg["To"] = draft["to_email"]
+                msg["Subject"] = draft["subject"]
+                msg.set_content(draft["body"])
+                with smtplib.SMTP(host, port, timeout=15) as server:
+                    server.starttls()
+                    server.login(user, pwd)
+                    server.send_message(msg)
 
-        draft["status"] = "SENT"
-        draft["sent_at"] = datetime.now(timezone.utc).isoformat()
-        queue[draft_id] = draft
-        _atomic_write_json(self.queue_file, queue)
+            draft["status"] = "SENT"
+            draft["sent_at"] = datetime.now(timezone.utc).isoformat()
+            queue[draft_id] = draft
+            _atomic_write_json(self.queue_file, queue)
 
-        ledger[today] = sent_today + 1
-        _atomic_write_json(self.ledger_file, ledger)
-        return {
-            "status": "SENT",
-            "draft_id": draft_id,
-            "sent": True,
-            "sent_today": sent_today + 1,
-            "daily_cap": max_daily_sends,
-        }
+            ledger[today] = sent_today + 1
+            _atomic_write_json(self.ledger_file, ledger)
+            return {
+                "status": "SENT",
+                "draft_id": draft_id,
+                "sent": True,
+                "sent_today": sent_today + 1,
+                "daily_cap": max_daily_sends,
+            }
 
     def get_status(self) -> Dict[str, Any]:
         leads = self._load_json_dict(self.leads_file)
@@ -492,9 +524,12 @@ class ClientOutreachEngine:
             return list(res.get("results") or [])
 
         def _default_fetch(url: str) -> Dict[str, Any]:
-            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 MILO-Audit/1.0"})
+            from ..operator.full_laptop_controller import FullLaptopController
             try:
+                safe_u = FullLaptopController._validate_public_url(url)
+                req = urllib.request.Request(safe_u, headers={"User-Agent": "Mozilla/5.0 MILO-Audit/1.0"})
                 with urllib.request.urlopen(req, timeout=4) as resp:
+                    FullLaptopController._validate_public_url(str(resp.geturl()))
                     body = resp.read(32768).decode("utf-8", errors="ignore")
                     return {"status": int(resp.status), "url": str(resp.geturl()), "html": body, "error": ""}
             except Exception as exc:
@@ -510,82 +545,93 @@ class ClientOutreachEngine:
         )
         email_re = _re.compile(r"[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}")
 
-        prospects_store = self._load_json_dict(self.prospects_file)
-        discovered: List[Dict[str, Any]] = []
-        email_leads_to_register: List[Dict[str, Any]] = []
+        with self._lock, cross_process_file_lock(self.lock_file):
+            prospects_store = self._load_json_dict(self.prospects_file)
+            discovered: List[Dict[str, Any]] = []
+            email_leads_to_register: List[Dict[str, Any]] = []
 
-        for item in raw_results[:limit]:
-            title = str(item.get("title") or "").strip()
-            url = str(item.get("url") or "").strip()
-            snippet = str(item.get("snippet") or "").strip()
-            if not title and not url:
-                continue
-            parsed = urllib.parse.urlparse(url)
-            host = (parsed.netloc or "").lower().lstrip("www.")
-            is_directory_only = (not host) or any(d in host for d in directory_hosts)
+            for item in raw_results[:limit]:
+                title = str(item.get("title") or "").strip()
+                url = str(item.get("url") or "").strip()
+                snippet = str(item.get("snippet") or "").strip()
+                if not title and not url:
+                    continue
+                parsed = urllib.parse.urlparse(url)
+                host = (parsed.netloc or "").lower().lstrip("www.")
+                is_directory_only = (not host) or any(d in host for d in directory_hosts)
 
-            site_gap = "NO_WEBSITE" if is_directory_only else "NEEDS_AUDIT"
-            found_emails: List[str] = []
-            audit_notes: List[str] = []
+                site_gap = "NO_WEBSITE" if is_directory_only else "NEEDS_AUDIT"
+                found_emails: List[str] = []
+                audit_notes: List[str] = []
 
-            if is_directory_only:
-                audit_notes.append("Listed only on directory/social profile; no dedicated website found")
-            else:
-                fetched = fetcher(url)
-                html = str(fetched.get("html") or "")
-                status_code = int(fetched.get("status") or 0)
-                if status_code == 0 or status_code >= 400:
-                    site_gap = "BROKEN_WEBSITE"
-                    audit_notes.append(f"Website unreachable or returning HTTP {status_code or 'error'}")
+                if is_directory_only:
+                    audit_notes.append("Listed only on directory/social profile; no dedicated website found")
                 else:
-                    low_html = html.lower()
-                    if not str(fetched.get("url") or url).startswith("https://"):
-                        audit_notes.append("Missing HTTPS")
-                    if "viewport" not in low_html:
-                        audit_notes.append("Not mobile-responsive (missing viewport meta)")
-                    if "<meta name=\"description\"" not in low_html and "<meta name='description'" not in low_html:
-                        audit_notes.append("Missing SEO meta description / Google indexing tags")
-                    if audit_notes:
-                        site_gap = "WEAK_OR_UNOPTIMIZED_SITE"
-                for em in email_re.findall(html + " " + snippet):
+                    fetched = fetcher(url)
+                    html = str(fetched.get("html") or "")
+                    status_code = int(fetched.get("status") or 0)
+                    if status_code == 0 or status_code >= 400:
+                        site_gap = "BROKEN_WEBSITE"
+                        audit_notes.append(f"Website unreachable or returning HTTP {status_code or 'error'}")
+                    else:
+                        low_html = html.lower()
+                        if not str(fetched.get("url") or url).startswith("https://"):
+                            audit_notes.append("Missing HTTPS")
+                        if "viewport" not in low_html:
+                            audit_notes.append("Not mobile-responsive (missing viewport meta)")
+                        if "<meta name=\"description\"" not in low_html and "<meta name='description'" not in low_html:
+                            audit_notes.append("Missing SEO meta description / Google indexing tags")
+                        if audit_notes:
+                            site_gap = "WEAK_OR_UNOPTIMIZED_SITE"
+                    for em in email_re.findall(html + " " + snippet):
+                        em_low = em.lower()
+                        if not em_low.endswith((".png", ".jpg", ".svg", ".webp")) and em_low not in found_emails:
+                            found_emails.append(em_low)
+                    if not found_emails and html:
+                        m_contact = _re.search(r"""href=["']([^"']*(?:contact|about|reach)[^"']*)["']""", html, _re.IGNORECASE)
+                        if m_contact:
+                            contact_url = urllib.parse.urljoin(str(fetched.get("url") or url), m_contact.group(1))
+                            if urllib.parse.urlparse(contact_url).netloc.lower().lstrip("www.") == host:
+                                sub_f = fetcher(contact_url)
+                                for em in email_re.findall(str(sub_f.get("html") or "")):
+                                    em_low = em.lower()
+                                    if not em_low.endswith((".png", ".jpg", ".svg", ".webp")) and em_low not in found_emails:
+                                        found_emails.append(em_low)
+
+                for em in email_re.findall(snippet):
                     em_low = em.lower()
-                    if not em_low.endswith((".png", ".jpg", ".svg", ".webp")) and em_low not in found_emails:
+                    if em_low not in found_emails:
                         found_emails.append(em_low)
 
-            for em in email_re.findall(snippet):
-                em_low = em.lower()
-                if em_low not in found_emails:
-                    found_emails.append(em_low)
-
-            fit_score = 90 if site_gap == "NO_WEBSITE" else (82 if site_gap == "BROKEN_WEBSITE" else 74)
-            pid = f"PROS-{abs(hash((title + url).lower())) % 1000000:06d}"
-            rec = {
-                "prospect_id": pid,
-                "company": title[:90] or host or "Local Business",
-                "niche": clean_niche,
-                "region": clean_region,
-                "scope": scope,
-                "url": url,
-                "site_gap": site_gap,
-                "audit_notes": audit_notes,
-                "public_emails": found_emails[:3],
-                "fit_score": fit_score,
-                "discovered_at": datetime.now(timezone.utc).isoformat(),
-            }
-            prospects_store[pid] = rec
-            discovered.append(rec)
-            for em in found_emails[:1]:
-                email_leads_to_register.append({
-                    "company": rec["company"],
-                    "email": em,
+                fit_score = 90 if site_gap == "NO_WEBSITE" else (82 if site_gap == "BROKEN_WEBSITE" else 74)
+                pid = self._stable_id("PROS", f"{title.lower()}|{url.lower()}")
+                rec = {
+                    "prospect_id": pid,
+                    "company": title[:90] or host or "Local Business",
                     "niche": clean_niche,
-                    "website": "" if is_directory_only else url,
-                    "verified_contact": True,
-                    "source": f"web_discovery:{scope}",
-                })
+                    "region": clean_region,
+                    "scope": scope,
+                    "url": url,
+                    "site_gap": site_gap,
+                    "audit_notes": audit_notes,
+                    "public_emails": found_emails[:3],
+                    "fit_score": fit_score,
+                    "discovered_at": datetime.now(timezone.utc).isoformat(),
+                }
+                prospects_store[pid] = rec
+                discovered.append(rec)
+                for em in found_emails[:1]:
+                    email_leads_to_register.append({
+                        "company": rec["company"],
+                        "email": em,
+                        "niche": clean_niche,
+                        "website": "" if is_directory_only else url,
+                        "verified_contact": True,
+                        "source": f"web_discovery:{scope}",
+                    })
 
-        _atomic_write_json(self.prospects_file, prospects_store)
-        reg = self.register_leads(email_leads_to_register) if email_leads_to_register else {"added": 0, "total_leads": len(self._load_json_dict(self.leads_file))}
+            _atomic_write_json(self.prospects_file, prospects_store)
+            reg = self._register_leads_unlocked(email_leads_to_register) if email_leads_to_register else {"added": 0, "total_leads": len(self._load_json_dict(self.leads_file))}
         return {
             "query": query,
             "region": clean_region,
@@ -637,24 +683,25 @@ class ClientOutreachEngine:
             f"Best regards,\n{sanitize_text(sender_name)}"
         )
 
-        self.register_leads([{"company": clean_company, "email": clean_email, "niche": "website_client", "source": "website_pitch"}])
-        queue = self._load_json_dict(self.queue_file)
-        draft_id = f"OUT-{abs(hash(clean_email + subject)) % 1000000:06d}"
-        draft = {
-            "draft_id": draft_id,
-            "kind": "website_pitch",
-            "to_email": clean_email,
-            "company": clean_company,
-            "region": clean_region,
-            "site_gap": site_gap,
-            "subject": subject,
-            "body": body,
-            "founder_approved": False,
-            "status": "PENDING_FOUNDER_APPROVAL",
-            "created_at": datetime.now(timezone.utc).isoformat(),
-        }
-        queue[draft_id] = draft
-        _atomic_write_json(self.queue_file, queue)
+        with self._lock, cross_process_file_lock(self.lock_file):
+            self._register_leads_unlocked([{"company": clean_company, "email": clean_email, "niche": "website_client", "source": "website_pitch"}])
+            queue = self._load_json_dict(self.queue_file)
+            draft_id = self._stable_id("OUT", f"{clean_email}|{subject}")
+            draft = {
+                "draft_id": draft_id,
+                "kind": "website_pitch",
+                "to_email": clean_email,
+                "company": clean_company,
+                "region": clean_region,
+                "site_gap": site_gap,
+                "subject": subject,
+                "body": body,
+                "founder_approved": False,
+                "status": "PENDING_FOUNDER_APPROVAL",
+                "created_at": datetime.now(timezone.utc).isoformat(),
+            }
+            queue[draft_id] = draft
+            _atomic_write_json(self.queue_file, queue)
         return draft
 
     def triage_prospect_reply(
@@ -673,45 +720,46 @@ class ClientOutreachEngine:
         """
         clean_email = from_email.strip().lower()
         low = str(incoming_message or "").lower()
-        leads = self._load_json_dict(self.leads_file)
-        comp = company or str((leads.get(clean_email) or {}).get("company") or clean_email.split("@")[0])
+        with self._lock, cross_process_file_lock(self.lock_file):
+            leads = self._load_json_dict(self.leads_file)
+            comp = company or str((leads.get(clean_email) or {}).get("company") or clean_email.split("@")[0])
 
-        if any(w in low for w in ("not interested", "unsubscribe", "stop emailing", "no thanks", "remove me")):
+            if any(w in low for w in ("not interested", "unsubscribe", "stop emailing", "no thanks", "remove me")):
+                return {
+                    "from_email": clean_email,
+                    "company": comp,
+                    "classification": "DO_NOT_CONTACT",
+                    "shortlisted": False,
+                    "reply_draft": None,
+                }
+
+            is_question = any(w in low for w in ("price", "cost", "how much", "timeline", "portfolio", "work", "details", "demo"))
+            goal = (
+                "We handle design, domain, hosting, and Google SEO end-to-end with flexible starter packages for e-commerce and brand sites. "
+                "Happy to walk you through 2–3 examples and exact pricing on a quick 10-min call or Google Meet — what slot works tomorrow?"
+                if is_question
+                else "Great to hear you're open to exploring this! I'd love to book a quick 10-minute Google Meet or call to understand your goals and share a tailored plan. What time works best for you?"
+            )
+            draft = self._draft_reply_unlocked(from_email=clean_email, incoming_message=incoming_message, reply_goal=goal, sender_name=sender_name)
+
+            shortlist = self._load_json_dict(self.shortlist_file)
+            shortlist[clean_email] = {
+                "email": clean_email,
+                "company": comp,
+                "region": region,
+                "classification": "HOT_QUESTION" if is_question else "INTERESTED_MEET_READY",
+                "last_message": str(incoming_message)[:240],
+                "reply_draft_id": draft["draft_id"],
+                "shortlisted_at": datetime.now(timezone.utc).isoformat(),
+            }
+            _atomic_write_json(self.shortlist_file, shortlist)
             return {
                 "from_email": clean_email,
                 "company": comp,
-                "classification": "DO_NOT_CONTACT",
-                "shortlisted": False,
-                "reply_draft": None,
+                "classification": shortlist[clean_email]["classification"],
+                "shortlisted": True,
+                "reply_draft": draft,
             }
-
-        is_question = any(w in low for w in ("price", "cost", "how much", "timeline", "portfolio", "work", "details", "demo"))
-        goal = (
-            "We handle design, domain, hosting, and Google SEO end-to-end with flexible starter packages for e-commerce and brand sites. "
-            "Happy to walk you through 2–3 examples and exact pricing on a quick 10-min call or Google Meet — what slot works tomorrow?"
-            if is_question
-            else "Great to hear you're open to exploring this! I'd love to book a quick 10-minute Google Meet or call to understand your goals and share a tailored plan. What time works best for you?"
-        )
-        draft = self.draft_reply(from_email=clean_email, incoming_message=incoming_message, reply_goal=goal, sender_name=sender_name)
-
-        shortlist = self._load_json_dict(self.shortlist_file)
-        shortlist[clean_email] = {
-            "email": clean_email,
-            "company": comp,
-            "region": region,
-            "classification": "HOT_QUESTION" if is_question else "INTERESTED_MEET_READY",
-            "last_message": str(incoming_message)[:240],
-            "reply_draft_id": draft["draft_id"],
-            "shortlisted_at": datetime.now(timezone.utc).isoformat(),
-        }
-        _atomic_write_json(self.shortlist_file, shortlist)
-        return {
-            "from_email": clean_email,
-            "company": comp,
-            "classification": shortlist[clean_email]["classification"],
-            "shortlisted": True,
-            "reply_draft": draft,
-        }
 
     def get_shortlisted_leads(self) -> List[Dict[str, Any]]:
         return list(self._load_json_dict(self.shortlist_file).values())

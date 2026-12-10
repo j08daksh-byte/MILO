@@ -50,7 +50,7 @@ def test_complete_local_site_builder_and_real_playwright_workflow(tmp_path: Path
     assert ex1["status"] == "COMPLETED"
     assert ex1["capability"] == "site_builder"
     assert ex1["evidence_path"].endswith("index.html")
-    assert ex1["acceptance_evidence"]["criteria"] == "valid_html_structure_and_markers"
+    assert ex1["acceptance_evidence"]["criteria"] == "site_code_generator_build"
     assert (tmp_path / ex1["evidence_path"]).is_file()
 
     # 4. M2 (browser_verify) verifies the generated site through REAL Playwright

@@ -183,20 +183,41 @@ class DecisionLogger:
         """Return the highest-matching locked founder rule for a query, if any."""
         import re as _re
 
-        tokens = {t.lower() for t in _re.findall(r"[A-Za-z0-9_]{3,}", query or "")}
-        if not tokens:
+        stopwords = {
+            "the", "and", "for", "with", "that", "this", "what", "when", "where",
+            "why", "how", "are", "you", "your", "can", "could", "would", "should",
+            "will", "not", "hai", "kya", "nahi", "karo", "kaise", "kase", "please",
+            "milo", "daksh", "from", "into", "about", "have", "has", "was", "were",
+            "does", "did", "mein", "batao", "dikhao", "mera", "meri", "mere",
+        }
+        tokens = {
+            t.lower()
+            for t in _re.findall(r"[A-Za-z0-9_]{3,}", query or "")
+            if t.lower() not in stopwords
+        }
+        if len(tokens) < 2:
             return None
-        best_score = 0
+        best_score = 0.0
         best_rec: Optional[DecisionRecord] = None
         for summary in reversed(self.list_decisions()):
             rec = self.get_decision(str(summary.get("decision_id") or ""))
             if rec is None or not rec.founder_approved or "LOCKED_FOUNDER_RULE" not in (rec.context or ""):
                 continue
             hay = f"{rec.title} {rec.decision}".lower()
-            overlap = sum(1 for tok in tokens if tok in hay)
-            if overlap >= 2 and overlap > best_score:
-                best_score = overlap
-                best_rec = rec
+            hay_tokens = {
+                t
+                for t in _re.findall(r"[A-Za-z0-9_]{3,}", hay)
+                if t not in stopwords and t != "locked" and t != "rule"
+            }
+            if not hay_tokens:
+                continue
+            overlap_tokens = tokens & hay_tokens
+            coverage = len(overlap_tokens) / max(1, len(hay_tokens))
+            if len(overlap_tokens) >= 2 and (len(overlap_tokens) >= 3 or coverage >= 0.35):
+                score = len(overlap_tokens) + coverage
+                if score > best_score:
+                    best_score = score
+                    best_rec = rec
         return best_rec
 
     def _read_index(self) -> Dict[str, Any]:

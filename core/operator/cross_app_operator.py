@@ -114,12 +114,52 @@ class CrossAppAutomationOperator:
                 "screen": metrics,
             }
 
-        if action_type == "click" and x is not None and y is not None:
+        if x is not None and y is not None and action_type in ("move", "click", "double_click", "right_click"):
             ctypes.windll.user32.SetCursorPos(int(x), int(y))
+
+        act = str(action_type or "click").strip().lower()
+        if act == "click":
+            ctypes.windll.user32.mouse_event(0x0002, 0, 0, 0, 0)  # MOUSEEVENTF_LEFTDOWN
+            ctypes.windll.user32.mouse_event(0x0004, 0, 0, 0, 0)  # MOUSEEVENTF_LEFTUP
+        elif act == "double_click":
+            for _ in range(2):
+                ctypes.windll.user32.mouse_event(0x0002, 0, 0, 0, 0)
+                ctypes.windll.user32.mouse_event(0x0004, 0, 0, 0, 0)
+        elif act == "right_click":
+            ctypes.windll.user32.mouse_event(0x0008, 0, 0, 0, 0)  # MOUSEEVENTF_RIGHTDOWN
+            ctypes.windll.user32.mouse_event(0x0010, 0, 0, 0, 0)  # MOUSEEVENTF_RIGHTUP
+        elif act == "type" and text:
+            from ctypes import wintypes
+
+            class _KEYBDINPUT(ctypes.Structure):
+                _fields_ = [
+                    ("wVk", wintypes.WORD),
+                    ("wScan", wintypes.WORD),
+                    ("dwFlags", wintypes.DWORD),
+                    ("time", wintypes.DWORD),
+                    ("dwExtraInfo", ctypes.c_size_t),
+                ]
+
+            class _INPUT_UNION(ctypes.Union):
+                _fields_ = [("ki", _KEYBDINPUT)]
+
+            class _INPUT(ctypes.Structure):
+                _fields_ = [("type", wintypes.DWORD), ("u", _INPUT_UNION)]
+
+            for ch in str(text)[:500]:
+                code = ord(ch)
+                dn = _INPUT(type=1, u=_INPUT_UNION(ki=_KEYBDINPUT(wVk=0, wScan=code, dwFlags=0x0004, time=0, dwExtraInfo=0)))
+                up = _INPUT(type=1, u=_INPUT_UNION(ki=_KEYBDINPUT(wVk=0, wScan=code, dwFlags=0x0004 | 0x0002, time=0, dwExtraInfo=0)))
+                arr = (_INPUT * 2)(dn, up)
+                ctypes.windll.user32.SendInput(2, ctypes.byref(arr), ctypes.sizeof(_INPUT))
+        elif act != "move":
+            raise ValueError(f"Unsupported GUI action_type '{action_type}'.")
+
         return {
             "status": "EXECUTED",
             "action_label": action_label,
-            "action_type": action_type,
+            "action_type": act,
             "coords": (x, y),
+            "typed_chars": len(str(text or "")) if act == "type" else 0,
             "screen": metrics,
         }

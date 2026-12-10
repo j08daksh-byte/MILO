@@ -129,14 +129,15 @@ class NotificationPreferencesStore:
                 current.update(cleaned)
             else:
                 current.difference_update(cleaned)
+            trimmed = sorted(current)[-2000:]
             _atomic_write_json(
                 self.read_path,
                 {
                     "updated_at": datetime.now(timezone.utc).isoformat(),
-                    "read_ids": sorted(current),
+                    "read_ids": trimmed,
                 },
             )
-            return current
+            return set(trimmed)
 
     @staticmethod
     def category_enabled(category: str, prefs: Dict[str, Any]) -> bool:

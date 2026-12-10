@@ -19,13 +19,14 @@ import platform
 import shutil
 import socket
 import subprocess
+import time
 import uuid
 import xml.etree.ElementTree as ET
 import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, quote_plus, unquote, urlparse
 
 from ..paths import assert_dev_path_contained, is_production_root
 
@@ -116,10 +117,15 @@ class FullLaptopController:
 
         matches: List[str] = []
         skip_dirs = {".git", "__pycache__", "node_modules", ".pytest_cache", ".venv", "venv"}
+        started = time.monotonic()
+        dirs_scanned = 0
         for root in candidates:
             if not root.exists():
                 continue
             for dirpath, dirnames, filenames in os.walk(root):
+                dirs_scanned += 1
+                if dirs_scanned > 1500 or (time.monotonic() - started) > 4.0:
+                    return {"query": query, "count": len(matches), "matches": matches, "truncated": True}
                 dirnames[:] = [d for d in dirnames if d not in skip_dirs]
                 for fn in filenames:
                     if needle in fn.lower():
@@ -271,15 +277,83 @@ class FullLaptopController:
         if parsed.scheme not in ("http", "https") or not parsed.hostname:
             raise ValueError("URL must start with http:// or https://")
         host = parsed.hostname.lower()
-        if host in ("localhost", "127.0.0.1", "::1"):
+        if host in ("localhost", "127.0.0.1", "::1", "0.0.0.0", "metadata.google.internal", "169.254.169.254"):
             raise PermissionError("Blocked internal loopback URL fetch.")
         try:
-            ip = ipaddress.ip_address(socket.gethostbyname(host))
-            if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved:
-                raise PermissionError(f"Blocked private/metadata IP target: {host}")
+            infos = socket.getaddrinfo(host, None)
+            for info in infos:
+                raw_ip = str(info[4][0]).split("%")[0]
+                ip = ipaddress.ip_address(raw_ip)
+                if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast:
+                    raise PermissionError(f"Blocked private/metadata IP target: {host}")
         except OSError:
             pass
         return str(url).strip()
+
+    def search_web(
+        self,
+        query: str,
+        *,
+        max_results: int = 8,
+        fetcher: Optional[Callable[[str], str]] = None,
+    ) -> Dict[str, Any]:
+        """Search the public web ($0.00 DuckDuckGo HTML) returning structured title/url/snippet records."""
+        import sys
+        clean_q = " ".join(str(query or "").split()).strip()
+        if not clean_q:
+            raise ValueError("Search query cannot be empty.")
+        limit = max(1, min(int(max_results), 15))
+        search_url = f"https://html.duckduckgo.com/html/?q={quote_plus(clean_q)}"
+        html = ""
+        err_msg = ""
+        if fetcher is not None:
+            html = fetcher(search_url)
+        else:
+            try:
+                import requests
+                self._validate_public_url(search_url)
+                resp = requests.get(
+                    search_url,
+                    timeout=8.0,
+                    headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) MILO-Companion/1.0"},
+                )
+                resp.raise_for_status()
+                self._validate_public_url(resp.url)
+                html = resp.text
+            except Exception as exc:
+                err_msg = str(exc)[:180]
+
+        results: List[Dict[str, str]] = []
+        if html:
+            for base in (self.ws, Path(__file__).resolve().parent.parent.parent):
+                deps = base / "data" / "py_deps"
+                if deps.is_dir() and str(deps) not in sys.path:
+                    sys.path.insert(0, str(deps))
+            from bs4 import BeautifulSoup
+
+            soup = BeautifulSoup(html, "html.parser")
+            blocks = soup.select(".result, .web-result, article") or soup.select("a.result__a")
+            seen_urls: set[str] = set()
+            for blk in blocks:
+                a_tag = blk if blk.name == "a" else (blk.select_one("a.result__a") or blk.select_one("a[href]"))
+                if not a_tag:
+                    continue
+                href = str(a_tag.get("href") or "").strip()
+                if "uddg=" in href:
+                    qs = parse_qs(urlparse(href).query)
+                    if qs.get("uddg"):
+                        href = unquote(qs["uddg"][0])
+                if not href.startswith(("http://", "https://")) or href in seen_urls:
+                    continue
+                seen_urls.add(href)
+                title = " ".join(a_tag.get_text(" ", strip=True).split())[:140]
+                snip_el = blk.select_one(".result__snippet") if hasattr(blk, "select_one") else None
+                snippet = " ".join(snip_el.get_text(" ", strip=True).split())[:260] if snip_el else ""
+                results.append({"title": title, "url": href, "snippet": snippet})
+                if len(results) >= limit:
+                    break
+
+        return {"query": clean_q, "count": len(results), "results": results, "error": err_msg}
 
     def summarize_webpage(
         self,
@@ -294,8 +368,9 @@ class FullLaptopController:
             html = fetcher(clean_url)
         else:
             import requests
-            r = requests.get(clean_url, timeout=8.0, headers={"User-Agent": "MILO-Companion/1.0"})
+            r = requests.get(clean_url, timeout=8.0, headers={"User-Agent": "MILO-Companion/1.0"}, allow_redirects=True)
             r.raise_for_status()
+            clean_url = self._validate_public_url(r.url)
             html = r.text
 
         for base in (self.ws, Path(__file__).resolve().parent.parent.parent):
@@ -318,7 +393,14 @@ class FullLaptopController:
             f"Get-Process | Sort-Object WorkingSet64 -Descending | Select-Object -First {int(limit)} "
             "ProcessName, Id, @{Name='RamMB';Expression={[math]::Round($_.WorkingSet64/1MB,1)}}, MainWindowTitle | ConvertTo-Json -Compress"
         )
-        proc = subprocess.run(["powershell", "-NoProfile", "-Command", ps], capture_output=True, text=True, timeout=6)
+        cflags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+        proc = subprocess.run(
+            ["powershell", "-NoProfile", "-Command", ps],
+            capture_output=True,
+            text=True,
+            timeout=6,
+            creationflags=cflags,
+        )
         import json
         items = json.loads(proc.stdout or "[]")
         if isinstance(items, dict):

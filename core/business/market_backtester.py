@@ -55,6 +55,84 @@ class MarketFeedAndBacktester:
             })
         return candles
 
+    def fetch_yahoo_candles(
+        self,
+        *,
+        symbol: str = "^NSEI",
+        interval: str = "1d",
+        range_str: str = "3mo",
+        fetcher: Optional[Callable[[str], Dict[str, Any]]] = None,
+    ) -> List[Dict[str, float]]:
+        """Fetch real public OHLCV bars (NSE/BSE/US equities) without ever fabricating synthetic fallback prices."""
+        import urllib.parse
+
+        enc_sym = urllib.parse.quote(str(symbol or "^NSEI").strip().upper(), safe="")
+        url = f"https://query1.finance.yahoo.com/v8/finance/chart/{enc_sym}?interval={interval}&range={range_str}"
+        if fetcher is not None:
+            raw = fetcher(url)
+        else:
+            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 MILO-Market/1.0"})
+            with urllib.request.urlopen(req, timeout=8.0) as resp:
+                raw = json.loads(resp.read().decode("utf-8"))
+
+        chart_res = (((raw or {}).get("chart") or {}).get("result") or [None])[0]
+        if not chart_res:
+            err = ((raw or {}).get("chart") or {}).get("error") or "No real market data returned"
+            raise RuntimeError(f"Market feed unavailable for '{symbol}': {err} (refusing synthetic prices).")
+        timestamps = chart_res.get("timestamp") or []
+        quote = ((chart_res.get("indicators") or {}).get("quote") or [{}])[0]
+        opens = quote.get("open") or []
+        highs = quote.get("high") or []
+        lows = quote.get("low") or []
+        closes = quote.get("close") or []
+        vols = quote.get("volume") or []
+
+        candles: List[Dict[str, float]] = []
+        for idx, ts in enumerate(timestamps):
+            c_val = closes[idx] if idx < len(closes) else None
+            if c_val is None:
+                continue
+            c_f = float(c_val)
+            candles.append({
+                "open_time": float(ts),
+                "open": float(opens[idx] if idx < len(opens) and opens[idx] is not None else c_f),
+                "high": float(highs[idx] if idx < len(highs) and highs[idx] is not None else c_f),
+                "low": float(lows[idx] if idx < len(lows) and lows[idx] is not None else c_f),
+                "close": c_f,
+                "volume": float(vols[idx] if idx < len(vols) and vols[idx] is not None else 0.0),
+            })
+        if not candles:
+            raise RuntimeError(f"Zero valid price candles decoded for '{symbol}' (refusing synthetic data).")
+        return candles
+
+    @staticmethod
+    def compute_technical_indicators(closes: List[float]) -> Dict[str, Any]:
+        """Compute RSI(14), EMA(20/50), and annualized realized volatility on genuine closes."""
+        if len(closes) < 15:
+            raise ValueError("Need at least 15 close prices to compute technical indicators.")
+        s = pd.Series([float(c) for c in closes], dtype=float)
+        delta = s.diff()
+        gain = delta.clip(lower=0.0).rolling(14).mean()
+        loss = (-delta.clip(upper=0.0)).rolling(14).mean()
+        gain_val = float(gain.iloc[-1]) if pd.notna(gain.iloc[-1]) else 0.0
+        loss_val = float(loss.iloc[-1]) if pd.notna(loss.iloc[-1]) else 0.0
+        if loss_val == 0.0:
+            rsi_14 = 100.0 if gain_val > 0.0 else 50.0
+        else:
+            rsi_14 = 100.0 - (100.0 / (1.0 + (gain_val / loss_val)))
+        ema_20 = float(s.ewm(span=20, adjust=False).mean().iloc[-1])
+        ema_50 = float(s.ewm(span=50, adjust=False).mean().iloc[-1])
+        rets = s.pct_change().dropna()
+        vol_pct = float(rets.std() * np.sqrt(252) * 100.0) if len(rets) > 1 else 0.0
+        return {
+            "last_close": round(float(s.iloc[-1]), 4),
+            "rsi_14": round(rsi_14, 2),
+            "ema_20": round(ema_20, 4),
+            "ema_50": round(ema_50, 4),
+            "trend_bias": "BULLISH" if ema_20 > ema_50 else ("BEARISH" if ema_20 < ema_50 else "NEUTRAL"),
+            "annualized_vol_pct": round(vol_pct, 2),
+        }
+
     def run_sma_backtest(
         self,
         *,

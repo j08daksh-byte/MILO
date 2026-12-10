@@ -17,6 +17,7 @@ import socket
 import sqlite3
 import subprocess
 import sys
+import threading
 import time
 import uuid
 from datetime import datetime, timezone
@@ -39,7 +40,7 @@ from ..economy.provider_quota_telemetry import ProviderConfig as TelemetryProvid
 from ..economy.provider_quota_telemetry import ProviderQuotaTelemetry, QuotaWindowConfig
 from ..economy.context_compactor import ContextCompactor
 from ..economy.quota_recovery_controller import QuotaRecoveryController
-from ..paths import PRODUCTION_ROOT, assert_dev_path_contained, is_production_root
+from ..paths import ACTIVE_WORKSPACE_ROOT, PRODUCTION_ROOT, assert_dev_path_contained, is_production_root
 from ..router.capability_router import CapabilityRouter, DataClassification
 from ..security.local_credential_store import LocalCredentialStore
 from ..task_store import TaskStore
@@ -206,6 +207,8 @@ class ControlRoomService:
         self.previews_dir = assert_dev_path_contained(self.data_dir / "previews", self.ws)
         self.previews_dir.mkdir(parents=True, exist_ok=True)
         self.prefs = NotificationPreferencesStore(self.ws)
+        self._lock = threading.RLock()
+        self._active_site_previews: Dict[str, Any] = {}
         self._sched_cache: Optional[Dict[str, Any]] = None
         self._sched_cached_at: float = 0.0
         self._host_caps: Optional[Dict[str, Any]] = None
@@ -231,28 +234,30 @@ class ControlRoomService:
 
     @property
     def chat_service(self) -> MiloChatService:
-        if self._chat is None:
-            self._chat = MiloChatService(
-                workspace_root=self.ws,
-                state_provider=self._chat_state_snapshot,
-                summary_provider=lambda ms_id: format_founder_summary(self.ws, milestone_id=ms_id),
-                goal_submitter=lambda text, key, confirmed: self.submit_goal(
-                    goal_text=text,
-                    template=key if key in ("autonomous_dev_loop", "site_generation") else "dev_goal",
-                    goal_key=key if key not in ("autonomous_dev_loop", "site_generation") else None,
-                    title=text,
-                    approved=confirmed,
-                ),
-                ai_responder=self._read_only_chat_ai_responder,
-            )
-        return self._chat
+        with self._lock:
+            if self._chat is None:
+                self._chat = MiloChatService(
+                    workspace_root=self.ws,
+                    state_provider=self._chat_state_snapshot,
+                    summary_provider=lambda ms_id: format_founder_summary(self.ws, milestone_id=ms_id),
+                    goal_submitter=lambda text, key, confirmed: self.submit_goal(
+                        goal_text=text,
+                        template=key if key in ("autonomous_dev_loop", "site_generation") else "dev_goal",
+                        goal_key=key if key not in ("autonomous_dev_loop", "site_generation") else None,
+                        title=text,
+                        approved=confirmed,
+                    ),
+                    ai_responder=self._read_only_chat_ai_responder,
+                )
+            return self._chat
 
     def _get_scheduler_status(self, force_refresh: bool = False) -> Dict[str, Any]:
-        now = time.monotonic()
-        if force_refresh or self._sched_cache is None or (now - self._sched_cached_at) > 15.0:
-            self._sched_cache = _query_scheduled_task_status(ws=self.ws)
-            self._sched_cached_at = now
-        return dict(self._sched_cache)
+        with self._lock:
+            now = time.monotonic()
+            if force_refresh or self._sched_cache is None or (now - self._sched_cached_at) > 15.0:
+                self._sched_cache = _query_scheduled_task_status(ws=self.ws)
+                self._sched_cached_at = now
+            return dict(self._sched_cache)
 
     def _chat_state_snapshot(self) -> Dict[str, Any]:
         from scripts.milo_control import collect_approvals, collect_status
@@ -280,8 +285,9 @@ class ControlRoomService:
                 tpm_limit=6400,
                 rpd_limit=800,
                 tpd_limit=160000,
-                max_mission_requests=25,
-                max_mission_tokens=50000,
+                max_mission_requests=500,
+                max_mission_tokens=160000,
+                reset_mission_daily=True,
                 state_path=q_path,
             )
         q_path = assert_dev_path_contained(
@@ -293,8 +299,9 @@ class ControlRoomService:
             tpm_limit=200000,
             rpd_limit=1000,
             tpd_limit=500000,
-            max_mission_requests=100,
+            max_mission_requests=500,
             max_mission_tokens=500000,
+            reset_mission_daily=True,
             state_path=q_path,
         )
 
@@ -311,8 +318,10 @@ class ControlRoomService:
     ) -> Dict[str, Any]:
         """Build privacy-bounded, ContextCompactor-reduced prompt payload with input metrics."""
         compactor = ContextCompactor()
-        safe_prompt = _sanitize_public_text(prompt, limit=1200)
-        is_public = provider in ("gemini_api", "openrouter", "cerebras")
+        safe_prompt = _sanitize_public_text(prompt, limit=1600)
+        is_public = (provider in ("gemini_api", "openrouter", "cerebras")) or (
+            str(classification_value or "").upper() == "PUBLIC_SYNTHETIC"
+        )
 
         # Legacy uncompacted template baseline (retained solely for measurable comparison)
         legacy_sys = (
@@ -346,10 +355,9 @@ class ControlRoomService:
 
         if is_public:
             sys_part = (
-                "MILO companion (PUBLIC_SYNTHETIC). Reply naturally in English, Hindi, or Hinglish matching the user, "
-                'concise and warm. Reply ONLY JSON: {"response_type":"chat_reply","reply":"<concise natural reply>"}'
+                "You are MILO, Daksh's helpful AI companion (PUBLIC_SYNTHETIC). Reply naturally and clearly in English, Hindi, or Hinglish matching the user."
             )
-            ctx_part = f"Q: {compactor.compact_prompt(safe_prompt, max_chars=900)}"
+            ctx_part = f"Q: {compactor.compact_prompt(safe_prompt, max_chars=1200)}"
             tool_attached = False
         else:
             tool_attached = (
@@ -367,23 +375,22 @@ class ControlRoomService:
                 )
             else:
                 sys_part = (
-                    "You are MILO, Daksh's warm personal AI companion. Reply naturally in English, Hindi, or Hinglish matching the user, "
-                    "using conversation history when relevant. Ground any factual claim about Daksh's tasks, reminders, schedule, or saved "
-                    "preferences ONLY in PersonalRecords/Recent below; if none are saved, say so instead of guessing. No shell/E:\\MILO/secrets. "
-                    'Reply ONLY JSON: {"response_type":"chat_reply","reply":"<concise natural reply>"}'
+                    "MILO, Daksh's personal AI companion. Reply naturally in user language (English/Hindi/Hinglish), warm and clear. "
+                    "Ground Daksh's tasks, reminders, schedule, or saved preferences strictly in PersonalRecords/Recent below; never invent records. "
+                    'No shell/E:\\MILO/secrets. Optional JSON: {"response_type":"chat_reply","reply":"..."}'
                 )
-            bounded_hist = _sanitize_public_text(snapshot.get("bounded_history") or "", limit=420)
-            hist_line = f"\nRecent:\n{compactor.compact_prompt(bounded_hist, max_chars=360)}" if bounded_hist else ""
-            personal_line = _sanitize_public_text(snapshot.get("personal_records_summary") or "", limit=260)
+            bounded_hist = _sanitize_public_text(snapshot.get("bounded_history") or "", limit=650)
+            hist_line = f"\nRecent:\n{compactor.compact_prompt(bounded_hist, max_chars=600)}" if bounded_hist else ""
+            personal_line = _sanitize_public_text(snapshot.get("personal_records_summary") or "", limit=420)
             p_block = f"\nPersonalRecords: {personal_line}" if personal_line else ""
-            compact_q = compactor.compact_prompt(safe_prompt, max_chars=900)
+            compact_q = compactor.compact_prompt(safe_prompt, max_chars=1200)
             state_line = (
                 f"State: {(snapshot.get('runner_health') or {}).get('state')}/{snapshot.get('economy_mode')}, "
                 f"route={provider}:{model_id}"
             )
             ctx_part = f"{state_line}{p_block}{hist_line}\nQ: {compact_q}"
 
-        serialized_prompt = compactor.compact_prompt(f"{sys_part}\n{ctx_part}", max_chars=1800)
+        serialized_prompt = compactor.compact_prompt(f"{sys_part}\n{ctx_part}", max_chars=2400)
         serialized_bytes = len(serialized_prompt.encode("utf-8"))
         legacy_bytes = len(legacy_serialized.encode("utf-8"))
         est_after = compactor.estimate_tokens(serialized_prompt)
@@ -418,6 +425,9 @@ class ControlRoomService:
         ledger = UsageLedger(ledger_path=str(ledger_path))
         econ = TokenQuotaEconomy(ledger=ledger)
 
+        from ..economy.account_pool import AccountPoolRotator
+        from ..security.local_credential_store import detect_secret_in_text
+
         decision = CapabilityRouter.select_intelligence_route(
             prompt=prompt,
             workspace_root=self.ws,
@@ -427,8 +437,32 @@ class ControlRoomService:
             probe_runtime=True,
         )
 
-        if decision.onboarding_required or not decision.selected_provider or not decision.selected_model:
-            rec_list = (decision.onboarding_action or {}).get("recommended_providers") or []
+        clean_for_public_fallback = (
+            not detect_secret_in_text(prompt)
+            and not CapabilityRouter._PRIVATE_PATH_RE.search(prompt)
+            and "[PRIVATE]" not in str(prompt or "").upper()
+        )
+        eligible_candidates = [c for c in decision.candidates if c.eligible]
+        active_decision = decision
+
+        if not eligible_candidates and clean_for_public_fallback:
+            pub_decision = CapabilityRouter.select_intelligence_route(
+                prompt=prompt,
+                workspace_root=self.ws,
+                speed_priority=True,
+                economy=econ,
+                telemetry=self.provider_telemetry,
+                data_classification=DataClassification.PUBLIC_SYNTHETIC,
+                allow_training_provider_for_internal=True,
+                probe_runtime=True,
+            )
+            pub_eligible = [c for c in pub_decision.candidates if c.eligible]
+            if pub_eligible:
+                eligible_candidates = pub_eligible
+                active_decision = pub_decision
+
+        if active_decision.onboarding_required or not eligible_candidates:
+            rec_list = (active_decision.onboarding_action or {}).get("recommended_providers") or []
             rec_lines = [
                 f"- **{r['display_name']}** (`{r['env_var']}`): {r['signup_url']} — {r['privacy_note']}"
                 for r in rec_list
@@ -446,251 +480,341 @@ class ControlRoomService:
                 "provider": None,
                 "model": None,
                 "metadata": {
-                    "route_decision": decision.to_dict(),
+                    "route_decision": active_decision.to_dict(),
                     "onboarding_required": True,
                 },
             }
 
-        provider = decision.selected_provider
-        model_id = decision.selected_model
-        prompt_pkg = self.build_compact_chat_prompt(
-            prompt=prompt,
-            snapshot=snapshot,
-            provider=provider,
-            model_id=model_id,
-            classification_value=decision.data_classification.value,
-        )
-        serialized_prompt = prompt_pkg["serialized_prompt"]
-        system_part = prompt_pkg["system_part"]
-        user_part = prompt_pkg["user_part"]
-        prompt_metrics = {
-            k: v
-            for k, v in prompt_pkg.items()
-            if k not in ("serialized_prompt", "system_part", "user_part")
-        }
+        rotator = AccountPoolRotator(self.ws)
+        tried_providers: List[str] = []
+        last_quota_err: Optional[QuotaExhaustedPauseError] = None
+        last_err_msg: Optional[str] = None
 
-        # Durable pre-dispatch reservation BEFORE any live invocation
-        estimated_tokens = max(250, min(3000, int(prompt_pkg["estimated_input_tokens"]) + 400))
-        qstate = self._get_chat_quota_state(provider)
-        if not qstate.reserve(estimated_tokens):
-            self.provider_telemetry.trigger_cooldown(
-                provider,
-                duration_seconds=180.0,
-                reason="Durable reservation cap or uncertain-usage hold active",
+        def _try_candidate(cand: Any, route_dec: Any) -> Dict[str, Any]:
+            provider = cand.provider_id
+            model_id = cand.model_id
+            effort = cand.effort
+            prompt_pkg = self.build_compact_chat_prompt(
+                prompt=prompt,
+                snapshot=snapshot,
+                provider=provider,
+                model_id=model_id,
+                classification_value=route_dec.data_classification.value,
             )
-            raise QuotaExhaustedPauseError(
-                f"Blocked dispatch for '{provider}': quota limit reached or prior uncertain-usage hold active."
-            )
+            serialized_prompt = prompt_pkg["serialized_prompt"]
+            system_part = prompt_pkg["system_part"]
+            user_part = prompt_pkg["user_part"]
+            prompt_metrics = {
+                k: v
+                for k, v in prompt_pkg.items()
+                if k not in ("serialized_prompt", "system_part", "user_part")
+            }
 
-        task_id = f"CHAT-AI-{uuid.uuid4().hex[:8].upper()}"
-        t0 = time.monotonic()
-
-        in_tok = 0
-        out_tok = 0
-        total_tok = 0
-        usage_src = "unknown"
-        raw_reply = ""
-        err_msg: Optional[str] = None
-        success = False
-        is_rate_limit = False
-
-        try:
-            if provider == "antigravity":
-                adapter = AntigravityAdapter(default_workspace=str(self.ws))
-                res = adapter.execute_prompt(
-                    prompt=serialized_prompt,
-                    model=model_id,
-                    effort=decision.selected_effort if decision.selected_effort not in ("none", "local") else None,
-                    execution_policy="DOCUMENTATION_ONLY",
-                    timeout=45.0,
-                    disable_slash_commands=True,
-                )
-                latency_ms = round(float(res.duration_seconds or (time.monotonic() - t0)) * 1000.0, 2)
-                usage = res.usage or {}
-                in_tok = int(usage.get("input_tokens") or 0)
-                out_tok = int(usage.get("output_tokens") or 0)
-                think_tok = int(usage.get("thinking_tokens") or 0)
-                total_tok = int(usage.get("total_tokens") or (in_tok + out_tok + think_tok))
-                if total_tok > 0 or in_tok > 0 or out_tok > 0:
-                    usage_src = "cli_reported"
-                if res.status == "SUCCESS" and (res.response or "").strip():
-                    success = True
-                    raw_reply = str(res.response)
-                else:
-                    is_rate_limit = bool(res.is_quota_error)
-                    err_msg = res.error or res.raw_stderr or "Antigravity worker did not succeed."
-            elif provider == "codex":
-                import tempfile
-                from ..coordinator import MiloCoordinator
-                from ..self_dev.worker_shim import _parse_codex_jsonl_output
-
-                coord = MiloCoordinator(workspace_root=str(self.ws))
-                fd, last_msg_tmp = tempfile.mkstemp(dir=str(self.data_dir), prefix=".codex_chat_", suffix=".txt")
-                os.close(fd)
-                try:
-                    cmd, _ = coord.build_codex_worker_command(
-                        prompt=serialized_prompt,
-                        workspace=self.ws,
-                        output_last_message_path=last_msg_tmp,
-                        execution_policy="READ_ONLY",
-                        model=model_id,
-                        effort=decision.selected_effort if decision.selected_effort in ("low", "medium", "high") else None,
-                    )
-                    cflags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if sys.platform == "win32" else 0
-                    proc = subprocess.run(
-                        cmd,
-                        cwd=str(self.ws),
-                        stdin=subprocess.DEVNULL,
-                        capture_output=True,
-                        text=True,
-                        encoding="utf-8",
-                        errors="replace",
-                        timeout=60.0,
-                        creationflags=cflags,
-                    )
-                    latency_ms = round((time.monotonic() - t0) * 1000.0, 2)
-                    msg_text, usage, parsed_err = _parse_codex_jsonl_output(proc.stdout or "", Path(last_msg_tmp))
-                    in_tok = int(usage.get("input_tokens") or 0)
-                    out_tok = int(usage.get("output_tokens") or 0)
-                    total_tok = int(usage.get("total_tokens") or (in_tok + out_tok))
-                    if usage.get("usage_source") == "cli_reported" and total_tok > 0:
-                        usage_src = "cli_reported"
-                    comb_err = f"{proc.stderr or ''} {proc.stdout or ''} {parsed_err or ''}"
-                    is_rate_limit = bool(proc.returncode != 0 and re.search(r"\b(429|quota|usage\s*limit|rate\s*limit)\b", comb_err, re.IGNORECASE))
-                    if proc.returncode == 0 and parsed_err is None and msg_text.strip():
-                        success = True
-                        raw_reply = msg_text
-                    else:
-                        err_msg = parsed_err or (proc.stderr or "").strip() or f"Codex exited {proc.returncode}"
-                finally:
-                    AntigravityAdapter._unlink_quietly(last_msg_tmp)
-            else:
-                adapter_obj = self.free_registry.get(provider)
-                req = AdapterRequest(
-                    messages=[
-                        ChatMessage(role="system", content=system_part),
-                        ChatMessage(role="user", content=user_part),
-                    ],
-                    model=model_id,
-                    temperature=0.35,
-                    max_tokens=512,
-                    estimated_cost_usd=0.0,
-                    metadata={"response_format": {"type": "json_object"}} if provider == "groq" else {},
-                )
-                resp = adapter_obj.invoke(req)
-                latency_ms = round(float(resp.latency_ms or (time.monotonic() - t0) * 1000.0), 2)
-                in_tok = int(resp.prompt_tokens or 0)
-                out_tok = int(resp.completion_tokens or 0)
-                total_tok = int(resp.total_tokens or (in_tok + out_tok))
-                if total_tok > 0 or in_tok > 0 or out_tok > 0:
-                    usage_src = "api_reported"
-                raw_reply = str(resp.content)
-                success = bool(raw_reply.strip())
-                if not success:
-                    err_msg = f"Empty response from provider '{provider}'."
-        except ProviderRequestError as pre:
-            latency_ms = round((time.monotonic() - t0) * 1000.0, 2)
-            err_msg = str(pre)
-            is_rate_limit = pre.status_code == 429
-        except Exception as exc:
-            latency_ms = round((time.monotonic() - t0) * 1000.0, 2)
-            err_msg = str(exc)
-
-        # Reconcile measured tokens OR hold uncertain reservation (never record unknown usage as 0)
-        usage_known = (usage_src in ("cli_reported", "api_reported")) and (total_tok > 0)
-        unknown_usage_hold = not usage_known
-        telemetry_tokens = total_tok if usage_known else estimated_tokens
-        if usage_known:
-            qstate.reconcile(estimated_tokens, total_tok)
-        else:
-            qstate.reconcile(
-                estimated_tokens,
-                estimated_tokens,
-                headers={"x-ratelimit-remaining-requests": "0"},
-            )
-
-        # Record telemetry & usage idempotently without retries on ambiguous outcome
-        try:
-            self.provider_telemetry.record_usage(provider, requests=1, tokens=telemetry_tokens)
-            self.provider_telemetry.record_outcome(
-                provider,
-                success=success,
-                latency_ms=max(1.0, latency_ms),
-                error_type=(
-                    "rate_limit"
-                    if is_rate_limit
-                    else ("unknown_usage_hold" if not success else None)
-                ),
-            )
-            if is_rate_limit or (not success and unknown_usage_hold):
+            estimated_tokens = max(250, min(3000, int(prompt_pkg["estimated_input_tokens"]) + 450))
+            qstate = self._get_chat_quota_state(provider)
+            if not qstate.reserve(estimated_tokens):
                 self.provider_telemetry.trigger_cooldown(
                     provider,
-                    duration_seconds=180.0,
-                    reason="HTTP 429 / ambiguous outcome reservation hold",
+                    duration_seconds=60.0,
+                    reason="Durable reservation cap or uncertain-usage hold active",
                 )
-        except Exception:
-            pass
+                raise QuotaExhaustedPauseError(
+                    f"Blocked dispatch for '{provider}': quota limit reached or prior uncertain-usage hold active."
+                )
 
-        try:
-            tier_val = (
-                ModelRouter.VERIFIED_MODELS.get(model_id, {}).get("tier", CouncilTier.TIER_1_DEFAULT).value
-                if provider == "antigravity"
-                else CouncilTier.TIER_1_DEFAULT.value
-            )
-            ledger.record_usage(
-                ModelUsageEntry(
-                    timestamp=datetime.now(timezone.utc).isoformat(),
-                    model_id=f"{provider}:{model_id}",
-                    tier=tier_val,
-                    task_id=task_id,
-                    input_tokens=in_tok,
-                    output_tokens=out_tok,
-                    thinking_tokens=0,
-                    cache_read_tokens=0,
-                    total_tokens=telemetry_tokens,
-                    duration_seconds=round(latency_ms / 1000.0, 3),
+            sel_acc = rotator.select_best_account(provider)
+            active_acc_label = (sel_acc.get("account") or {}).get("email_or_label") if sel_acc.get("status") == "ACCOUNT_SELECTED" else None
+            rotation_info: Optional[Dict[str, Any]] = None
+
+            task_id = f"CHAT-AI-{uuid.uuid4().hex[:8].upper()}"
+            t0 = time.monotonic()
+
+            in_tok = 0
+            out_tok = 0
+            total_tok = 0
+            usage_src = "unknown"
+            raw_reply = ""
+            err_msg: Optional[str] = None
+            success = False
+            is_rate_limit = False
+            resp_headers: Optional[Dict[str, str]] = None
+
+            try:
+                if provider == "antigravity":
+                    adapter = AntigravityAdapter(default_workspace=str(self.ws))
+                    res = adapter.execute_prompt(
+                        prompt=serialized_prompt,
+                        model=model_id,
+                        effort=effort if effort not in ("none", "local") else None,
+                        execution_policy="DOCUMENTATION_ONLY",
+                        timeout=45.0,
+                        disable_slash_commands=True,
+                    )
+                    latency_ms = round(float(res.duration_seconds or (time.monotonic() - t0)) * 1000.0, 2)
+                    usage = res.usage or {}
+                    in_tok = int(usage.get("input_tokens") or 0)
+                    out_tok = int(usage.get("output_tokens") or 0)
+                    think_tok = int(usage.get("thinking_tokens") or 0)
+                    total_tok = int(usage.get("total_tokens") or (in_tok + out_tok + think_tok))
+                    if total_tok > 0 or in_tok > 0 or out_tok > 0:
+                        usage_src = "cli_reported"
+                    if res.status == "SUCCESS" and (res.response or "").strip():
+                        success = True
+                        raw_reply = str(res.response)
+                    else:
+                        is_rate_limit = bool(res.is_quota_error)
+                        err_msg = res.error or res.raw_stderr or "Antigravity worker did not succeed."
+                elif provider == "codex":
+                    import tempfile
+                    from ..coordinator import MiloCoordinator
+                    from ..self_dev.worker_shim import _parse_codex_jsonl_output
+
+                    coord = MiloCoordinator(workspace_root=str(self.ws))
+                    fd, last_msg_tmp = tempfile.mkstemp(dir=str(self.data_dir), prefix=".codex_chat_", suffix=".txt")
+                    os.close(fd)
+                    try:
+                        cmd, _ = coord.build_codex_worker_command(
+                            prompt=serialized_prompt,
+                            workspace=self.ws,
+                            output_last_message_path=last_msg_tmp,
+                            execution_policy="READ_ONLY",
+                            model=model_id,
+                            effort=effort if effort in ("low", "medium", "high") else None,
+                        )
+                        cflags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if sys.platform == "win32" else 0
+                        proc = subprocess.run(
+                            cmd,
+                            cwd=str(self.ws),
+                            stdin=subprocess.DEVNULL,
+                            capture_output=True,
+                            text=True,
+                            encoding="utf-8",
+                            errors="replace",
+                            timeout=60.0,
+                            creationflags=cflags,
+                        )
+                        latency_ms = round((time.monotonic() - t0) * 1000.0, 2)
+                        msg_text, usage, parsed_err = _parse_codex_jsonl_output(proc.stdout or "", Path(last_msg_tmp))
+                        in_tok = int(usage.get("input_tokens") or 0)
+                        out_tok = int(usage.get("output_tokens") or 0)
+                        total_tok = int(usage.get("total_tokens") or (in_tok + out_tok))
+                        if usage.get("usage_source") == "cli_reported" and total_tok > 0:
+                            usage_src = "cli_reported"
+                        comb_err = f"{proc.stderr or ''} {proc.stdout or ''} {parsed_err or ''}"
+                        is_rate_limit = bool(proc.returncode != 0 and re.search(r"\b(429|quota|usage\s*limit|rate\s*limit)\b", comb_err, re.IGNORECASE))
+                        if proc.returncode == 0 and parsed_err is None and msg_text.strip():
+                            success = True
+                            raw_reply = msg_text
+                        else:
+                            err_msg = parsed_err or (proc.stderr or "").strip() or f"Codex exited {proc.returncode}"
+                    finally:
+                        AntigravityAdapter._unlink_quietly(last_msg_tmp)
+                else:
+                    adapter_obj = self.free_registry.get(provider)
+                    req = AdapterRequest(
+                        messages=[
+                            ChatMessage(role="system", content=system_part),
+                            ChatMessage(role="user", content=user_part),
+                        ],
+                        model=model_id,
+                        temperature=0.35,
+                        max_tokens=1024,
+                        estimated_cost_usd=0.0,
+                        metadata=(
+                            {"response_format": {"type": "json_object"}}
+                            if provider == "groq" and prompt_pkg.get("tool_schema_attached")
+                            else {}
+                        ),
+                    )
+                    resp = adapter_obj.invoke(req)
+                    latency_ms = round(float(resp.latency_ms or (time.monotonic() - t0) * 1000.0), 2)
+                    in_tok = int(resp.prompt_tokens or 0)
+                    out_tok = int(resp.completion_tokens or 0)
+                    total_tok = int(resp.total_tokens or (in_tok + out_tok))
+                    if total_tok > 0 or in_tok > 0 or out_tok > 0:
+                        usage_src = "api_reported"
+                    raw_reply = str(resp.content)
+                    success = bool(raw_reply.strip())
+                    if not success:
+                        err_msg = f"Empty response from provider '{provider}'."
+            except ProviderRequestError as pre:
+                latency_ms = round((time.monotonic() - t0) * 1000.0, 2)
+                err_msg = str(pre)
+                is_rate_limit = pre.status_code == 429
+            except Exception as exc:
+                latency_ms = round((time.monotonic() - t0) * 1000.0, 2)
+                err_msg = str(exc)
+
+            # Reconcile measured tokens cleanly; hold unknown usage on executed reply, release unused reserve on clean failure
+            usage_known = (usage_src in ("cli_reported", "api_reported")) and (total_tok > 0)
+            unknown_usage_hold = bool(success and not usage_known)
+            telemetry_tokens = total_tok if usage_known else (estimated_tokens if success else 0)
+            if usage_known:
+                qstate.reconcile(estimated_tokens, total_tok, headers=resp_headers)
+            elif success:
+                qstate.reconcile(
+                    estimated_tokens,
+                    estimated_tokens,
+                    headers={"x-ratelimit-remaining-requests": "0"},
+                )
+            elif is_rate_limit:
+                qstate.reconcile(
+                    estimated_tokens,
+                    0,
+                    headers={"x-ratelimit-remaining-requests": "0"},
+                )
+            else:
+                qstate.reconcile(estimated_tokens, 0)
+
+            if is_rate_limit and active_acc_label:
+                try:
+                    rotation_info = rotator.mark_exhausted_and_rotate(
+                        provider=provider,
+                        email_or_label=active_acc_label,
+                        cooldown_seconds=300.0,
+                        reason=err_msg or "429 RESOURCE_EXHAUSTED",
+                        beep_if_all_exhausted=False,
+                    )
+                except Exception:
+                    rotation_info = None
+
+            try:
+                if telemetry_tokens > 0 or success:
+                    self.provider_telemetry.record_usage(provider, requests=1, tokens=max(1, telemetry_tokens))
+                self.provider_telemetry.record_outcome(
+                    provider,
                     success=success,
-                    error=_sanitize_public_text(err_msg, limit=240) if err_msg else None,
-                    invocation_id=task_id,
-                    usage_source=usage_src,
+                    latency_ms=max(1.0, latency_ms),
+                    error_type=(
+                        "rate_limit"
+                        if is_rate_limit
+                        else ("provider_error" if not success else None)
+                    ),
                 )
-            )
-        except Exception:
-            pass
+                if is_rate_limit:
+                    self.provider_telemetry.trigger_cooldown(
+                        provider,
+                        duration_seconds=180.0,
+                        reason="HTTP 429 rate-limit cooldown",
+                    )
+                elif not success:
+                    self.provider_telemetry.trigger_cooldown(
+                        provider,
+                        duration_seconds=45.0,
+                        reason="Transient provider failure cooldown",
+                    )
+            except Exception:
+                pass
 
-        if not success:
-            raise RuntimeError(err_msg or f"Provider '{provider}' invocation failed.")
+            try:
+                tier_val = (
+                    ModelRouter.VERIFIED_MODELS.get(model_id, {}).get("tier", CouncilTier.TIER_1_DEFAULT).value
+                    if provider == "antigravity"
+                    else CouncilTier.TIER_1_DEFAULT.value
+                )
+                ledger.record_usage(
+                    ModelUsageEntry(
+                        timestamp=datetime.now(timezone.utc).isoformat(),
+                        model_id=f"{provider}:{model_id}",
+                        tier=tier_val,
+                        task_id=task_id,
+                        input_tokens=in_tok,
+                        output_tokens=out_tok,
+                        thinking_tokens=0,
+                        cache_read_tokens=0,
+                        total_tokens=telemetry_tokens if telemetry_tokens > 0 else estimated_tokens,
+                        duration_seconds=round(latency_ms / 1000.0, 3),
+                        success=success,
+                        error=_sanitize_public_text(err_msg, limit=240) if err_msg else None,
+                        invocation_id=task_id,
+                        usage_source=usage_src,
+                    )
+                )
+            except Exception:
+                pass
 
-        return {
-            "reply": _sanitize_public_text(raw_reply, limit=2400),
-            "raw_reply": raw_reply,
-            "tokens_used": telemetry_tokens,
-            "usage_source": usage_src,
-            "unknown_usage_hold": unknown_usage_hold,
-            "reserved_tokens": estimated_tokens,
-            "provider": provider,
-            "model": model_id,
-            "latency_ms": latency_ms,
-            "route_decision": decision.to_dict(),
-            "metadata": {
-                "provider": provider,
-                "model": model_id,
+            if not success:
+                if is_rate_limit:
+                    raise QuotaExhaustedPauseError(err_msg or f"Rate limit reached on '{provider}'.")
+                raise RuntimeError(err_msg or f"Provider '{provider}' invocation failed.")
+
+            return {
+                "reply": _sanitize_public_text(raw_reply, limit=3600),
+                "raw_reply": raw_reply,
+                "tokens_used": telemetry_tokens,
                 "usage_source": usage_src,
                 "unknown_usage_hold": unknown_usage_hold,
                 "reserved_tokens": estimated_tokens,
+                "provider": provider,
+                "model": model_id,
                 "latency_ms": latency_ms,
-                "prompt_metrics": prompt_metrics,
-                "route_decision": decision.to_dict(),
-            },
-        }
+                "route_decision": route_dec.to_dict(),
+                "metadata": {
+                    "provider": provider,
+                    "model": model_id,
+                    "usage_source": usage_src,
+                    "unknown_usage_hold": unknown_usage_hold,
+                    "reserved_tokens": estimated_tokens,
+                    "latency_ms": latency_ms,
+                    "prompt_metrics": prompt_metrics,
+                    "route_decision": route_dec.to_dict(),
+                    "account_label": active_acc_label,
+                    "account_rotation": rotation_info,
+                    "fallback_attempted": tried_providers,
+                },
+            }
+
+        # Sort eligible candidates by score descending, trying up to 3 $0.00 free providers
+        ordered = sorted(eligible_candidates, key=lambda c: c.score, reverse=True)
+        for cand in ordered[:3]:
+            tried_providers.append(cand.provider_id)
+            try:
+                return _try_candidate(cand, active_decision)
+            except QuotaExhaustedPauseError as qexc:
+                last_quota_err = qexc
+                last_err_msg = str(qexc)
+            except Exception as exc:
+                last_err_msg = str(exc)
+
+        # If all private/ZDR candidates failed and prompt contains zero secrets/private paths, retry eligible public free-tier routes
+        if clean_for_public_fallback and active_decision.data_classification != DataClassification.PUBLIC_SYNTHETIC:
+            pub_decision = CapabilityRouter.select_intelligence_route(
+                prompt=prompt,
+                workspace_root=self.ws,
+                speed_priority=True,
+                economy=econ,
+                telemetry=self.provider_telemetry,
+                data_classification=DataClassification.PUBLIC_SYNTHETIC,
+                allow_training_provider_for_internal=True,
+                probe_runtime=True,
+            )
+            pub_only = [
+                c for c in sorted(pub_decision.candidates, key=lambda x: x.score, reverse=True)
+                if c.eligible and c.provider_id not in tried_providers
+            ]
+            for cand in pub_only[:2]:
+                tried_providers.append(cand.provider_id)
+                try:
+                    return _try_candidate(cand, pub_decision)
+                except QuotaExhaustedPauseError as qexc:
+                    last_quota_err = qexc
+                    last_err_msg = str(qexc)
+                except Exception as exc:
+                    last_err_msg = str(exc)
+
+        if last_quota_err is not None:
+            raise last_quota_err
+        raise RuntimeError(last_err_msg or "All eligible AI providers failed.")
 
     def _get_cached_cred_status(self, ttl_seconds: float = 30.0) -> Dict[str, Any]:
-        now = time.monotonic()
-        cached = getattr(self, "_cred_status_cache", None)
-        if cached and (now - cached[0]) < ttl_seconds:
-            return cached[1]
+        with self._lock:
+            now = time.monotonic()
+            cached = getattr(self, "_cred_status_cache", None)
+            if cached and (now - cached[0]) < ttl_seconds:
+                return cached[1]
         status = self.get_credentials_and_routing_status(probe_runtime=True)
-        self._cred_status_cache = (now, status)
+        with self._lock:
+            self._cred_status_cache = (time.monotonic(), status)
         return status
 
     def _collect_durable_task_history(self, limit: int = 40) -> Dict[str, Any]:
@@ -824,7 +948,7 @@ class ControlRoomService:
             ],
         }
 
-    def get_overview(self) -> Dict[str, Any]:
+    def get_overview(self, *, compact: bool = False) -> Dict[str, Any]:
         from scripts.milo_control import collect_approvals, collect_status
 
         status = collect_status(self.ws)
@@ -832,6 +956,41 @@ class ControlRoomService:
         ledger = UsageLedger(ledger_path=str(ledger_path))
         econ = TokenQuotaEconomy(ledger=ledger)
         econ_summary = econ.get_status_summary()
+
+        if compact:
+            notifs = self.list_notifications()
+            approvals = collect_approvals(self.ws, include_all=False)
+            m_counts = status.get("milestone_counts") or {}
+            actionable_props = [p for p in approvals.get("proposals", []) if not _is_historical_demo_record(p.get("proposal_id"))]
+            actionable_gates = [
+                g for g in approvals.get("subtask_gates", [])
+                if str(g.get("state") or "") == MilestoneState.AWAITING_APPROVAL.value
+                and not _is_historical_demo_record(g.get("milestone_id"))
+            ]
+            counts = {
+                "active": int(m_counts.get("IN_PROGRESS", 0)),
+                "queued": int(m_counts.get("QUEUED", 0)),
+                "awaiting_approval": int(m_counts.get("AWAITING_APPROVAL", 0)),
+                "completed": int(m_counts.get("COMPLETED", 0)),
+                "failed_blocked": int(m_counts.get("FAILED", 0)) + int(m_counts.get("BLOCKED", 0)),
+                "pending_proposals": len(actionable_props),
+                "actionable_pending_proposals": len(actionable_props),
+                "pending_subtask_gates": len(actionable_gates),
+                "unread_notifications": notifs["unread_count"],
+                "unresolved_attention": notifs["unresolved_count"],
+            }
+            return {
+                "compact": True,
+                "generated_at": datetime.now(timezone.utc).isoformat(),
+                "workspace_name": self.ws.name,
+                "status": status,
+                "economy": econ_summary,
+                "counts": counts,
+                "presence": self._build_human_status_summary(status, counts, []),
+                "founder_triage": self._build_founder_triage(status, counts, notifs),
+                "recent_notifications": notifs["grouped_alerts"][:6],
+                "active_campaign": self.get_active_campaign(),
+            }
 
         recent_entries = [e.to_dict() for e in reversed(ledger.list_entries()[-12:])]
         approvals = collect_approvals(self.ws, include_all=False)
@@ -1299,6 +1458,7 @@ class ControlRoomService:
         preview_info: Dict[str, Any] = {
             "has_diffs": bool(combined_diff.strip()),
             "combined_diff": combined_diff,
+            "unified_diff": combined_diff,
             "static_checks": [],
             "predicted_hashes": {},
             "preview_status": "DIFF_LOADED" if combined_diff.strip() else "NO_DIFF_ATTACHED",
@@ -1946,23 +2106,38 @@ class ControlRoomService:
         return s.to_dict() if s else None
 
     def start_site_preview(self, site_id: str) -> Dict[str, Any]:
-        """Ensure preview server is active for a given site."""
+        """Ensure preview server is active for a given site without leaking sockets."""
         from ..site_builder.orchestrator import SiteBuilderOrchestrator
         orch = SiteBuilderOrchestrator(workspace_root=self.ws)
         s = orch.get_site(site_id)
         if not s:
             raise FileNotFoundError(f"Site '{site_id}' not found.")
-        dist_dir = Path(s.output_dir)
+        dist_dir = assert_dev_path_contained(Path(s.output_dir), self.ws)
         if not dist_dir.exists():
             raise FileNotFoundError(f"Site output directory not found at '{dist_dir}'.")
-        from ..site_builder.preview_server import SitePreviewServer
-        srv = SitePreviewServer(root_dir=dist_dir)
-        url = srv.start()
-        orch._active_servers[site_id] = srv
-        s.preview_url = url
-        s.preview_port = srv.port
-        orch._save_record(s)
-        return {"site_id": site_id, "preview_url": url, "port": srv.port}
+        with self._lock:
+            prev_srv = self._active_site_previews.get(site_id)
+            if prev_srv is not None and getattr(prev_srv, "port", None):
+                return {"site_id": site_id, "preview_url": f"http://127.0.0.1:{prev_srv.port}", "port": prev_srv.port}
+            from ..site_builder.preview_server import SitePreviewServer
+            srv = SitePreviewServer(root_dir=dist_dir)
+            url = srv.start()
+            self._active_site_previews[site_id] = srv
+            s.preview_url = url
+            s.preview_port = srv.port
+            orch._save_record(s)
+            return {"site_id": site_id, "preview_url": url, "port": srv.port}
+
+    def stop_site_preview(self, site_id: str) -> Dict[str, Any]:
+        """Stop an active site preview server cleanly."""
+        with self._lock:
+            srv = self._active_site_previews.pop(site_id, None)
+            if srv is not None:
+                try:
+                    srv.stop()
+                except Exception:
+                    pass
+            return {"site_id": site_id, "stopped": srv is not None}
 
     def get_site_quality(self, site_id: str) -> Dict[str, Any]:
         """Retrieve visual quality checklist & client-readiness assessment for a site."""
@@ -1974,7 +2149,7 @@ class ControlRoomService:
             raise FileNotFoundError(f"Site '{site_id}' not found.")
         if s.quality_checklist:
             return s.quality_checklist
-        dist_dir = Path(s.output_dir)
+        dist_dir = assert_dev_path_contained(Path(s.output_dir), self.ws)
         if dist_dir.exists():
             files = {f.name: f.read_text(encoding="utf-8") for f in dist_dir.glob("*") if f.is_file()}
             chk = SiteQualityChecklistEvaluator().evaluate(files, brand_name=s.brand_name)

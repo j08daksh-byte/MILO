@@ -324,8 +324,17 @@ def resolve_allowed_goal(
         return ALLOWED_DEV_GOAL_TEMPLATES[key]
 
     lower = cleaned.lower()
+
+    def _tok_match(tok: str) -> bool:
+        t = str(tok or "").strip().lower()
+        if not t:
+            return False
+        if re.fullmatch(r"[a-z0-9_ ]+", t):
+            return bool(re.search(rf"\b{re.escape(t)}\b", lower))
+        return t in lower
+
     for tmpl in ALLOWED_DEV_GOAL_TEMPLATES.values():
-        if all(any(tok in lower for tok in group) for group in tmpl.required_keywords):
+        if all(any(_tok_match(tok) for tok in group) for group in tmpl.required_keywords):
             return tmpl
 
     raise GoalValidationError(

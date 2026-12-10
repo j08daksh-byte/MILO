@@ -11,11 +11,13 @@ from __future__ import annotations
 
 import json
 import logging
+import threading
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from ..paths import default_storage_manifest
+from ..self_dev.gate import cross_process_file_lock
 from .models import CouncilTier, ModelUsageEntry, QuotaWarningError
 
 logger = logging.getLogger("milo.council.telemetry")
@@ -44,6 +46,8 @@ class UsageLedger:
     ):
         self.ledger_path = Path(ledger_path or self.DEFAULT_LEDGER_PATH).resolve()
         self.ledger_path.parent.mkdir(parents=True, exist_ok=True)
+        self.lock_path = self.ledger_path.with_suffix(".lock")
+        self._lock = threading.RLock()
         self.soft_limits = soft_limits or dict(self.DEFAULT_5H_SOFT_LIMITS)
         self._recorded_invocation_ids: set[str] = self._load_recorded_invocation_ids()
 
@@ -74,23 +78,24 @@ class UsageLedger:
         Append an execution turn usage record to the ledger idempotently.
         Returns True if recorded, False if skipped due to duplicate invocation_id.
         """
-        if entry.invocation_id:
-            inv_key = str(entry.invocation_id)
-            if inv_key in self._recorded_invocation_ids:
-                logger.info(f"Skipping duplicate usage record for invocation_id='{inv_key}'.")
-                return False
-
-        data = entry.to_dict()
-        line = json.dumps(data, ensure_ascii=False)
-        try:
-            with open(self.ledger_path, "a", encoding="utf-8") as f:
-                f.write(line + "\n")
+        with self._lock, cross_process_file_lock(self.lock_path):
             if entry.invocation_id:
-                self._recorded_invocation_ids.add(str(entry.invocation_id))
-            return True
-        except Exception as ex:
-            logger.error(f"Failed to write to usage ledger '{self.ledger_path}': {ex}")
-            return False
+                inv_key = str(entry.invocation_id)
+                if inv_key in self._recorded_invocation_ids:
+                    logger.info(f"Skipping duplicate usage record for invocation_id='{inv_key}'.")
+                    return False
+
+            data = entry.to_dict()
+            line = json.dumps(data, ensure_ascii=False)
+            try:
+                with open(self.ledger_path, "a", encoding="utf-8") as f:
+                    f.write(line + "\n")
+                if entry.invocation_id:
+                    self._recorded_invocation_ids.add(str(entry.invocation_id))
+                return True
+            except Exception as ex:
+                logger.error(f"Failed to write to usage ledger '{self.ledger_path}': {ex}")
+                return False
 
     def list_entries(
         self,

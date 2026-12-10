@@ -873,6 +873,10 @@ def run_bounded_pass(
                     biz_outcomes = tick_authorized_business_workflows(ws, max_steps_per_tick=1)
                     if biz_outcomes:
                         run_logger.info(f"Supervisor business workflow tick: {biz_outcomes}")
+                    from core.self_dev.proactive_heartbeat import ProactiveHeartbeatEngine
+                    hb_res = ProactiveHeartbeatEngine(ws).evaluate_due_rules()
+                    if hb_res.get("executed_count", 0) > 0:
+                        run_logger.info(f"Proactive heartbeat evaluated {hb_res['executed_count']} rule(s)")
                 except Exception as gh_err:
                     run_logger.warning(f"Error during GitHub Inbox polling: {gh_err}")
 

@@ -13,11 +13,15 @@ MILO Mastermind Upgrades #1 & #8 — Remote Mobile Bridge & Two-Way IMAP Inbox W
 
 from __future__ import annotations
 
+import email
 import imaplib
 import json
 import os
+import re
 import tempfile
 from datetime import datetime, timezone
+from email.header import decode_header
+from email.utils import parseaddr
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
@@ -171,21 +175,99 @@ class ImapInboxWatcher:
             processed.append({"from_email": sender, "intent": intent, "draft_id": draft_id})
         return {"processed_count": len(processed), "results": processed}
 
-    def poll_live_imap(self, *, folder: str = "INBOX", limit: int = 10) -> Dict[str, Any]:
+    @staticmethod
+    def _decode_mime_header(raw_val: str) -> str:
+        parts = []
+        for chunk, charset in decode_header(str(raw_val or "")):
+            if isinstance(chunk, bytes):
+                parts.append(chunk.decode(charset or "utf-8", errors="replace"))
+            else:
+                parts.append(str(chunk))
+        return " ".join("".join(parts).split()).strip()
+
+    @staticmethod
+    def _extract_email_body(msg: email.message.Message) -> str:
+        plain_parts: List[str] = []
+        html_parts: List[str] = []
+        if msg.is_multipart():
+            for part in msg.walk():
+                ctype = str(part.get_content_type() or "").lower()
+                disp = str(part.get("Content-Disposition") or "").lower()
+                if "attachment" in disp:
+                    continue
+                payload = part.get_payload(decode=True)
+                if not isinstance(payload, bytes):
+                    continue
+                charset = part.get_content_charset() or "utf-8"
+                text = payload.decode(charset, errors="replace")
+                if ctype == "text/plain":
+                    plain_parts.append(text)
+                elif ctype == "text/html":
+                    html_parts.append(text)
+        else:
+            payload = msg.get_payload(decode=True)
+            if isinstance(payload, bytes):
+                charset = msg.get_content_charset() or "utf-8"
+                text = payload.decode(charset, errors="replace")
+                if str(msg.get_content_type() or "").lower() == "text/html":
+                    html_parts.append(text)
+                else:
+                    plain_parts.append(text)
+            else:
+                plain_parts.append(str(msg.get_payload() or ""))
+        if plain_parts:
+            return " ".join("\n".join(plain_parts).split())[:1200]
+        if html_parts:
+            stripped = re.sub(r"<[^>]+>", " ", "\n".join(html_parts))
+            return " ".join(stripped.split())[:1200]
+        return ""
+
+    def poll_live_imap(
+        self,
+        *,
+        folder: str = "INBOX",
+        limit: int = 10,
+        imap_factory: Optional[Callable[[str], Any]] = None,
+    ) -> Dict[str, Any]:
         host = os.environ.get("MILO_IMAP_HOST", "").strip()
         user = os.environ.get("MILO_IMAP_USER", "").strip()
         password = os.environ.get("MILO_IMAP_PASS", "").strip()
-        if not (host and user and password):
+        if imap_factory is None and not (host and user and password):
             return {"status": "AWAITING_IMAP_CONFIG", "processed_count": 0, "results": []}
-        conn = imaplib.IMAP4_SSL(host)
+        conn = imap_factory(host) if imap_factory is not None else imaplib.IMAP4_SSL(host)
+        fetched_msgs: List[Dict[str, str]] = []
         try:
             conn.login(user, password)
             conn.select(folder)
             _, data = conn.search(None, "UNSEEN")
-            ids = (data[0] or b"").split()[:limit]
-            return {"status": "POLLED", "unseen_count": len(ids)}
+            ids = (data[0] or b"").split()[: max(1, int(limit))]
+            for uid in ids:
+                status, msg_data = conn.fetch(uid, "(BODY.PEEK[])")
+                if status != "OK" or not msg_data:
+                    continue
+                raw_bytes = None
+                for item in msg_data:
+                    if isinstance(item, tuple) and len(item) >= 2 and isinstance(item[1], (bytes, bytearray)):
+                        raw_bytes = bytes(item[1])
+                        break
+                if not raw_bytes:
+                    continue
+                parsed = email.message_from_bytes(raw_bytes)
+                _, from_addr = parseaddr(str(parsed.get("From") or ""))
+                subj = self._decode_mime_header(str(parsed.get("Subject") or "Re: Follow-up"))
+                body = self._extract_email_body(parsed)
+                if from_addr:
+                    fetched_msgs.append({"from_email": from_addr, "subject": subj, "body": body})
         finally:
             try:
                 conn.logout()
             except Exception:
                 pass
+
+        triage_res = self.process_incoming_messages(fetched_msgs) if fetched_msgs else {"processed_count": 0, "results": []}
+        return {
+            "status": "POLLED",
+            "unseen_count": len(ids),
+            "processed_count": triage_res["processed_count"],
+            "results": triage_res["results"],
+        }

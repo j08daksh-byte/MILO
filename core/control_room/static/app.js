@@ -205,7 +205,15 @@
     }
     const data = await resp.json().catch(() => ({}));
     if (!resp.ok) {
-      throw new Error(data.detail || `Request failed (${resp.status})`);
+      let msg = "";
+      if (Array.isArray(data.detail)) {
+        msg = data.detail.map((d) => (d && d.msg ? d.msg : JSON.stringify(d))).join("; ");
+      } else if (data.detail && typeof data.detail === "object") {
+        msg = data.detail.message || JSON.stringify(data.detail);
+      } else {
+        msg = data.detail || "";
+      }
+      throw new Error(msg || `Request failed (${resp.status})`);
     }
     return data;
   }
@@ -437,15 +445,26 @@
 
   /* SAFE DOM RICH PROSE FORMATTER (NO innerHTML) */
   function appendFormattedInline(parent, text) {
-    const tokens = String(text || "").split(/(\*\*[^*]+\*\*|`[^`]+`)/g);
+    const tokens = String(text || "").split(/(\*\*[^*]+\*\*|\*[^*\n]+\*|`[^`]+`|\[[^\]]+\]\(https?:\/\/[^)]+\))/g);
     for (const part of tokens) {
       if (!part) continue;
       if (part.startsWith("**") && part.endsWith("**") && part.length > 4) {
         parent.appendChild(el("strong", "", part.slice(2, -2)));
+      } else if (part.startsWith("*") && part.endsWith("*") && part.length > 2) {
+        parent.appendChild(el("em", "", part.slice(1, -1)));
       } else if (part.startsWith("`") && part.endsWith("`") && part.length > 2) {
         parent.appendChild(el("code", "", part.slice(1, -1)));
       } else {
-        parent.appendChild(document.createTextNode(part));
+        const lm = part.match(/^\[([^\]]+)\]\((https?:\/\/[^)]+)\)$/);
+        if (lm) {
+          const a = el("a", "markdown-link", lm[1]);
+          a.href = lm[2];
+          a.target = "_blank";
+          a.rel = "noopener noreferrer";
+          parent.appendChild(a);
+        } else {
+          parent.appendChild(document.createTextNode(part));
+        }
       }
     }
   }
@@ -453,19 +472,44 @@
   function renderRichText(container, text) {
     const lines = String(text || "").split("\n");
     let ul = null;
+    let codeBuf = null;
     const flushList = () => {
       if (ul) {
         container.appendChild(ul);
         ul = null;
       }
     };
+    const flushCode = () => {
+      if (codeBuf !== null) {
+        const pre = el("pre", "markdown-code-block");
+        pre.appendChild(el("code", "", codeBuf.join("\n")));
+        container.appendChild(pre);
+        codeBuf = null;
+      }
+    };
     for (const raw of lines) {
       const trimmed = raw.trim();
+      if (trimmed.startsWith("```")) {
+        flushList();
+        if (codeBuf === null) codeBuf = [];
+        else flushCode();
+        continue;
+      }
+      if (codeBuf !== null) {
+        codeBuf.push(raw);
+        continue;
+      }
       if (!trimmed) {
         flushList();
         continue;
       }
-      if (trimmed.startsWith("- ") || trimmed.startsWith("• ")) {
+      const hm = trimmed.match(/^#{1,4}\s+(.+)$/);
+      if (hm) {
+        flushList();
+        const h = el("h4", "markdown-h");
+        appendFormattedInline(h, hm[1]);
+        container.appendChild(h);
+      } else if (trimmed.startsWith("- ") || trimmed.startsWith("• ") || trimmed.startsWith("* ")) {
         if (!ul) ul = document.createElement("ul");
         const li = document.createElement("li");
         appendFormattedInline(li, trimmed.slice(2));
@@ -477,6 +521,7 @@
         container.appendChild(p);
       }
     }
+    flushCode();
     flushList();
   }
 
@@ -602,31 +647,6 @@
     }
     state.prevCompletedCount = counts.completed || 0;
 
-    const dot = document.getElementById("top-status-dot");
-    if (dot) {
-      dot.className = "status-dot";
-      if (pres.state === "idle" || pres.state === "working" || pres.state === "completed") {
-        if (!ctrl.stopped_by_founder && !ctrl.paused) dot.classList.add("ok");
-        else dot.classList.add("warn");
-      } else if (pres.state === "approval" || pres.state === "waiting") {
-        dot.classList.add("warn");
-      } else if (pres.state === "error") {
-        dot.classList.add("danger");
-      }
-    }
-
-    const rawLabel = String(pres.label || "Ready").toUpperCase();
-    const friendlyMap = {
-      IDLE: "Ready",
-      RUNNING: "Working",
-      PAUSED_QUOTA: "Quota Guard",
-      STOPPED: "Background off",
-      AWAITING_APPROVAL: "Needs decision",
-      AWAITING_FOUNDER_DECISION: "Needs decision",
-    };
-    const topLbl = document.getElementById("top-status-label");
-    if (topLbl) topLbl.textContent = friendlyMap[rawLabel] || "Ready";
-
     const bAct = document.getElementById("badge-activity");
     const actionablePend =
       (counts.actionable_pending_proposals ?? counts.pending_proposals ?? 0) + (counts.pending_subtask_gates || 0);
@@ -658,6 +678,7 @@
       const econ = ov.economy || {};
       const cons = econ.rolling_5h_consumption || {};
       const usedTok = cons.tokens ?? 0;
+      const rawLabel = String((ov.presence || {}).label || "Ready").toUpperCase();
       const quotaResting = (counts.quota_recovery_active || 0) > 0 || rawLabel === "PAUSED_QUOTA";
       const aiTag = quotaResting ? "AI Resting" : "AI Ready";
       let stateTag = "Idle";
@@ -686,6 +707,22 @@
     if (!wrap) return;
     clearNode(wrap);
 
+    const searchIn = document.createElement("input");
+    searchIn.type = "search";
+    searchIn.className = "sidebar-search-input";
+    searchIn.placeholder = "Filter chats...";
+    searchIn.value = state.threadSearch || "";
+    searchIn.addEventListener("input", () => {
+      state.threadSearch = searchIn.value;
+      renderSidebarThreads();
+      const elAgain = document.querySelector(".sidebar-search-input");
+      if (elAgain) {
+        elAgain.focus();
+        elAgain.setSelectionRange(elAgain.value.length, elAgain.value.length);
+      }
+    });
+    wrap.appendChild(searchIn);
+
     const projs = state.projects || [];
     if (projs.length) {
       const pBar = el("div", "project-pills");
@@ -699,11 +736,41 @@
       for (const p of projs) {
         const pb = el("button", `project-pill${state.activeProjectId === p.project_id ? " active" : ""}`, p.name);
         pb.type = "button";
+        pb.title = "Filter project (click) or manage";
         pb.addEventListener("click", () => {
           state.activeProjectId = state.activeProjectId === p.project_id ? null : p.project_id;
           renderSidebarThreads();
         });
         pBar.appendChild(pb);
+        if (state.activeProjectId === p.project_id) {
+          const renP = el("button", "btn btn-subtle btn-xs", "✎");
+          renP.type = "button";
+          renP.title = `Rename "${p.name}"`;
+          renP.addEventListener("click", async () => {
+            const r = await openConfirmModal({ title: "Rename Project", message: `New name for "${p.name}":`, requireNotes: true, submitLabel: "Rename" });
+            if (!r || !r.notes) return;
+            try {
+              await apiFetch(`/api/chat/projects/${encodeURIComponent(p.project_id)}`, { method: "PATCH", body: JSON.stringify({ name: r.notes }) });
+              await loadChat();
+              showToast("Project renamed.");
+            } catch (err) { showToast(err.message, true); }
+          });
+          const delP = el("button", "btn btn-danger btn-xs", "×");
+          delP.type = "button";
+          delP.title = `Delete project "${p.name}"`;
+          delP.addEventListener("click", async () => {
+            const r = await openConfirmModal({ title: "Delete Project", message: `Remove folder "${p.name}" (chats remain)?`, submitLabel: "Delete", danger: true });
+            if (!r || !r.confirmed) return;
+            try {
+              await apiFetch(`/api/chat/projects/${encodeURIComponent(p.project_id)}`, { method: "DELETE" });
+              state.activeProjectId = null;
+              await loadChat();
+              showToast("Project removed.");
+            } catch (err) { showToast(err.message, true); }
+          });
+          pBar.appendChild(renP);
+          pBar.appendChild(delP);
+        }
       }
       wrap.appendChild(pBar);
     }
@@ -712,8 +779,12 @@
     if (state.activeProjectId) {
       personalThreads = personalThreads.filter((t) => t.project_id === state.activeProjectId);
     }
+    const tq = String(state.threadSearch || "").trim().toLowerCase();
+    if (tq) {
+      personalThreads = personalThreads.filter((t) => String(t.title || "").toLowerCase().includes(tq));
+    }
     if (!personalThreads.length) {
-      wrap.appendChild(el("div", "subtle-id", state.activeProjectId ? "No chats in this project" : "No saved chats yet"));
+      wrap.appendChild(el("div", "subtle-id", state.activeProjectId || tq ? "No matching chats" : "No saved chats yet"));
       return;
     }
 
@@ -730,6 +801,21 @@
           await switchView("chat");
         });
         row.appendChild(btn);
+
+        const renBtn = el("button", "thread-action-btn", "✎");
+        renBtn.type = "button";
+        renBtn.title = "Rename or move chat";
+        renBtn.addEventListener("click", async (ev) => {
+          ev.stopPropagation();
+          const r = await openConfirmModal({ title: "Rename Chat", message: `Rename "${t.title || "Conversation"}":`, requireNotes: true, submitLabel: "Save" });
+          if (!r || !r.notes) return;
+          try {
+            await apiFetch(`/api/chat/threads/${encodeURIComponent(t.thread_id)}`, { method: "PATCH", body: JSON.stringify({ title: r.notes }) });
+            await loadChat();
+            showToast("Chat renamed.");
+          } catch (err) { showToast(err.message, true); }
+        });
+        row.appendChild(renBtn);
 
         const pinBtn = el("button", `thread-pin-btn${t.pinned ? " pinned" : ""}`, t.pinned ? "★" : "☆");
         pinBtn.type = "button";
@@ -781,9 +867,21 @@
     };
 
     const pinned = personalThreads.filter((t) => t.pinned);
-    const others = personalThreads.filter((t) => !t.pinned).slice(0, 14);
+    const unpinned = personalThreads.filter((t) => !t.pinned);
+    const limit = state.showAllThreads ? unpinned.length : 14;
+    const others = unpinned.slice(0, limit);
     renderGroup(pinned.length ? "Pinned" : "", pinned);
     renderGroup(pinned.length ? "Recent" : "", others);
+    if (unpinned.length > 14) {
+      const moreBtn = el("button", "btn btn-subtle btn-xs", state.showAllThreads ? "Show fewer chats" : `Show all (${unpinned.length})`);
+      moreBtn.type = "button";
+      moreBtn.style.marginTop = "6px";
+      moreBtn.addEventListener("click", () => {
+        state.showAllThreads = !state.showAllThreads;
+        renderSidebarThreads();
+      });
+      wrap.appendChild(moreBtn);
+    }
   }
 
   /* CLEAN CONVERSATION STREAM (HIDE TIMING & INTERMEDIATE DETAILS BY DEFAULT) */
@@ -800,6 +898,20 @@
         rightMeta.appendChild(el("span", "subtle-id turn-detail-only", m.mode.replace(/^deterministic_/, "")));
       }
       if (m.role !== "founder" && m.content) {
+        const copyBtn = el("button", "btn btn-subtle btn-xs copy-msg-btn", "Copy");
+        copyBtn.type = "button";
+        copyBtn.title = "Copy reply";
+        copyBtn.addEventListener("click", async () => {
+          try {
+            await navigator.clipboard.writeText(m.content);
+            copyBtn.textContent = "Copied";
+            setTimeout(() => { copyBtn.textContent = "Copy"; }, 1400);
+          } catch {
+            showToast("Clipboard unavailable.", true);
+          }
+        });
+        rightMeta.appendChild(copyBtn);
+
         const spkBtn = el("button", "btn btn-subtle btn-xs voice-btn turn-hover-speak", "Speak");
         spkBtn.type = "button";
         spkBtn.title = "Listen to MILO (screened via local voice security)";
@@ -828,6 +940,40 @@
           pCard.appendChild(el("pre", "preview-excerpt", dp.preview_text));
         }
         turn.appendChild(pCard);
+      }
+
+      const inlineDraftId = m.metadata && (m.metadata.draft_id || (m.metadata.reply_draft && m.metadata.reply_draft.draft_id));
+      if (inlineDraftId) {
+        const dBox = el("div", "confirm-action-card");
+        dBox.appendChild(el("strong", "", `Outreach Draft Ready (${inlineDraftId})`));
+        const sendDraftBtn = el("button", "btn btn-accent btn-sm", "Approve & Send Draft");
+        sendDraftBtn.type = "button";
+        sendDraftBtn.addEventListener("click", async () => {
+          const cf = await openConfirmModal({ title: "Approve & Send Email", message: `Send email draft ${inlineDraftId} now?`, submitLabel: "Approve & Send" });
+          if (!cf || !cf.confirmed) return;
+          try {
+            const out = await apiFetch(`/api/outreach/drafts/${encodeURIComponent(inlineDraftId)}/approve-send`, { method: "POST", body: JSON.stringify({ confirm: true }) });
+            showToast(out.sent ? "Email sent cleanly." : `Draft approved (${out.status}).`);
+          } catch (err) { showToast(err.message, true); }
+        });
+        dBox.appendChild(sendDraftBtn);
+        turn.appendChild(dBox);
+      }
+
+      if (m.metadata && m.metadata.feature_id) {
+        const fid = m.metadata.feature_id;
+        const fBox = el("div", "confirm-action-card");
+        fBox.appendChild(el("strong", "", `Feature Staged (${fid})`));
+        const appF = el("button", "btn btn-accent btn-sm", "Approve Feature Build");
+        appF.type = "button";
+        appF.addEventListener("click", async () => {
+          try {
+            await apiFetch(`/api/features/${encodeURIComponent(fid)}/approve`, { method: "POST", body: JSON.stringify({ confirm: true }) });
+            showToast(`Feature ${fid} approved.`);
+          } catch (err) { showToast(err.message, true); }
+        });
+        fBox.appendChild(appF);
+        turn.appendChild(fBox);
       }
 
       if (m.metadata && m.metadata.requires_confirmation && m.metadata.suggested_goal) {
@@ -919,6 +1065,10 @@
       const files = Array.from(fileInput.files || []).slice(0, 3);
       for (const f of files) {
         if (state.pendingAttachments.length >= 3) break;
+        if (f.size > 256 * 1024) {
+          showToast(`Skipped ${f.name}: larger than 256 KB limit.`, true);
+          continue;
+        }
         let excerpt = "";
         try {
           if (!f.type || f.type.startsWith("text/") || /\.(txt|md|py|js|ts|json|csv|yaml|yml|log|html|css)$/i.test(f.name)) {
@@ -983,14 +1133,24 @@
     micBtn.addEventListener("click", () => startMicInput(ta));
     sendRow.appendChild(micBtn);
 
-    sendBtn.type = "submit";
-    sendBtn.className = "composer-send-circle";
-    sendBtn.disabled = state.aiRequestInFlight;
-    sendBtn.title = "Send";
-    sendBtn.setAttribute("aria-label", "Send");
-    sendBtn.innerHTML = state.aiRequestInFlight
-      ? "<svg viewBox='0 0 20 20' width='16' height='16' fill='none'><circle cx='10' cy='10' r='5' stroke='currentColor' stroke-width='1.8' stroke-dasharray='18 10'/></svg>"
-      : "<svg viewBox='0 0 20 20' width='16' height='16' fill='none'><path d='M10 15V5M10 5l-4.2 4.2M10 5l4.2 4.2' stroke='currentColor' stroke-width='1.9' stroke-linecap='round' stroke-linejoin='round'/></svg>";
+    if (state.aiRequestInFlight) {
+      sendBtn.type = "button";
+      sendBtn.className = "composer-send-circle is-ready";
+      sendBtn.disabled = false;
+      sendBtn.title = "Cancel request";
+      sendBtn.setAttribute("aria-label", "Cancel request");
+      sendBtn.innerHTML = "<svg viewBox='0 0 20 20' width='14' height='14' fill='currentColor'><rect x='5' y='5' width='10' height='10' rx='2'/></svg>";
+      sendBtn.addEventListener("click", () => {
+        if (state.chatAbortController) state.chatAbortController.abort();
+      });
+    } else {
+      sendBtn.type = "submit";
+      sendBtn.className = "composer-send-circle";
+      sendBtn.disabled = false;
+      sendBtn.title = "Send";
+      sendBtn.setAttribute("aria-label", "Send");
+      sendBtn.innerHTML = "<svg viewBox='0 0 20 20' width='16' height='16' fill='none'><path d='M10 15V5M10 5l-4.2 4.2M10 5l4.2 4.2' stroke='currentColor' stroke-width='1.9' stroke-linecap='round' stroke-linejoin='round'/></svg>";
+    }
     sendRow.appendChild(sendBtn);
     mainRow.appendChild(sendRow);
     surface.appendChild(mainRow);
@@ -1010,6 +1170,7 @@
 
     surface.addEventListener("submit", async (e) => {
       e.preventDefault();
+      if (state.aiRequestInFlight) return;
       let val = ta.value.trim();
       if (!val && state.pendingAttachments.length) {
         val = `Please inspect attached file(s): ${state.pendingAttachments.map((a) => a.name).join(", ")}`;
@@ -1019,7 +1180,12 @@
         const blocks = state.pendingAttachments.map((a) =>
           a.excerpt ? `[Attached file: ${a.name}]\n${a.excerpt}` : `[Attached file: ${a.name} (${a.size} bytes)]`
         );
-        val = `${val}\n\n${blocks.join("\n\n")}`;
+        const combined = `${val}\n\n${blocks.join("\n\n")}`;
+        if (combined.length > 15500) {
+          showToast("Combined message + attachments exceeds 15,500 chars; trim text or remove a file.", true);
+          return;
+        }
+        val = combined;
       }
       ta.value = "";
       ta.style.height = "auto";
@@ -1041,6 +1207,38 @@
     if (state.activeView === "chat") {
       document.getElementById("header-crumb").textContent =
         (activeThread && activeThread.title) || "New conversation";
+    }
+
+    if (activeThread && (state.projects || []).length) {
+      const pRow = el("div", "row-between");
+      pRow.style.marginBottom = "8px";
+      const pSel = document.createElement("select");
+      pSel.className = "select";
+      pSel.title = "Assign chat to project";
+      const optNone = document.createElement("option");
+      optNone.value = "";
+      optNone.textContent = "Project: None";
+      pSel.appendChild(optNone);
+      for (const p of state.projects) {
+        const opt = document.createElement("option");
+        opt.value = p.project_id;
+        opt.textContent = `Project: ${p.name}`;
+        if (activeThread.project_id === p.project_id) opt.selected = true;
+        pSel.appendChild(opt);
+      }
+      pSel.addEventListener("change", async () => {
+        try {
+          await apiFetch(`/api/chat/threads/${encodeURIComponent(activeThread.thread_id)}/project`, {
+            method: "POST",
+            body: JSON.stringify({ project_id: pSel.value || null }),
+          });
+          await loadChat();
+          showToast("Chat project updated.");
+        } catch (err) { showToast(err.message, true); }
+      });
+      pRow.appendChild(el("span", "subtle-id", ""));
+      pRow.appendChild(pSel);
+      pane.appendChild(pRow);
     }
 
     const msgs = state.chatMessages || [];
@@ -1079,9 +1277,17 @@
 
     const stage = document.getElementById("stage-scroll");
     if (stage) {
-      requestAnimationFrame(() => {
-        stage.scrollTop = stage.scrollHeight;
-      });
+      const nearBottom = stage.scrollHeight - stage.scrollTop - stage.clientHeight < 140;
+      if (state.forceScrollBottom || nearBottom) {
+        state.forceScrollBottom = false;
+        requestAnimationFrame(() => {
+          if (window.innerWidth <= 820) {
+            dock.scrollIntoView({ behavior: "smooth", block: "end" });
+          } else {
+            stage.scrollTop = stage.scrollHeight;
+          }
+        });
+      }
     }
   }
 
@@ -1110,7 +1316,7 @@
       }
       const created = await apiFetch("/api/chat/threads", {
         method: "POST",
-        body: JSON.stringify({ title: "New conversation", lane: "personal" }),
+        body: JSON.stringify({ title: "New conversation", lane: "personal", project_id: state.activeProjectId || null }),
       });
       state.activeThreadId = created.active_thread_id || created.thread?.thread_id;
       state.chatMessages = [];
@@ -1125,6 +1331,7 @@
   }
 
   async function sendChatMessage(text, confirmGoalSubmit) {
+    if (state.aiRequestInFlight) return;
     await stopSpeaking(true);
     const aiRequested = Boolean(state.allowAi);
     const lowText = String(text || "").toLowerCase();
@@ -1136,11 +1343,14 @@
     document.body.classList.remove("milo-state-thinking", "milo-state-generating", "milo-state-working");
     document.body.classList.add(`milo-state-${state.processingKind}`);
     state.aiRequestInFlight = true;
+    state.forceScrollBottom = true;
+    state.chatAbortController = new AbortController();
     syncLivePresenceMarks();
     if (state.activeView === "chat") renderChat();
     try {
       const res = await apiFetch("/api/chat", {
         method: "POST",
+        signal: state.chatAbortController.signal,
         body: JSON.stringify({
           text,
           confirm_goal_submit: confirmGoalSubmit,
@@ -1153,6 +1363,7 @@
       if (res.assistant_message && res.assistant_message.metadata && res.assistant_message.metadata.ui_theme) {
         applyOnePieceTheme(res.assistant_message.metadata.ui_theme);
       }
+      state.forceScrollBottom = true;
       await loadChat();
       if (confirmGoalSubmit) {
         triggerCompletionPulse();
@@ -1167,8 +1378,14 @@
         }
       }
     } catch (err) {
-      showToast(err.message, true);
+      if (err && err.name === "AbortError") {
+        showToast("Request cancelled.");
+      } else {
+        if (!state.composerDraft) state.composerDraft = text;
+        showToast(err.message, true);
+      }
     } finally {
+      state.chatAbortController = null;
       state.aiRequestInFlight = false;
       state.processingKind = "idle";
       document.body.classList.remove("milo-state-thinking", "milo-state-generating", "milo-state-working");
@@ -1269,7 +1486,40 @@
             showToast(err.message, true);
           }
         });
-        top.appendChild(doneBtn);
+        const editBtn = el("button", "btn btn-subtle btn-xs", "Edit");
+        editBtn.type = "button";
+        editBtn.addEventListener("click", async () => {
+          const r = await openConfirmModal({ title: "Edit Task", message: `New title for "${t.title}":`, requireNotes: true, submitLabel: "Save" });
+          if (!r || !r.notes) return;
+          try {
+            const res = await apiFetch(`/api/companion/tasks/${encodeURIComponent(t.id)}`, {
+              method: "PATCH",
+              body: JSON.stringify({ title: r.notes }),
+            });
+            state.dayData = res.day;
+            showToast("Task updated.");
+            renderDay();
+          } catch (err) { showToast(err.message, true); }
+        });
+        const delBtn = el("button", "btn btn-danger btn-xs", "×");
+        delBtn.type = "button";
+        delBtn.title = "Delete task";
+        delBtn.addEventListener("click", async () => {
+          const r = await openConfirmModal({ title: "Delete Task", message: `Delete "${t.title}"?`, submitLabel: "Delete", danger: true });
+          if (!r || !r.confirmed) return;
+          try {
+            const res = await apiFetch(`/api/companion/tasks/${encodeURIComponent(t.id)}`, { method: "DELETE" });
+            state.dayData = res.day;
+            showToast("Task deleted.");
+            renderDay();
+            updateHeaderAndBadges(state.overview);
+          } catch (err) { showToast(err.message, true); }
+        });
+        const actGroup = el("div", "row-gap");
+        actGroup.appendChild(editBtn);
+        actGroup.appendChild(doneBtn);
+        actGroup.appendChild(delBtn);
+        top.appendChild(actGroup);
         row.appendChild(top);
         tasksCard.appendChild(row);
       }
@@ -1284,8 +1534,39 @@
     } else {
       for (const r of rems) {
         const row = el("div", "row-item");
-        row.appendChild(el("strong", "", r.title));
-        row.appendChild(el("div", "subtle-id", `Due ${r.due_label}`));
+        const rTop = el("div", "row-between nowrap");
+        const rInfo = el("div", "stack-gap");
+        rInfo.appendChild(el("strong", "", r.title));
+        rInfo.appendChild(el("div", "subtle-id", `Due ${r.due_label}`));
+        rTop.appendChild(rInfo);
+        const rActs = el("div", "row-gap");
+        const rDone = el("button", "btn btn-subtle btn-xs", "Done");
+        rDone.type = "button";
+        rDone.addEventListener("click", async () => {
+          try {
+            const out = await apiFetch(`/api/companion/reminders/${encodeURIComponent(r.id)}/complete`, { method: "POST" });
+            state.dayData = out.day;
+            showToast("Reminder completed.");
+            renderDay();
+            updateHeaderAndBadges(state.overview);
+          } catch (err) { showToast(err.message, true); }
+        });
+        const rDel = el("button", "btn btn-danger btn-xs", "×");
+        rDel.type = "button";
+        rDel.title = "Delete reminder";
+        rDel.addEventListener("click", async () => {
+          try {
+            const out = await apiFetch(`/api/companion/reminders/${encodeURIComponent(r.id)}`, { method: "DELETE" });
+            state.dayData = out.day;
+            showToast("Reminder removed.");
+            renderDay();
+            updateHeaderAndBadges(state.overview);
+          } catch (err) { showToast(err.message, true); }
+        });
+        rActs.appendChild(rDone);
+        rActs.appendChild(rDel);
+        rTop.appendChild(rActs);
+        row.appendChild(rTop);
         remCard.appendChild(row);
       }
     }
@@ -1335,13 +1616,25 @@
 
     const head = el("div", "surface-head");
     head.appendChild(el("h1", "section-heading", "Business"));
+    const headBtns = el("div", "row-gap");
+    const genBriefBtn = el("button", "btn btn-subtle btn-sm", "New Briefing");
+    genBriefBtn.type = "button";
+    genBriefBtn.addEventListener("click", async () => {
+      try {
+        await apiFetch("/api/briefings/generate", { method: "POST" });
+        await loadBusiness();
+        showToast("Fresh business briefing generated.");
+      } catch (err) { showToast(err.message, true); }
+    });
     const askBtn = el("button", "btn btn-subtle btn-sm", "Discuss in Chat");
     askBtn.type = "button";
     askBtn.addEventListener("click", async () => {
       await switchView("chat");
       sendChatMessage("Show my business snapshot", false);
     });
-    head.appendChild(askBtn);
+    headBtns.appendChild(genBriefBtn);
+    headBtns.appendChild(askBtn);
+    head.appendChild(headBtns);
     pane.appendChild(head);
 
     const snapSurf = el("div", "surface");
@@ -1351,20 +1644,156 @@
     snapSurf.appendChild(nar);
     pane.appendChild(snapSurf);
 
+    // Client Outreach & Leads Workspace
+    const outCard = el("div", "surface stack-gap");
+    const outHead = el("div", "surface-head");
+    const outData = state.outreachData || biz.outreach || {};
+    outHead.appendChild(el("h2", "surface-title", "Client Outreach & Leads"));
+    outHead.appendChild(
+      el("span", "pill", `${outData.leads_count || 0} leads · ${outData.pending_drafts_count || 0} drafts · ${outData.shortlisted_count || 0} warm`)
+    );
+    outCard.appendChild(outHead);
+
+    const discForm = el("form", "quick-add-row");
+    const nicheIn = document.createElement("input");
+    nicheIn.className = "input";
+    nicheIn.placeholder = "Niche (e.g. dental clinic, ecommerce)";
+    nicheIn.required = true;
+    const regIn = document.createElement("input");
+    regIn.className = "input";
+    regIn.placeholder = "Region (e.g. Jaipur, global)";
+    const discBtn = el("button", "btn btn-accent btn-sm", "Find Clients");
+    discBtn.type = "submit";
+    const pollInboxBtn = el("button", "btn btn-subtle btn-sm", "Poll Inbox");
+    pollInboxBtn.type = "button";
+    pollInboxBtn.addEventListener("click", async () => {
+      try {
+        const res = await apiFetch("/api/outreach/poll-inbox", { method: "POST" });
+        await loadBusiness();
+        showToast(res.status === "AWAITING_IMAP_CONFIG" ? "Set MILO_IMAP_HOST/USER/PASS to poll live email." : `Polled ${res.unseen_count || 0} emails.`);
+      } catch (err) { showToast(err.message, true); }
+    });
+    discForm.appendChild(nicheIn);
+    discForm.appendChild(regIn);
+    discForm.appendChild(discBtn);
+    discForm.appendChild(pollInboxBtn);
+    discForm.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      discBtn.disabled = true;
+      discBtn.textContent = "Searching...";
+      try {
+        const out = await apiFetch("/api/outreach/discover", {
+          method: "POST",
+          body: JSON.stringify({ niche: nicheIn.value.trim(), region: regIn.value.trim() || "local", scope: "local", limit: 5 }),
+        });
+        nicheIn.value = "";
+        await loadBusiness();
+        showToast(`Found ${out.discovered_count || 0} prospects (${out.emails_found_count || 0} emails).`);
+      } catch (err) {
+        showToast(err.message, true);
+      } finally {
+        discBtn.disabled = false;
+        discBtn.textContent = "Find Clients";
+      }
+    });
+    outCard.appendChild(discForm);
+
+    const drafts = (outData.pending_drafts || []).slice(0, 6);
+    for (const dr of drafts) {
+      const drRow = el("div", "row-item");
+      const drTop = el("div", "row-between");
+      const drLeft = el("div", "stack-gap");
+      drLeft.appendChild(el("strong", "", `${dr.subject || dr.draft_id}`));
+      drLeft.appendChild(el("div", "subtle-id", `To: ${dr.to_email} · ${dr.status}`));
+      drTop.appendChild(drLeft);
+      const approveSendBtn = el("button", "btn btn-accent btn-xs", "Approve & Send");
+      approveSendBtn.type = "button";
+      approveSendBtn.addEventListener("click", async () => {
+        const cf = await openConfirmModal({ title: "Approve & Send Email", message: `Send to ${dr.to_email}: "${dr.subject}"?`, submitLabel: "Approve & Send" });
+        if (!cf || !cf.confirmed) return;
+        try {
+          const res = await apiFetch(`/api/outreach/drafts/${encodeURIComponent(dr.draft_id)}/approve-send`, { method: "POST", body: JSON.stringify({ confirm: true }) });
+          await loadBusiness();
+          showToast(res.sent ? "Email sent!" : `Saved: ${res.status}`);
+        } catch (err) { showToast(err.message, true); }
+      });
+      drTop.appendChild(approveSendBtn);
+      drRow.appendChild(drTop);
+      outCard.appendChild(drRow);
+    }
+    pane.appendChild(outCard);
+
+    // Feature Requests Queue
+    const featList = (biz.features && biz.features.features) || [];
+    if (featList.length) {
+      const fCard = el("div", "surface stack-gap");
+      fCard.appendChild(el("h2", "surface-title", `Feature Proposals (${featList.filter((f) => !f.founder_approved).length} pending)`));
+      for (const ft of featList.slice(-5).reverse()) {
+        const fRow = el("div", "row-item");
+        const fTop = el("div", "row-between");
+        const fInfo = el("div", "stack-gap");
+        fInfo.appendChild(el("strong", "", ft.title || ft.feature_id));
+        fInfo.appendChild(el("div", "subtle-id", `${ft.status} · requested by ${ft.requested_by || "founder"}`));
+        fTop.appendChild(fInfo);
+        if (!ft.founder_approved) {
+          const apF = el("button", "btn btn-accent btn-xs", "Approve");
+          apF.type = "button";
+          apF.addEventListener("click", async () => {
+            try {
+              await apiFetch(`/api/features/${encodeURIComponent(ft.feature_id)}/approve`, { method: "POST", body: JSON.stringify({ confirm: true }) });
+              await loadBusiness();
+              showToast(`Approved feature ${ft.feature_id}.`);
+            } catch (err) { showToast(err.message, true); }
+          });
+          fTop.appendChild(apF);
+        }
+        fRow.appendChild(fTop);
+        fCard.appendChild(fRow);
+      }
+      pane.appendChild(fCard);
+    }
+
     const sites = biz.sites || [];
     if (sites.length) {
-      const ls = sites[0];
+      const idx = Math.min(state.selectedSiteIndex || 0, sites.length - 1);
+      const ls = sites[idx];
       const previewSurf = el("div", "surface stack-gap");
       const sh = el("div", "surface-head");
       sh.appendChild(el("h2", "surface-title", `Deliverable Preview · ${ls.brand_name}`));
+      const sBtns = el("div", "row-gap");
+      const prevSrvBtn = el("button", "btn btn-subtle btn-sm", "Start Preview Server");
+      prevSrvBtn.type = "button";
+      prevSrvBtn.addEventListener("click", async () => {
+        try {
+          const res = await apiFetch(`/api/sites/${encodeURIComponent(ls.site_id)}/preview`, { method: "POST" });
+          await loadBusiness();
+          showToast(`Preview active at ${res.preview_url}`);
+        } catch (err) { showToast(err.message, true); }
+      });
+      sBtns.appendChild(prevSrvBtn);
       if (ls.preview_url) {
         const a = el("a", "btn btn-accent btn-sm", "Open Local Preview");
         a.href = ls.preview_url;
         a.target = "_blank";
         a.rel = "noopener noreferrer";
-        sh.appendChild(a);
+        sBtns.appendChild(a);
       }
+      sh.appendChild(sBtns);
       previewSurf.appendChild(sh);
+
+      if (sites.length > 1) {
+        const siteTabs = el("div", "row-gap");
+        sites.forEach((sObj, sIdx) => {
+          const sb = el("button", `btn btn-xs ${sIdx === idx ? "btn-accent" : "btn-subtle"}`, sObj.brand_name || sObj.site_id);
+          sb.type = "button";
+          sb.addEventListener("click", () => {
+            state.selectedSiteIndex = sIdx;
+            renderBusiness();
+          });
+          siteTabs.appendChild(sb);
+        });
+        previewSurf.appendChild(siteTabs);
+      }
 
       const viewports = [
         { id: "desktop", label: "Desktop" },
@@ -1478,12 +1907,16 @@
         top.appendChild(el("span", tagClassForState(g.state), formatFriendlyState(g.state)));
         card.appendChild(top);
         const btns = el("div", "row-gap");
+        const inspB = el("button", "btn btn-subtle btn-sm", "Inspect");
+        inspB.type = "button";
+        inspB.addEventListener("click", () => openSubtaskDrawer(g));
         const appB = el("button", "btn btn-accent btn-sm", "Approve");
         appB.type = "button";
         appB.addEventListener("click", () => handleSubtaskDecision(g, "approve"));
         const rejB = el("button", "btn btn-danger btn-sm", "Reject");
         rejB.type = "button";
         rejB.addEventListener("click", () => handleSubtaskDecision(g, "reject"));
+        btns.appendChild(inspB);
         btns.appendChild(appB);
         btns.appendChild(rejB);
         card.appendChild(btns);
@@ -1509,7 +1942,7 @@
           method: "POST",
           body: JSON.stringify({ ids, read: true }),
         });
-        await Promise.all([loadActivity(), loadOverview()]);
+        await Promise.all([loadActivity(), loadOverview(true)]);
       });
       fh.appendChild(markAll);
       feed.appendChild(fh);
@@ -1522,7 +1955,24 @@
           const item = el("div", "row-item");
           const top = el("div", "row-between nowrap");
           top.appendChild(el("strong", "", a.title));
-          top.appendChild(el("span", "subtle-id", formatTime(a.created_at)));
+          const metaRight = el("div", "row-gap");
+          metaRight.appendChild(el("span", "subtle-id", formatTime(a.created_at)));
+          if (a.resolution_state !== "RESOLVED" && a.id) {
+            const resBtn = el("button", "btn btn-subtle btn-xs", "Resolve");
+            resBtn.type = "button";
+            resBtn.addEventListener("click", async () => {
+              try {
+                await apiFetch(`/api/notifications/${encodeURIComponent(a.id)}/resolve`, {
+                  method: "POST",
+                  body: JSON.stringify({ state: "RESOLVED", note: "Resolved via Activity view" }),
+                });
+                await Promise.all([loadActivity(), loadOverview(true)]);
+                showToast("Notification resolved.");
+              } catch (err) { showToast(err.message, true); }
+            });
+            metaRight.appendChild(resBtn);
+          }
+          top.appendChild(metaRight);
           item.appendChild(top);
           if (a.body) item.appendChild(el("p", "muted-copy", a.body));
           feed.appendChild(item);
@@ -1535,6 +1985,38 @@
   /* SLIDE-OVER APPROVAL REVIEW DRAWER */
   function closeDrawer() {
     document.getElementById("drawer-backdrop").classList.add("hidden");
+  }
+
+  function openSubtaskDrawer(gate) {
+    const backdrop = document.getElementById("drawer-backdrop");
+    const eyebrow = document.getElementById("drawer-eyebrow");
+    const titleEl = document.getElementById("drawer-title");
+    const body = document.getElementById("drawer-body");
+    const footer = document.getElementById("drawer-footer");
+    clearNode(body);
+    clearNode(footer);
+
+    eyebrow.textContent = `Subtask Gate · ${formatFriendlyState(gate.state)}`;
+    titleEl.textContent = gate.title || gate.subtask_id;
+    body.appendChild(el("div", "subtle-id", `Milestone: ${gate.milestone_id} · Subtask: ${gate.subtask_id}`));
+    if (gate.description) body.appendChild(el("p", "muted-copy", gate.description));
+    if (gate.evidence) body.appendChild(el("pre", "preview-excerpt", typeof gate.evidence === "string" ? gate.evidence : JSON.stringify(gate.evidence, null, 2)));
+
+    const appBtn = el("button", "btn btn-accent", "Approve Gate");
+    appBtn.type = "button";
+    appBtn.addEventListener("click", async () => {
+      await handleSubtaskDecision(gate, "approve");
+      closeDrawer();
+    });
+    const rejBtn = el("button", "btn btn-danger", "Reject Gate");
+    rejBtn.type = "button";
+    rejBtn.addEventListener("click", async () => {
+      await handleSubtaskDecision(gate, "reject");
+      closeDrawer();
+    });
+    footer.appendChild(rejBtn);
+    footer.appendChild(appBtn);
+    backdrop.classList.remove("hidden");
   }
 
   function openProposalDrawer(proposal) {
@@ -1738,12 +2220,15 @@
     appCard.appendChild(
       makeToggle("Liquid cursor & animations", !document.body.classList.contains("op-calm-mode"), (val) => {
         document.body.classList.toggle("op-calm-mode", !val);
+        try { localStorage.setItem("milo_calm_mode", val ? "0" : "1"); } catch {}
+        if (val && typeof window.__miloStartEmbers === "function") window.__miloStartEmbers();
         renderSystem();
       })
     );
     appCard.appendChild(
       makeToggle("Show message details & timings", document.body.classList.contains("show-turn-details"), (val) => {
         document.body.classList.toggle("show-turn-details", val);
+        try { localStorage.setItem("milo_show_details", val ? "1" : "0"); } catch {}
         renderSystem();
       })
     );
@@ -1755,11 +2240,13 @@
     vCard.appendChild(
       makeToggle("AI reasoning (automatically handles reminders & local tools)", Boolean(state.allowAi), (val) => {
         state.allowAi = val;
+        try { localStorage.setItem("milo_allow_ai", val ? "1" : "0"); } catch {}
       })
     );
     vCard.appendChild(
       makeToggle("Auto-speak replies", Boolean(state.autoSpeak), (val) => {
         state.autoSpeak = val;
+        try { localStorage.setItem("milo_auto_speak", val ? "1" : "0"); } catch {}
         if (!val) stopSpeaking(true);
       })
     );
@@ -1793,8 +2280,46 @@
     vCard.appendChild(beepRow);
     pane.appendChild(vCard);
 
-    // 3. Collapsed Developer & Engineering Controls Accordion (Hidden until clicked)
+    // Memory & Knowledge Search Card
+    const memSearchCard = el("div", "surface stack-gap");
+    memSearchCard.appendChild(el("h2", "surface-title", "Search Remembered Knowledge"));
+    const msForm = el("form", "quick-add-row");
+    const msIn = document.createElement("input");
+    msIn.className = "input";
+    msIn.placeholder = "Search what MILO remembers (e.g. client, trading, preferences)...";
+    const msBtn = el("button", "btn btn-accent btn-sm", "Search");
+    msBtn.type = "submit";
+    msForm.appendChild(msIn);
+    msForm.appendChild(msBtn);
+    const msOut = el("div", "stack-gap");
+    msForm.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      if (!msIn.value.trim()) return;
+      clearNode(msOut);
+      try {
+        const res = await apiFetch(`/api/memory/search?q=${encodeURIComponent(msIn.value.trim())}`);
+        const mems = res.memories || [];
+        if (!mems.length) {
+          msOut.appendChild(el("div", "subtle-id", "No matching saved memories found."));
+        } else {
+          for (const item of mems) {
+            const r = el("div", "row-item");
+            r.appendChild(el("div", "", item.text || JSON.stringify(item)));
+            msOut.appendChild(r);
+          }
+        }
+      } catch (err) { showToast(err.message, true); }
+    });
+    memSearchCard.appendChild(msForm);
+    memSearchCard.appendChild(msOut);
+    pane.appendChild(memSearchCard);
+
+    // 3. Collapsed Developer & Engineering Controls Accordion (Preserve open state across refreshes)
     const devAcc = el("details", "surface disclosure");
+    devAcc.open = Boolean(state.devDiagnosticsOpen);
+    devAcc.addEventListener("toggle", () => {
+      state.devDiagnosticsOpen = devAcc.open;
+    });
     devAcc.appendChild(el("summary", "", "Developer & Advanced Diagnostics (API keys, Supervisor, Logs)"));
     const devInner = el("div", "stack-gap");
     devInner.style.marginTop = "12px";
@@ -2011,8 +2536,8 @@
   }
 
   /* DATA LOADERS */
-  async function loadOverview() {
-    state.overview = await apiFetch("/api/overview");
+  async function loadOverview(compact = false) {
+    state.overview = await apiFetch(compact ? "/api/overview?compact=true" : "/api/overview");
     updateHeaderAndBadges(state.overview);
   }
 
@@ -2112,6 +2637,8 @@
       delA.type = "button";
       delA.title = "Remove agent";
       delA.addEventListener("click", async () => {
+        const cf = await openConfirmModal({ title: "Remove Agent", message: `Remove specialist agent "${a.name}"?`, submitLabel: "Remove", danger: true });
+        if (!cf || !cf.confirmed) return;
         try {
           await apiFetch(`/api/agents/${encodeURIComponent(a.name)}`, { method: "DELETE" });
           await loadAgents();
@@ -2124,9 +2651,18 @@
       top.appendChild(rightTop);
       card.appendChild(top);
 
-      // Activity / What it has done
+      const caps = a.capabilities || [];
+      if (caps.length) {
+        const cRow = el("div", "row-gap");
+        for (const c of caps.slice(0, 4)) cRow.appendChild(el("span", "tag", c));
+        card.appendChild(cRow);
+      }
+
+      // Activity / What it has done (expandable full history)
       const histWrap = el("div", "agent-history-list");
-      const hist = (a.history || []).slice(-4).reverse();
+      const allHist = (a.history || []).slice().reverse();
+      const showAllHist = Boolean(state.expandedAgents && state.expandedAgents[a.name]);
+      const hist = showAllHist ? allHist : allHist.slice(0, 4);
       if (!hist.length && !a.last_task_note) {
         histWrap.appendChild(el("div", "subtle-id", "No tasks run yet."));
       } else if (hist.length) {
@@ -2135,6 +2671,16 @@
           item.appendChild(el("strong", "", h.task || "Task"));
           if (h.result) item.appendChild(el("div", "muted-copy", h.result));
           histWrap.appendChild(item);
+        }
+        if (allHist.length > 4) {
+          const expBtn = el("button", "btn btn-subtle btn-xs", showAllHist ? "Show recent" : `Show all ${allHist.length} runs`);
+          expBtn.type = "button";
+          expBtn.addEventListener("click", () => {
+            state.expandedAgents = state.expandedAgents || {};
+            state.expandedAgents[a.name] = !showAllHist;
+            renderAgents();
+          });
+          histWrap.appendChild(expBtn);
         }
       } else {
         const item = el("div", "row-item");
@@ -2162,7 +2708,7 @@
         try {
           await apiFetch(`/api/agents/${encodeURIComponent(a.name)}/run`, {
             method: "POST",
-            body: JSON.stringify({ task: t }),
+            body: JSON.stringify({ task: t, allow_ai: Boolean(state.allowAi) }),
           });
           taskIn.value = "";
           await loadAgents();
@@ -2197,7 +2743,12 @@
   }
 
   async function loadBusiness() {
-    state.businessData = await apiFetch("/api/companion/business");
+    const [biz, out] = await Promise.all([
+      apiFetch("/api/companion/business"),
+      apiFetch("/api/outreach/status").catch(() => null),
+    ]);
+    state.businessData = biz;
+    if (out) state.outreachData = out;
     if (state.activeView === "business") renderBusiness();
   }
 
@@ -2240,8 +2791,7 @@
   }
 
   async function refreshActiveAndOverview() {
-    await loadOverview();
-    await refreshActiveView();
+    await Promise.all([loadOverview(), refreshActiveView()]);
   }
 
   async function switchView(view) {
@@ -2298,29 +2848,17 @@
       });
     }
     document.getElementById("btn-toggle-sidebar").addEventListener("click", toggleSidebar);
+    const mobPalBtn = document.getElementById("btn-mobile-palette");
+    if (mobPalBtn) mobPalBtn.addEventListener("click", openPalette);
     const savedTheme = (() => { try { return localStorage.getItem("milo_op_theme"); } catch { return null; } })();
     const savedRev = (() => { try { return localStorage.getItem("milo_op_reverse") === "1"; } catch { return false; } })();
-    let activeThemeKey = applyOnePieceTheme(savedTheme || "gear5_luffy", savedRev);
-    const themeBtn = document.getElementById("btn-theme-cycle");
-    if (themeBtn) {
-      themeBtn.addEventListener("click", () => {
-        const idx = OP_THEME_KEYS.indexOf(activeThemeKey);
-        activeThemeKey = applyOnePieceTheme(OP_THEME_KEYS[(idx + 1) % OP_THEME_KEYS.length]);
-      });
-    }
-    const revBtn = document.getElementById("btn-reveal-mode");
-    if (revBtn) {
-      revBtn.addEventListener("click", () => {
-        activeThemeKey = applyOnePieceTheme(activeThemeKey, !state.reverseReveal);
-      });
-    }
-    const modeBtn = document.getElementById("btn-backdrop-mode");
-    if (modeBtn) {
-      modeBtn.addEventListener("click", () => {
-        const calm = document.body.classList.toggle("op-calm-mode");
-        modeBtn.textContent = calm ? "FX: Calm" : "FX: Liquid";
-      });
-    }
+    try {
+      if (localStorage.getItem("milo_calm_mode") === "1") document.body.classList.add("op-calm-mode");
+      if (localStorage.getItem("milo_show_details") === "1") document.body.classList.add("show-turn-details");
+      if (localStorage.getItem("milo_allow_ai") === "0") state.allowAi = false;
+      if (localStorage.getItem("milo_auto_speak") === "1") state.autoSpeak = true;
+    } catch { /* ignore */ }
+    applyOnePieceTheme(savedTheme || "gear5_luffy", savedRev);
 
     // Character-Specific Cursor FX + Ambient Canvas (Zoro green flames / Gear 5 white clouds + lightning / Crimson embers)
     const cursorParticles = [];
@@ -2378,12 +2916,14 @@
     if (emberCanvas && emberCanvas.getContext) {
       const ctx = emberCanvas.getContext("2d");
       const resizeCanvas = () => {
-        emberCanvas.width = window.innerWidth;
-        emberCanvas.height = window.innerHeight;
+        const dpr = Math.min(window.devicePixelRatio || 1, 2);
+        emberCanvas.width = Math.floor(window.innerWidth * dpr);
+        emberCanvas.height = Math.floor(window.innerHeight * dpr);
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
       };
       resizeCanvas();
       window.addEventListener("resize", resizeCanvas, { passive: true });
-      const embers = Array.from({ length: 18 }, () => ({
+      const embers = Array.from({ length: 16 }, () => ({
         x: Math.random() * window.innerWidth,
         y: Math.random() * window.innerHeight,
         r: 1.1 + Math.random() * 2.0,
@@ -2392,12 +2932,17 @@
         alpha: 0.16 + Math.random() * 0.32,
       }));
       let lastFrame = 0;
+      let emberRaf = null;
       const drawEmbers = (ts) => {
-        requestAnimationFrame(drawEmbers);
-        if (document.hidden || document.body.classList.contains("op-calm-mode")) return;
-        if (ts - lastFrame < 24) return;
+        emberRaf = null;
+        if (document.hidden || document.body.classList.contains("op-calm-mode")) {
+          ctx.clearRect(0, 0, window.innerWidth, window.innerHeight);
+          return;
+        }
+        emberRaf = requestAnimationFrame(drawEmbers);
+        if (ts - lastFrame < 28) return;
         lastFrame = ts;
-        ctx.clearRect(0, 0, emberCanvas.width, emberCanvas.height);
+        ctx.clearRect(0, 0, window.innerWidth, window.innerHeight);
 
         const th = state.activeOpTheme || "gear5_luffy";
         const ambRgb = th.startsWith("zoro") ? "74, 222, 128" : th === "crimson_luffy" ? "248, 113, 113" : "248, 250, 252";
@@ -2405,8 +2950,8 @@
           e.y -= e.vy;
           e.x += e.vx + Math.sin(ts * 0.001 + e.y * 0.01) * 0.18;
           if (e.y < -8) {
-            e.y = emberCanvas.height + 8;
-            e.x = Math.random() * emberCanvas.width;
+            e.y = window.innerHeight + 8;
+            e.x = Math.random() * window.innerWidth;
           }
           ctx.beginPath();
           ctx.arc(e.x, e.y, e.r, 0, Math.PI * 2);
@@ -2430,7 +2975,15 @@
           ctx.fill();
         }
       };
-      requestAnimationFrame(drawEmbers);
+      window.__miloStartEmbers = () => {
+        if (!emberRaf && !document.hidden && !document.body.classList.contains("op-calm-mode")) {
+          emberRaf = requestAnimationFrame(drawEmbers);
+        }
+      };
+      document.addEventListener("visibilitychange", () => {
+        if (!document.hidden) window.__miloStartEmbers();
+      });
+      window.__miloStartEmbers();
     }
     const detailsBtn = document.getElementById("btn-details-toggle");
     if (detailsBtn) {
@@ -2579,6 +3132,7 @@
       }
       const tag = (document.activeElement?.tagName || "").toLowerCase();
       if (tag === "input" || tag === "textarea" || tag === "select") return;
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
       if (e.key === "[") toggleSidebar();
       if (e.key.toLowerCase() === "f") toggleFocusMode();
       if (e.key >= "1" && e.key <= "6") switchView(VIEW_ORDER[Number(e.key) - 1]);
@@ -2614,7 +3168,7 @@
 
     state.pollTimer = setInterval(() => {
       if (document.hidden || !state.csrfToken) return;
-      loadOverview().catch(() => {});
+      loadOverview(true).catch(() => {});
     }, 5000);
   }
 

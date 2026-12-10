@@ -332,15 +332,27 @@ class SiteBuilderOrchestrator:
         self._save_record(record)
         return record
 
+    def _safe_site_dir(self, site_id: str) -> Path:
+        import re as _re
+        sid = str(site_id or "").strip()
+        if not _re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{1,95}", sid) or ".." in sid or "/" in sid or "\\" in sid:
+            raise ValueError(f"Invalid site_id '{site_id}'.")
+        target = (self.builds_dir / sid).resolve()
+        target.relative_to(self.builds_dir.resolve())
+        return target
+
     def _save_record(self, record: SiteBuildRecord) -> None:
         """Persist durable delivery receipt for this site build."""
-        rec_path = self.builds_dir / record.site_id / "receipt.json"
+        rec_path = self._safe_site_dir(record.site_id) / "receipt.json"
         rec_path.parent.mkdir(parents=True, exist_ok=True)
         rec_path.write_text(json.dumps(record.to_dict(), indent=2), encoding="utf-8")
 
     def get_site(self, site_id: str) -> Optional[SiteBuildRecord]:
         """Load a site build record by site_id."""
-        rec_path = self.builds_dir / site_id / "receipt.json"
+        try:
+            rec_path = self._safe_site_dir(site_id) / "receipt.json"
+        except Exception:
+            return None
         if not rec_path.exists():
             return None
         try:

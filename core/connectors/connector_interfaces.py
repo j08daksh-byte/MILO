@@ -14,11 +14,14 @@ import json
 import logging
 import os
 import tempfile
+import threading
 import uuid
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
+
+from ..self_dev.gate import cross_process_file_lock
 
 logger = logging.getLogger("milo.connectors")
 
@@ -54,6 +57,8 @@ class ConnectorDraftStore:
     def __init__(self, workspace_root: Path):
         self.workspace_root = Path(workspace_root).resolve()
         self.drafts_file = self.workspace_root / "data" / "connectors" / "staged_drafts.jsonl"
+        self.lock_file = self.workspace_root / "data" / "connectors" / ".drafts.lock"
+        self._lock = threading.RLock()
         self.drafts_file.parent.mkdir(parents=True, exist_ok=True)
 
     def stage_draft(self, connector_name: str, action_type: str, payload: Dict[str, Any]) -> ConnectorDraft:
@@ -66,29 +71,31 @@ class ConnectorDraftStore:
             founder_approved=False,
         )
         line = json.dumps(draft.to_dict(), ensure_ascii=False) + "\n"
-        with open(self.drafts_file, "a", encoding="utf-8") as f:
-            f.write(line)
-            f.flush()
-            os.fsync(f.fileno())
+        with self._lock, cross_process_file_lock(self.lock_file):
+            with open(self.drafts_file, "a", encoding="utf-8") as f:
+                f.write(line)
+                f.flush()
+                os.fsync(f.fileno())
         logger.info(f"Staged {connector_name} draft '{draft.draft_id}' for founder approval.")
         return draft
 
     def list_drafts(self, status: Optional[str] = None) -> List[ConnectorDraft]:
-        if not self.drafts_file.exists():
-            return []
-        results = []
-        with open(self.drafts_file, "r", encoding="utf-8") as f:
-            for line in f:
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    d = ConnectorDraft.from_dict(json.loads(line))
-                    if status is None or d.status == status:
-                        results.append(d)
-                except Exception:
-                    pass
-        return results
+        with self._lock, cross_process_file_lock(self.lock_file):
+            if not self.drafts_file.exists():
+                return []
+            results = []
+            with open(self.drafts_file, "r", encoding="utf-8") as f:
+                for line in f:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        d = ConnectorDraft.from_dict(json.loads(line))
+                        if status is None or d.status == status:
+                            results.append(d)
+                    except Exception:
+                        pass
+            return results
 
 
 class GmailDraftConnector:

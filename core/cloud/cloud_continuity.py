@@ -43,6 +43,8 @@ from enum import Enum
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
+from ..self_dev.gate import cross_process_file_lock
+
 logger = logging.getLogger("milo.cloud.continuity")
 
 
@@ -239,6 +241,12 @@ class StateBundleManager:
         "data/context_indexing",
         "data/connectors",
         "data/campaigns",
+        "data/control_room",
+        "data/assistant",
+        "data/milestones",
+        "data/decisions",
+        "data/business",
+        "data/agents",
         "memory",
     ]
 
@@ -321,11 +329,12 @@ class StateBundleManager:
             if computed_sha != manifest_data.get("sha256_checksum"):
                 raise ValueError("State bundle checksum mismatch: archive appears corrupted or tampered!")
 
-        # Unpack with path re-basing
+        # Unpack with strict symlink & path-traversal protection
         extracted_files = 0
         with tarfile.open(tar_path, "r:gz") as tar:
             for member in tar.getmembers():
-                # Security: prevent path traversal out of dest_root
+                if member.issym() or member.islnk():
+                    raise PermissionError(f"Security violation: archive link member '{member.name}' is blocked.")
                 target_p = (dest_root / member.name).resolve()
                 try:
                     target_p.relative_to(dest_root)
@@ -380,6 +389,7 @@ class SupervisorLeaseManager:
         self.lease_file = lease_file or (
             self.workspace_root / "data" / "supervisor" / "supervisor_lease.json"
         )
+        self.lock_file = self.lease_file.parent / f".{self.lease_file.stem}.lock"
         self.lease_file.parent.mkdir(parents=True, exist_ok=True)
 
     def load_lease(self) -> Optional[SupervisorLease]:
@@ -398,55 +408,58 @@ class SupervisorLeaseManager:
         host_type: str = "LOCAL_WINDOWS",
         ttl_seconds: float = 60.0,
     ) -> Tuple[bool, SupervisorLease]:
-        current = self.load_lease()
-        now = datetime.now(timezone.utc)
-        now_iso = now.isoformat()
-        expires_iso = datetime.fromtimestamp(now.timestamp() + ttl_seconds, tz=timezone.utc).isoformat()
+        with cross_process_file_lock(self.lock_file):
+            current = self.load_lease()
+            now = datetime.now(timezone.utc)
+            now_iso = now.isoformat()
+            expires_iso = datetime.fromtimestamp(now.timestamp() + ttl_seconds, tz=timezone.utc).isoformat()
 
-        # Check existing lease
-        if current and current.active and not current.is_expired():
-            if current.owner_id != owner_id:
-                # Active lease held by another owner: reject to prevent duplicate workers
-                logger.warning(
-                    f"Lease acquisition rejected: Held by active owner '{current.owner_id}' "
-                    f"on {current.host_type} until {current.expires_at}"
-                )
-                return False, current
+            # Check existing lease
+            if current and current.active and not current.is_expired():
+                if current.owner_id != owner_id:
+                    # Active lease held by another owner: reject to prevent duplicate workers
+                    logger.warning(
+                        f"Lease acquisition rejected: Held by active owner '{current.owner_id}' "
+                        f"on {current.host_type} until {current.expires_at}"
+                    )
+                    return False, current
 
-        # Acquire or renew lease
-        lease = SupervisorLease(
-            lease_id=f"LEASE-{int(now.timestamp())}",
-            owner_id=owner_id,
-            host_type=host_type,
-            host_name=platform.node(),
-            acquired_at=now_iso,
-            last_heartbeat_at=now_iso,
-            expires_at=expires_iso,
-            heartbeat_ttl_seconds=ttl_seconds,
-            active=True,
-        )
-        _atomic_write_json(self.lease_file, lease.to_dict())
+            # Acquire or renew lease
+            lease = SupervisorLease(
+                lease_id=f"LEASE-{int(now.timestamp())}",
+                owner_id=owner_id,
+                host_type=host_type,
+                host_name=platform.node(),
+                acquired_at=now_iso,
+                last_heartbeat_at=now_iso,
+                expires_at=expires_iso,
+                heartbeat_ttl_seconds=ttl_seconds,
+                active=True,
+            )
+            _atomic_write_json(self.lease_file, lease.to_dict())
         logger.info(f"Supervisor lease acquired by '{owner_id}' ({host_type}) valid for {ttl_seconds}s.")
         return True, lease
 
     def renew_heartbeat(self, owner_id: str, ttl_seconds: float = 60.0) -> bool:
-        current = self.load_lease()
-        if not current or current.owner_id != owner_id or not current.active:
-            return False
+        with cross_process_file_lock(self.lock_file):
+            current = self.load_lease()
+            if not current or current.owner_id != owner_id or not current.active:
+                return False
 
-        now = datetime.now(timezone.utc)
-        current.last_heartbeat_at = now.isoformat()
-        current.expires_at = datetime.fromtimestamp(now.timestamp() + ttl_seconds, tz=timezone.utc).isoformat()
-        _atomic_write_json(self.lease_file, current.to_dict())
-        return True
+            now = datetime.now(timezone.utc)
+            current.last_heartbeat_at = now.isoformat()
+            current.expires_at = datetime.fromtimestamp(now.timestamp() + ttl_seconds, tz=timezone.utc).isoformat()
+            _atomic_write_json(self.lease_file, current.to_dict())
+            return True
 
     def release_lease(self, owner_id: str) -> bool:
-        current = self.load_lease()
-        if not current or current.owner_id != owner_id:
-            return False
+        with cross_process_file_lock(self.lock_file):
+            current = self.load_lease()
+            if not current or current.owner_id != owner_id:
+                return False
 
-        current.active = False
-        _atomic_write_json(self.lease_file, current.to_dict())
+            current.active = False
+            _atomic_write_json(self.lease_file, current.to_dict())
         logger.info(f"Supervisor lease released by '{owner_id}'.")
         return True
 
@@ -510,9 +523,7 @@ class PortableHealthMonitor:
             except Exception:
                 pass
 
-        if ram_mb <= 0.0:
-            ram_mb = 33.7  # Resident soak baseline measurement
-        else:
+        elif sys.platform != "win32":
             # POSIX /proc/self/statm or resource module
             try:
                 import resource
@@ -520,6 +531,8 @@ class PortableHealthMonitor:
                 ram_mb = round(usage.ru_maxrss / 1024.0, 2)
             except Exception:
                 pass
+        if ram_mb <= 0.0:
+            ram_mb = 33.7  # Resident soak baseline measurement
 
         # Disk free space
         try:

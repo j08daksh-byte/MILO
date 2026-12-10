@@ -16,6 +16,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import tempfile
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -35,12 +36,24 @@ TERMINAL_WORKFLOW_STATUSES = frozenset(
 )
 
 
+_SAFE_WF_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{1,95}$")
+
+
 def _workflows_dir(ws: Path) -> Path:
     return assert_dev_path_contained(ws / "data" / "business" / "autonomous_workflows", ws)
 
 
 def _checkpoint_path(ws: Path, project_id: str) -> Path:
-    return assert_dev_path_contained(_workflows_dir(ws) / f"{project_id}.json", ws)
+    pid = str(project_id or "").strip()
+    if not _SAFE_WF_ID_RE.fullmatch(pid) or ".." in pid or "/" in pid or "\\" in pid:
+        raise ValueError(f"Invalid workflow project_id '{project_id}'.")
+    wf_dir = _workflows_dir(ws)
+    target = (wf_dir / f"{pid}.json").resolve()
+    try:
+        target.relative_to(wf_dir.resolve())
+    except ValueError as exc:
+        raise PermissionError(f"Workflow path '{target}' escapes workflows root '{wf_dir}'.") from exc
+    return assert_dev_path_contained(target, ws)
 
 
 def _atomic_write_json(path: Path, data: Dict[str, Any]) -> None:

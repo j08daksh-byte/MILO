@@ -143,8 +143,14 @@ class CreatorContentPipeline:
             self._save(data)
         return package
 
-    def publish_package(self, package_id: str, *, founder_approved: bool = False) -> Dict[str, Any]:
-        """Fail closed unless founder explicitly approves publishing."""
+    def publish_package(
+        self,
+        package_id: str,
+        *,
+        founder_approved: bool = False,
+        uploader: Optional[Any] = None,
+    ) -> Dict[str, Any]:
+        """Fail closed unless founder explicitly approves publishing; never fake PUBLISHED without real upload."""
         if not founder_approved:
             raise PermissionError("Founder approval is required before publishing any Short or Reel externally.")
         pid = str(package_id or "").strip()
@@ -154,7 +160,14 @@ class CreatorContentPipeline:
                 if pkg.get("package_id") == pid:
                     pkg["founder_approved"] = True
                     has_creds = bool(os.environ.get("MILO_YOUTUBE_TOKEN") or os.environ.get("MILO_IG_TOKEN"))
-                    pkg["status"] = "PUBLISHED" if has_creds else "APPROVED_AWAITING_PLATFORM_CREDENTIALS"
+                    if uploader is not None and has_creds:
+                        receipt = uploader(dict(pkg))
+                        pkg["status"] = "PUBLISHED" if receipt else "APPROVED_READY_FOR_UPLOAD"
+                        pkg["upload_receipt"] = receipt
+                    elif has_creds:
+                        pkg["status"] = "APPROVED_READY_FOR_UPLOAD"
+                    else:
+                        pkg["status"] = "APPROVED_AWAITING_PLATFORM_CREDENTIALS"
                     pkg["updated_at"] = _utc_now_iso()
                     self._save(data)
                     return dict(pkg)
@@ -272,7 +285,7 @@ class AgentOrchestrator:
                     return dict(agent)
         raise KeyError(f"Agent '{clean_name}' not found.")
 
-    def run_agent_task(self, name: str, *, task_text: str) -> Dict[str, Any]:
+    def run_agent_task(self, name: str, *, task_text: str, allow_ai: bool = False) -> Dict[str, Any]:
         """Execute a concrete local task through a created specialist agent and log its output."""
         clean_name = re.sub(r"[^a-z0-9_-]+", "_", str(name or "").strip().lower()).strip("_")
         task_clean = str(task_text or "").strip()
@@ -306,7 +319,13 @@ class AgentOrchestrator:
                     f"{st['leads_count']} email leads, {st['pending_drafts_count']} drafts awaiting approval, "
                     f"{st.get('shortlisted_count', 0)} shortlisted."
                 )
-        elif any(k in blob for k in ("feature", "build", "code", "website", "site", "short", "video", "youtube")):
+        elif any(k in blob for k in ("short", "reel", "youtube", "instagram", "tiktok", "video", "caption")) and not re.search(r"\b(?:build\s+(?:a\s+|an\s+)?(?:feature|website|site)|create\s+(?:a\s+)?website|feature\s+request)\b", task_clean.lower()):
+            cp = CreatorContentPipeline(self.ws)
+            plat = "instagram_reels" if any(x in blob for x in ("insta", "instagram", "reel")) else "youtube_shorts"
+            lang = "english" if "english" in blob else "hinglish"
+            pkg = cp.create_short_package(topic=task_clean[:90], platform=plat, language=lang)
+            output_text = f"Prepared {plat} package `{pkg['package_id']}` (captions saved: {Path(pkg['srt_path']).name}); awaiting your approval to publish."
+        elif any(k in blob for k in ("feature", "build", "code", "website", "site")):
             from ..self_dev.feature_builder import FeatureBuilderEngine
             fb = FeatureBuilderEngine(self.ws).request_feature(description=f"[{target.get('role')}] {task_clean}", requested_by=f"agent:{clean_name}")
             output_text = f"Staged '{fb['title']}' ({fb['feature_id']}) for your review."
@@ -317,7 +336,7 @@ class AgentOrchestrator:
         else:
             from ..control_room.chat_service import MiloChatService
             svc = MiloChatService(self.ws, lambda: {}, lambda _=None: {}, lambda *a, **k: {})
-            reply, _, _, _ = svc._route_reply(task_clean, confirm_goal_submit=False, allow_ai=False)
+            reply, _, _, _ = svc._route_reply(task_clean, confirm_goal_submit=False, allow_ai=allow_ai)
             output_text = reply.strip()[:420]
 
         updated = self.trigger_agent(clean_name, task_note=task_clean, result_summary=output_text)

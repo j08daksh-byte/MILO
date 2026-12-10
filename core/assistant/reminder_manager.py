@@ -8,10 +8,12 @@ import json
 import logging
 import os
 import tempfile
+import threading
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from ..self_dev.gate import cross_process_file_lock
 from .models import ReminderItem, ReminderSeverity
 
 logger = logging.getLogger("milo.assistant.reminders")
@@ -41,10 +43,12 @@ class ReminderManager:
     def __init__(self, workspace_root: Path, store_file: Optional[Path] = None):
         self.workspace_root = Path(workspace_root).resolve()
         self.store_file = store_file or (self.workspace_root / "data" / "personal_assistant" / "reminders.json")
+        self.lock_file = self.store_file.with_suffix(".lock")
+        self._lock = threading.RLock()
         self._reminders: Dict[str, ReminderItem] = {}
         self.load()
 
-    def load(self) -> None:
+    def _load_unlocked(self) -> None:
         if not self.store_file.exists():
             self._reminders = {}
             return
@@ -56,9 +60,17 @@ class ReminderManager:
             logger.warning(f"Error loading reminders from {self.store_file}: {e}")
             self._reminders = {}
 
-    def save(self) -> None:
+    def load(self) -> None:
+        with self._lock, cross_process_file_lock(self.lock_file):
+            self._load_unlocked()
+
+    def _save_unlocked(self) -> None:
         data = {k: v.to_dict() for k, v in self._reminders.items()}
         _atomic_write_json(self.store_file, data)
+
+    def save(self) -> None:
+        with self._lock, cross_process_file_lock(self.lock_file):
+            self._save_unlocked()
 
     @staticmethod
     def is_synthetic_title(title: str) -> bool:
@@ -110,6 +122,42 @@ class ReminderManager:
     def get_reminder(self, reminder_id: str) -> Optional[ReminderItem]:
         return self._reminders.get(reminder_id)
 
+    def complete_reminder(self, reminder_id: str) -> Dict[str, Any]:
+        """Mark a reminder done by archiving it to delivery history and removing it from active reminders."""
+        rid = str(reminder_id or "").strip()
+        with self._lock, cross_process_file_lock(self.lock_file):
+            self._load_unlocked()
+            item = self._reminders.pop(rid, None)
+            if item is None:
+                raise KeyError(f"Reminder '{rid}' not found.")
+            item.notified = True
+            self._save_unlocked()
+            delivery_file = self.store_file.parent / "reminder_delivery_history.jsonl"
+            delivery_file.parent.mkdir(parents=True, exist_ok=True)
+            rec = {
+                "delivery_id": f"DONE-{rid}",
+                "reminder_id": rid,
+                "title": item.title,
+                "severity": item.severity.value,
+                "target_deadline": item.target_deadline,
+                "delivered_at": datetime.now(timezone.utc).isoformat(),
+                "channel": "completed_by_founder",
+            }
+            with open(delivery_file, "a", encoding="utf-8") as f:
+                f.write(json.dumps(rec) + "\n")
+            return {"completed": rid, "title": item.title}
+
+    def delete_reminder(self, reminder_id: str) -> Dict[str, Any]:
+        """Remove a reminder cleanly from active storage."""
+        rid = str(reminder_id or "").strip()
+        with self._lock, cross_process_file_lock(self.lock_file):
+            self._load_unlocked()
+            item = self._reminders.pop(rid, None)
+            if item is None:
+                raise KeyError(f"Reminder '{rid}' not found.")
+            self._save_unlocked()
+            return {"deleted": rid, "title": item.title}
+
     def evaluate_severity(self, item: ReminderItem, now: Optional[datetime] = None) -> ReminderSeverity:
         current_time = now or datetime.now(timezone.utc)
         try:
@@ -130,11 +178,16 @@ class ReminderManager:
             item.severity = ReminderSeverity.INFO
         return item.severity
 
-    def update_all_severities(self, now: Optional[datetime] = None) -> List[ReminderItem]:
+    def _update_all_severities_unlocked(self, now: Optional[datetime] = None) -> List[ReminderItem]:
         for r in self._reminders.values():
             self.evaluate_severity(r, now=now)
-        self.save()
         return list(self._reminders.values())
+
+    def update_all_severities(self, now: Optional[datetime] = None) -> List[ReminderItem]:
+        with self._lock, cross_process_file_lock(self.lock_file):
+            items = self._update_all_severities_unlocked(now=now)
+            self._save_unlocked()
+            return items
 
     def get_urgent_reminders(self) -> List[ReminderItem]:
         self.update_all_severities()
@@ -151,8 +204,12 @@ class ReminderManager:
         notification_inbox.jsonl (silent, local-only), and mark notified=True.
         Prevents duplicate deliveries across supervisor restarts.
         """
-        self.load()
-        self.update_all_severities(now=now)
+        with self._lock, cross_process_file_lock(self.lock_file):
+            return self._deliver_due_reminders_unlocked(now=now)
+
+    def _deliver_due_reminders_unlocked(self, now: Optional[datetime] = None) -> List[Dict[str, Any]]:
+        self._load_unlocked()
+        self._update_all_severities_unlocked(now=now)
         delivered: List[Dict[str, Any]] = []
         delivery_file = self.store_file.parent / "reminder_delivery_history.jsonl"
         delivery_file.parent.mkdir(parents=True, exist_ok=True)
@@ -228,7 +285,7 @@ class ReminderManager:
                 delivered.append(rec)
 
         if delivered or any(r.notified for r in self._reminders.values()):
-            self.save()
+            self._save_unlocked()
 
         return delivered
 

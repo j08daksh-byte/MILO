@@ -878,13 +878,22 @@ class ReviewQuotaState:
     headroom_ratio: float = 0.20
     provider_remaining_requests: Optional[int] = None
     provider_remaining_tokens: Optional[int] = None
+    rpm_window_started_at: float = 0.0
+    rpd_window_started_at: float = 0.0
+    provider_limit_reset_at: float = 0.0
+    reset_mission_daily: bool = False
     state_path: Optional[Path] = None
     _lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
+        now_ts = time.time()
+        loaded = False
+        file_mtime = now_ts
         if self.state_path is not None and self.state_path.exists():
             try:
+                file_mtime = float(self.state_path.stat().st_mtime)
                 raw = json.loads(self.state_path.read_text(encoding="utf-8"))
+                loaded = isinstance(raw, dict)
                 for key in (
                     "rpm_used",
                     "tpm_used",
@@ -898,8 +907,63 @@ class ReviewQuotaState:
                 for opt_key in ("provider_remaining_requests", "provider_remaining_tokens"):
                     if raw.get(opt_key) is not None:
                         setattr(self, opt_key, int(raw[opt_key]))
+                for ts_key in ("rpm_window_started_at", "rpd_window_started_at", "provider_limit_reset_at"):
+                    if raw.get(ts_key) is not None:
+                        setattr(self, ts_key, float(raw[ts_key]))
             except (OSError, ValueError, TypeError):
                 pass
+        if loaded:
+            if self.rpm_window_started_at <= 0.0:
+                self.rpm_window_started_at = file_mtime
+            if self.rpd_window_started_at <= 0.0:
+                self.rpd_window_started_at = file_mtime
+            if (
+                (self.provider_remaining_requests is not None or self.provider_remaining_tokens is not None)
+                and self.provider_limit_reset_at <= 0.0
+            ):
+                self.provider_limit_reset_at = file_mtime + 180.0
+            with self._lock:
+                if self._refresh_windows_locked(now=now_ts):
+                    self._persist_locked()
+        else:
+            if self.rpm_window_started_at <= 0.0:
+                self.rpm_window_started_at = now_ts
+            if self.rpd_window_started_at <= 0.0:
+                self.rpd_window_started_at = now_ts
+
+    def _refresh_windows_locked(self, now: Optional[float] = None) -> bool:
+        """Reset expired 1-minute, 24-hour, and transient header cooldown windows."""
+        ts = time.time() if now is None else float(now)
+        changed = False
+        if self.rpm_window_started_at <= 0.0:
+            self.rpm_window_started_at = ts
+        elif (ts - self.rpm_window_started_at) >= 60.0:
+            if self.rpm_used or self.tpm_used:
+                changed = True
+            self.rpm_used = 0
+            self.tpm_used = 0
+            self.rpm_window_started_at = ts
+
+        if self.rpd_window_started_at <= 0.0:
+            self.rpd_window_started_at = ts
+        elif (ts - self.rpd_window_started_at) >= 86400.0:
+            if self.rpd_used or self.tpd_used or (self.reset_mission_daily and (self.mission_requests_used or self.mission_tokens_used)):
+                changed = True
+            self.rpd_used = 0
+            self.tpd_used = 0
+            if self.reset_mission_daily:
+                self.mission_requests_used = 0
+                self.mission_tokens_used = 0
+            self.rpd_window_started_at = ts
+
+        if (self.provider_remaining_requests is not None or self.provider_remaining_tokens is not None) and (
+            self.provider_limit_reset_at > 0.0 and ts >= self.provider_limit_reset_at
+        ):
+            self.provider_remaining_requests = None
+            self.provider_remaining_tokens = None
+            self.provider_limit_reset_at = 0.0
+            changed = True
+        return changed
 
     def _persist_locked(self) -> None:
         if self.state_path is None:
@@ -914,6 +978,9 @@ class ReviewQuotaState:
             "mission_tokens_used": self.mission_tokens_used,
             "provider_remaining_requests": self.provider_remaining_requests,
             "provider_remaining_tokens": self.provider_remaining_tokens,
+            "rpm_window_started_at": self.rpm_window_started_at,
+            "rpd_window_started_at": self.rpd_window_started_at,
+            "provider_limit_reset_at": self.provider_limit_reset_at,
         }
         fd, tmp_name = tempfile.mkstemp(dir=str(self.state_path.parent), suffix=".tmp")
         try:
@@ -927,6 +994,8 @@ class ReviewQuotaState:
 
     def can_consume(self, estimated_tokens: int) -> bool:
         with self._lock:
+            if self._refresh_windows_locked():
+                self._persist_locked()
             return self._can_consume_locked(estimated_tokens)
 
     def _can_consume_locked(self, estimated_tokens: int) -> bool:
@@ -947,7 +1016,10 @@ class ReviewQuotaState:
     def reserve(self, estimated_tokens: int) -> bool:
         """Atomically reserve request + estimated token capacity before dispatch."""
         with self._lock:
+            windows_changed = self._refresh_windows_locked()
             if not self._can_consume_locked(estimated_tokens):
+                if windows_changed:
+                    self._persist_locked()
                 return False
             self.rpm_used += 1
             self.rpd_used += 1
@@ -962,25 +1034,37 @@ class ReviewQuotaState:
         """Reconcile reserved estimate against actual usage & provider rate-limit headers."""
         delta = max(0, actual_tokens) - max(0, estimated_tokens)
         with self._lock:
+            self._refresh_windows_locked()
             self.tpm_used = max(0, self.tpm_used + delta)
             self.tpd_used = max(0, self.tpd_used + delta)
             self.mission_tokens_used = max(0, self.mission_tokens_used + delta)
             if headers:
                 lower = {k.lower(): v for k, v in headers.items()}
+                reset_sec = 180.0
+                for rk in ("retry-after", "x-ratelimit-reset-requests", "x-ratelimit-reset-tokens"):
+                    if rk in lower:
+                        try:
+                            reset_sec = max(15.0, min(3600.0, float(lower[rk])))
+                            break
+                        except ValueError:
+                            pass
                 if "x-ratelimit-remaining-requests" in lower:
                     try:
                         self.provider_remaining_requests = int(lower["x-ratelimit-remaining-requests"])
+                        self.provider_limit_reset_at = time.time() + reset_sec
                     except ValueError:
                         pass
                 if "x-ratelimit-remaining-tokens" in lower:
                     try:
                         self.provider_remaining_tokens = int(lower["x-ratelimit-remaining-tokens"])
+                        self.provider_limit_reset_at = time.time() + reset_sec
                     except ValueError:
                         pass
             self._persist_locked()
 
     def record(self, total_tokens: int) -> None:
         with self._lock:
+            self._refresh_windows_locked()
             self.rpm_used += 1
             self.rpd_used += 1
             self.mission_requests_used += 1
