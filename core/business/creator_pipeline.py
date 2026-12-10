@@ -310,24 +310,10 @@ class AgentOrchestrator:
         output_text = ""
 
         if any(k in blob for k in ("gmail", "mail", "email", "outreach", "client", "lead", "customer", "prospect", "shortlist")):
-            from .marketing_engine import ClientOutreachEngine
-            eng = ClientOutreachEngine(self.ws)
-            m_find = re.search(r"(?:find|search)\s+(?:clients?|customers?|leads?|prospects?)\s*[:\-]?\s*(.+?)(?:\s+in\s+(.+))?$", task_clean, re.IGNORECASE)
-            if m_find:
-                niche = m_find.group(1).strip()
-                region = (m_find.group(2) or "local").strip()
-                disc = eng.discover_website_prospects(niche=niche, region=region, limit=5)
-                output_text = f"Found {disc['discovered_count']} business prospect(s) for '{niche}' ({region}); {disc['emails_found_count']} email(s) captured."
-            elif "shortlist" in task_clean.lower():
-                sl = eng.get_shortlisted_leads()
-                output_text = f"{len(sl)} shortlisted warm lead(s) ready for your call."
-            else:
-                st = eng.get_status()
-                output_text = (
-                    f"Outreach ready: {st.get('prospects_discovered_count', 0)} prospects, "
-                    f"{st['leads_count']} email leads, {st['pending_drafts_count']} drafts awaiting approval, "
-                    f"{st.get('shortlisted_count', 0)} shortlisted."
-                )
+            chat_res = self.chat_with_agent(clean_name, message=task_clean, allow_ai=allow_ai)
+            output_text = chat_res["reply"].strip()[:480]
+            updated = self.trigger_agent(clean_name, task_note=task_clean, result_summary=output_text)
+            return {"agent": updated, "output": output_text}
         elif any(k in blob for k in ("short", "reel", "youtube", "instagram", "tiktok", "video", "caption")) and not re.search(r"\b(?:build\s+(?:a\s+|an\s+)?(?:feature|website|site)|create\s+(?:a\s+)?website|feature\s+request)\b", task_clean.lower()):
             cp = CreatorContentPipeline(self.ws)
             plat = "instagram_reels" if any(x in blob for x in ("insta", "instagram", "reel")) else "youtube_shorts"
@@ -442,7 +428,9 @@ class AgentOrchestrator:
                 mem["excluded_niches"] = ex
                 learned_notes.append(f"Excluded = {', '.join(ex)}")
             m_reg = re.search(r"\b(?:in|of|around)\s+(indore|jaipur|pune|mumbai|delhi|bangalore|ahmedabad|surat|india|global)\b", low)
-            if m_reg:
+            if "globally" in low or "worldwide" in low:
+                mem["target_region"] = "global"
+            elif m_reg:
                 mem["target_region"] = "global" if m_reg.group(1) == "global" else m_reg.group(1).title()
 
             is_outreach_agent = any(
@@ -560,7 +548,7 @@ class AgentOrchestrator:
                             + "\n\nMain replies monitor karunga aur jo log reply karenge unhe yahin **Shortlisted** mein dikha dunga."
                         )
                 elif is_find_ask:
-                    niches = mem.get("target_niches") or ["clothing brands", "namkeen & food brands"]
+                    niches = found_niches or mem.get("target_niches") or ["clothing brands", "namkeen & food brands"]
                     niche_str = ", ".join(niches[:3])
                     region = str(mem.get("target_region") or "Indore")
                     m_cnt = re.search(r"\b(\d{1,2})\b", low)
@@ -598,7 +586,7 @@ class AgentOrchestrator:
                 else:
                     reply_text = (
                         (f"**Memory updated:** {'; '.join(learned_notes)}.\n\n" if learned_notes else "")
-                        + f"**Current Settings (`{clean_name}`):**\n"
+                        + f"**Outreach ready (`{clean_name}`):**\n"
                         f"- **Sender:** {sender}\n"
                         f"- **Target Niches:** {', '.join(mem.get('target_niches') or ['clothing brands, namkeen, e-commerce'])}\n"
                         f"- **Region:** {mem.get('target_region') or 'Indore'}\n"

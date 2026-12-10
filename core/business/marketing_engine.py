@@ -595,20 +595,27 @@ class ClientOutreachEngine:
                 except Exception:
                     continue
 
-            # 2. Public web listings (DuckDuckGo + Bing fallback) filtering encyclopedias/travel portals
+            # 2. Email-rich public web listings (Bing/DDG) filtering encyclopedias/travel portals
             if len(items) < max_results:
-                res = FullLaptopController(self.ws).search_web(q, max_results=min(20, max_results + 6))
-                for it in res.get("results") or []:
-                    u_low = str(it.get("url") or "").lower()
-                    t_low = str(it.get("title") or "").strip().lower()
-                    if any(nh in u_low for nh in noise_hosts):
-                        continue
-                    if t_low in seen_keys:
-                        continue
-                    seen_keys.add(t_low)
-                    items.append(it)
+                web_queries = [
+                    f"{clean_niche} {'' if clean_region.lower() in ('local', 'global', 'worldwide') else clean_region} contact email".strip(),
+                    q,
+                ]
+                for wq in web_queries:
                     if len(items) >= max_results:
                         break
+                    res = FullLaptopController(self.ws).search_web(wq, max_results=min(20, max_results + 6))
+                    for it in res.get("results") or []:
+                        u_low = str(it.get("url") or "").lower()
+                        t_low = str(it.get("title") or "").strip().lower()
+                        if any(nh in u_low for nh in noise_hosts):
+                            continue
+                        if t_low in seen_keys:
+                            continue
+                        seen_keys.add(t_low)
+                        items.append(it)
+                        if len(items) >= max_results:
+                            break
             return items
 
         def _default_fetch(url: str) -> Dict[str, Any]:

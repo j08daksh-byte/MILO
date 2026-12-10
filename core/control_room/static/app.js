@@ -3057,37 +3057,39 @@
       }
       card.appendChild(histWrap);
 
-      // Direct interaction bar
-      const runForm = el("form", "agent-run-row");
-      const taskIn = document.createElement("input");
-      taskIn.className = "input";
-      taskIn.placeholder = `Tell ${a.name} what to do...`;
-      const runBtn = el("button", "btn btn-accent btn-sm", "Run");
-      runBtn.type = "submit";
-      runForm.appendChild(taskIn);
-      runForm.appendChild(runBtn);
-      runForm.addEventListener("submit", async (e) => {
-        e.preventDefault();
-        const t = taskIn.value.trim();
-        if (!t) return;
-        runBtn.disabled = true;
-        runBtn.textContent = "Running...";
-        try {
-          await apiFetch(`/api/agents/${encodeURIComponent(a.name)}/run`, {
-            method: "POST",
-            body: JSON.stringify({ task: t, allow_ai: Boolean(state.allowAi) }),
-          });
-          taskIn.value = "";
-          await loadAgents();
-          showToast(`${a.name} completed task.`);
-        } catch (err) {
-          showToast(err.message, true);
-        } finally {
-          runBtn.disabled = false;
-          runBtn.textContent = "Run";
-        }
-      });
-      card.appendChild(runForm);
+      // Only show inline Run bar when this agent's dedicated chat panel isn't already open
+      if (state.activeAgentChatName !== a.name) {
+        const runForm = el("form", "agent-run-row");
+        const taskIn = document.createElement("input");
+        taskIn.className = "input";
+        taskIn.placeholder = `Tell ${a.name} what to do...`;
+        const runBtn = el("button", "btn btn-accent btn-sm", "Run");
+        runBtn.type = "submit";
+        runForm.appendChild(taskIn);
+        runForm.appendChild(runBtn);
+        runForm.addEventListener("submit", async (e) => {
+          e.preventDefault();
+          const t = taskIn.value.trim();
+          if (!t) return;
+          runBtn.disabled = true;
+          runBtn.textContent = "Running...";
+          try {
+            await apiFetch(`/api/agents/${encodeURIComponent(a.name)}/run`, {
+              method: "POST",
+              body: JSON.stringify({ task: t, allow_ai: Boolean(state.allowAi) }),
+            });
+            taskIn.value = "";
+            await loadAgents();
+            showToast(`${a.name} completed task.`);
+          } catch (err) {
+            showToast(err.message, true);
+          } finally {
+            runBtn.disabled = false;
+            runBtn.textContent = "Run";
+          }
+        });
+        card.appendChild(runForm);
+      }
       grid.appendChild(card);
     }
     if (state.activeAgentChatName && state.agentChatData && state.agentChatData.agent?.name === state.activeAgentChatName) {
@@ -3204,6 +3206,22 @@
         }
       }
       chatPanel.appendChild(trackerBox);
+
+      const qDrafts = ost.pending_drafts || [];
+      if (qDrafts.length) {
+        const qBox = el("div", "surface stack-gap");
+        const qHead = el("div", "row-between");
+        qHead.appendChild(el("strong", "", `Queued Cold Emails Ready to Send (${qDrafts.length})`));
+        const sendAllBtn = el("button", "btn btn-accent btn-xs", `Approve & Send All (${qDrafts.length})`);
+        sendAllBtn.type = "button";
+        sendAllBtn.addEventListener("click", () => sendAgentChatMessage(agObj.name, "i APPROVE send them emails"));
+        qHead.appendChild(sendAllBtn);
+        qBox.appendChild(qHead);
+        for (const qd of qDrafts.slice(0, 4)) {
+          qBox.appendChild(el("div", "subtle-id", `${qd.to_email} · ${qd.subject || qd.draft_id}`));
+        }
+        chatPanel.appendChild(qBox);
+      }
 
       const quickStrip = el("div", "chat-followup-chips");
       for (const [qLbl, qMsg] of [
