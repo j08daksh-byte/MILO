@@ -60,6 +60,33 @@ def test_chatgpt_minimal_composer_and_no_clutter() -> None:
     assert "body.op-light-glass .composer-send-circle" in css
     assert "thread-del-btn" in js
     assert "thread-del-btn" in css
+    assert "header-status-pill" in html
+    assert "view-agents" in html
+    assert "Log Pose" not in html and "Bounties" not in html
+    assert "renderAgents" in js
+
+
+def test_agent_create_run_history_and_plain_chat_route(tmp_path: Path) -> None:
+    from core.business.creator_pipeline import AgentOrchestrator
+    svc = MiloChatService(tmp_path, lambda: {}, lambda _=None: {}, lambda *a, **k: {})
+    reply, mode, tok, meta = svc._route_reply(
+        "create an agent for my gmail outreach",
+        confirm_goal_submit=False,
+        allow_ai=False,
+    )
+    assert mode == "deterministic_agent_created"
+    assert tok == 0
+    assert "Agents" in reply
+    agent_name = meta["name"]
+
+    orch = AgentOrchestrator(tmp_path)
+    run_res = orch.run_agent_task(agent_name, task_text="check outreach status")
+    assert run_res["agent"]["run_count"] == 1
+    assert len(run_res["agent"]["history"]) == 1
+    assert "Outreach ready" in run_res["output"]
+
+    del_res = orch.delete_agent(agent_name)
+    assert del_res["remaining"] == 0
 
 
 def test_delete_chat_thread_purges_messages_and_memory(tmp_path: Path) -> None:

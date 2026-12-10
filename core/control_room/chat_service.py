@@ -380,14 +380,19 @@ class MiloChatService:
             tid = str(m.get("thread_id") or "")
             counts[tid] = counts.get(tid, 0) + 1
         threads = []
+        active_tid = reg.get("active_thread_id")
         for tid, info in reg["threads"].items():
             if lane and info.get("lane") != lane:
+                continue
+            m_cnt = counts.get(tid, 0)
+            is_default_empty = (m_cnt == 0 and str(info.get("title") or "").strip().lower() in ("new conversation", "personal companion", "") and not info.get("pinned"))
+            if is_default_empty and tid != active_tid and info.get("lane") == "personal":
                 continue
             threads.append({
                 "pinned": bool(info.get("pinned", False)),
                 "project_id": info.get("project_id"),
                 **info,
-                "message_count": counts.get(tid, 0),
+                "message_count": m_cnt,
             })
         threads.sort(key=lambda t: (1 if t.get("pinned") else 0, str(t.get("updated_at") or "")), reverse=True)
         projects_list = sorted(list((reg.get("projects") or {}).values()), key=lambda p: str(p.get("created_at") or ""))
@@ -845,6 +850,26 @@ class MiloChatService:
                 )
             except PermissionError as perm_err:
                 return (f"Permission required: {perm_err}", "safety_refusal", 0, {"supported": False})
+
+        # 1c-agent. Natural-language Specialist Agent Creation (preserves `spawn agent slug: role`)
+        m_mk_agent = re.match(
+            r"^(?:create|make|build|add)\s+(?:an?\s+|new\s+)?(?:ai\s+)?agent\s+(?:for|to|about)\s+(.+)$",
+            cleaned,
+            re.IGNORECASE,
+        )
+        if m_mk_agent:
+            from ..business.creator_pipeline import AgentOrchestrator
+            desc = m_mk_agent.group(1).strip()
+            slug = re.sub(r"[^a-z0-9]+", "_", desc.lower()).strip("_")[:28] or "custom_agent"
+            role = desc[:72]
+            agent = AgentOrchestrator(self.ws).spawn_agent(name=slug, role=role, capabilities=[role])
+            return (
+                f"Created agent **`{agent['name']}`** ({agent['role']}).\n"
+                "Open **Agents** in the sidebar to run tasks on it and see what it has done.",
+                "deterministic_agent_created",
+                0,
+                agent,
+            )
 
         # 1d. Stage 3 Client Outreach, Website Prospect Discovery, Reply Triage & Shortlist
         if re.fullmatch(

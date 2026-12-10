@@ -515,6 +515,42 @@ def create_app(
         except Exception as exc:
             raise _map_domain_error(exc)
 
+    @app.get("/api/agents")
+    def api_agents_list():
+        try:
+            from ..business.creator_pipeline import AgentOrchestrator
+            return AgentOrchestrator(service.ws).list_agents()
+        except Exception as exc:
+            raise _map_domain_error(exc)
+
+    @app.post("/api/agents")
+    def api_agents_create(body: Dict[str, Any]):
+        try:
+            from ..business.creator_pipeline import AgentOrchestrator
+            name = str(body.get("name") or "").strip()
+            role = str(body.get("role") or "Specialist Agent").strip()
+            caps = body.get("capabilities") if isinstance(body.get("capabilities"), list) else None
+            return AgentOrchestrator(service.ws).spawn_agent(name=name, role=role, capabilities=caps)
+        except Exception as exc:
+            raise _map_domain_error(exc)
+
+    @app.post("/api/agents/{name}/run")
+    def api_agents_run(name: str, body: Dict[str, Any]):
+        try:
+            from ..business.creator_pipeline import AgentOrchestrator
+            task_text = str(body.get("task") or "").strip()
+            return AgentOrchestrator(service.ws).run_agent_task(name, task_text=task_text)
+        except Exception as exc:
+            raise _map_domain_error(exc)
+
+    @app.delete("/api/agents/{name}")
+    def api_agents_delete(name: str):
+        try:
+            from ..business.creator_pipeline import AgentOrchestrator
+            return AgentOrchestrator(service.ws).delete_agent(name)
+        except Exception as exc:
+            raise _map_domain_error(exc)
+
     @app.get("/api/chat/projects")
     def api_chat_projects_list():
         try:

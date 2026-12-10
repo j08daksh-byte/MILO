@@ -4,10 +4,10 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>MILO — Personal Companion</title>
-  <link rel="icon" href="/static/milo_companion_v2.ico?v=22" sizes="any">
-  <link rel="icon" href="/static/milo_logo.png?v=22" type="image/png">
-  <link rel="stylesheet" href="/static/styles.css?v=24">
-  <script src="/static/app.js?v=24" defer></script>
+  <link rel="icon" href="/static/milo_companion_v2.ico?v=25" sizes="any">
+  <link rel="icon" href="/static/milo_logo.png?v=25" type="image/png">
+  <link rel="stylesheet" href="/static/styles.css?v=25">
+  <script src="/static/app.js?v=25" defer></script>
 </head>
 <body>
   <!-- High-Res One Piece Liquid B&W-to-Color Dual-Layer Engine (smaller focused blobs) -->
@@ -50,7 +50,7 @@
           </div>
           <div class="brand-copy">
             <span class="brand-name">MILO</span>
-            <span class="brand-tag" id="brand-crew-tag">Grand Line AI</span>
+            <span class="brand-tag" id="brand-crew-tag">Personal AI</span>
           </div>
         </button>
 
@@ -62,50 +62,58 @@
         </button>
       </div>
 
-      <button class="new-chat-btn" id="btn-new-chat" type="button" title="Start a new personal conversation">
+      <button class="new-chat-btn" id="btn-new-chat" type="button" title="Start a new chat">
         <svg viewBox="0 0 20 20" width="15" height="15" fill="none" aria-hidden="true">
           <path d="M10 4.5v11M4.5 10h11" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/>
         </svg>
-        <span class="new-chat-label">New voyage</span>
+        <span class="new-chat-label">New chat</span>
       </button>
 
       <nav class="nav-list" id="nav-list">
-        <button class="nav-item active" data-view="chat" type="button" title="Den Den Mushi Chat (1)">
+        <button class="nav-item active" data-view="chat" type="button" title="Chat (1)">
           <span class="nav-active-bar" aria-hidden="true"></span>
           <svg class="nav-icon" viewBox="0 0 20 20" width="16" height="16" fill="none">
-            <path d="M4.5 13.5c0-3.2 2.4-5.8 5.5-5.8s5.5 2.6 5.5 5.8v1.2H4.5v-1.2Z" stroke="currentColor" stroke-width="1.45"/>
-            <path d="M7 8V5.2M13 8V5.2" stroke="currentColor" stroke-width="1.45" stroke-linecap="round"/>
-            <circle cx="7" cy="4.4" r="1" fill="currentColor"/><circle cx="13" cy="4.4" r="1" fill="currentColor"/>
+            <path d="M4.5 5.5A2 2 0 0 1 6.5 3.5h7a2 2 0 0 1 2 2v6a2 2 0 0 1-2 2H8.5L5 16.5v-3a2 2 0 0 1-.5-1.4V5.5Z" stroke="currentColor" stroke-width="1.45" stroke-linejoin="round"/>
           </svg>
           <span class="nav-label">Chat</span>
         </button>
 
-        <button class="nav-item" data-view="day" type="button" title="Log Pose — My Day & Reminders (2)">
+        <button class="nav-item" data-view="agents" type="button" title="Your AI Agents (2)">
+          <span class="nav-active-bar" aria-hidden="true"></span>
+          <svg class="nav-icon" viewBox="0 0 20 20" width="16" height="16" fill="none">
+            <rect x="4" y="6" width="12" height="9.5" rx="2.5" stroke="currentColor" stroke-width="1.45"/>
+            <path d="M10 3.5V6M7.8 10.5h.01M12.2 10.5h.01" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/>
+          </svg>
+          <span class="nav-label">Agents</span>
+          <span class="nav-count hidden" id="badge-agents">0</span>
+        </button>
+
+        <button class="nav-item" data-view="day" type="button" title="Tasks & Reminders (3)">
           <span class="nav-active-bar" aria-hidden="true"></span>
           <svg class="nav-icon" viewBox="0 0 20 20" width="16" height="16" fill="none">
             <circle cx="10" cy="10" r="6" stroke="currentColor" stroke-width="1.45"/>
-            <polygon points="10,5.8 11.7,10 10,14.2 8.3,10" stroke="currentColor" stroke-width="1.3" fill="currentColor" fill-opacity="0.22"/>
+            <path d="M7.5 10.2l1.7 1.7 3.5-3.8" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"/>
           </svg>
-          <span class="nav-label">Log Pose</span>
+          <span class="nav-label">Tasks</span>
           <span class="nav-count hidden" id="badge-day">0</span>
         </button>
 
-        <button class="nav-item" data-view="business" type="button" title="Bounty & Business Vault (3)">
+        <button class="nav-item" data-view="business" type="button" title="Clients & Business (4)">
           <span class="nav-active-bar" aria-hidden="true"></span>
           <svg class="nav-icon" viewBox="0 0 20 20" width="16" height="16" fill="none">
             <rect x="4" y="3.2" width="12" height="13.6" rx="1.8" stroke="currentColor" stroke-width="1.45"/>
             <path d="M7 7.2h6M7 10.2h6M8 13.2h4" stroke="currentColor" stroke-width="1.35" stroke-linecap="round"/>
           </svg>
-          <span class="nav-label">Bounties</span>
+          <span class="nav-label">Business</span>
         </button>
 
-        <button class="nav-item" data-view="activity" type="button" title="Crew Activity & Approvals (4)">
+        <button class="nav-item" data-view="activity" type="button" title="Approvals & Updates (5)">
           <span class="nav-active-bar" aria-hidden="true"></span>
           <svg class="nav-icon" viewBox="0 0 20 20" width="16" height="16" fill="none">
-            <path d="M5 15 15 5M15 15 5 5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
-            <circle cx="10" cy="10" r="2.2" stroke="currentColor" stroke-width="1.3"/>
+            <path d="M10 3.8a4.2 4.2 0 0 1 4.2 4.2v3l1.3 2H4.5l1.3-2V8A4.2 4.2 0 0 1 10 3.8Z" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/>
+            <path d="M8.5 15.2a1.7 1.7 0 0 0 3 0" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>
           </svg>
-          <span class="nav-label">Alerts</span>
+          <span class="nav-label">Activity</span>
           <span class="nav-count warn hidden" id="badge-activity">0</span>
         </button>
       </nav>
@@ -120,13 +128,13 @@
       </div>
 
       <div class="sidebar-footer">
-        <button class="nav-item nav-item-subtle" data-view="system" type="button" title="Advanced Settings & Engineering Diagnostics (5)">
+        <button class="nav-item nav-item-subtle" data-view="system" type="button" title="Settings & AI Status (6)">
           <span class="nav-active-bar" aria-hidden="true"></span>
           <svg class="nav-icon" viewBox="0 0 20 20" width="16" height="16" fill="none">
             <circle cx="10" cy="10" r="2.6" stroke="currentColor" stroke-width="1.45"/>
             <path d="M10 2.8v2M10 15.2v2M2.8 10h2M15.2 10h2M4.9 4.9l1.4 1.4M13.7 13.7l1.4 1.4M15.1 4.9l-1.4 1.4M6.3 13.7l-1.4 1.4" stroke="currentColor" stroke-width="1.45" stroke-linecap="round"/>
           </svg>
-          <span class="nav-label">Advanced Settings</span>
+          <span class="nav-label">Settings</span>
         </button>
 
         <div class="guardrail-chip" title="Local-first private companion workspace">
@@ -149,7 +157,11 @@
         </div>
 
         <div class="header-controls">
-          <button class="icon-btn" id="btn-quick-settings" type="button" title="Theme, Effects & Settings (5)" aria-label="Open Settings">
+          <button class="header-status-pill" id="header-status-pill" type="button" title="MILO status & AI capacity">
+            <span class="status-dot ok" id="header-status-dot"></span>
+            <span id="header-status-text">Idle · AI Ready</span>
+          </button>
+          <button class="icon-btn" id="btn-quick-settings" type="button" title="Settings & AI Status" aria-label="Open Settings">
             <svg viewBox="0 0 20 20" width="16" height="16" fill="none">
               <circle cx="10" cy="10" r="2.6" stroke="currentColor" stroke-width="1.45"/>
               <path d="M10 2.8v2M10 15.2v2M2.8 10h2M15.2 10h2M4.9 4.9l1.4 1.4M13.7 13.7l1.4 1.4M15.1 4.9l-1.4 1.4M6.3 13.7l-1.4 1.4" stroke="currentColor" stroke-width="1.45" stroke-linecap="round"/>
@@ -162,6 +174,7 @@
 
       <main class="stage-scroll" id="stage-scroll">
         <section id="view-chat" class="view-pane active"></section>
+        <section id="view-agents" class="view-pane"></section>
         <section id="view-day" class="view-pane"></section>
         <section id="view-business" class="view-pane"></section>
         <section id="view-activity" class="view-pane"></section>

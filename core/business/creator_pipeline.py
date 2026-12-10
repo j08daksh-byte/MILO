@@ -237,6 +237,8 @@ class AgentOrchestrator:
                 "run_count": 0,
                 "last_run_at": None,
                 "last_task_note": None,
+                "last_result": None,
+                "history": [],
                 "created_at": _utc_now_iso(),
                 "updated_at": _utc_now_iso(),
             }
@@ -244,19 +246,93 @@ class AgentOrchestrator:
             self._save(data)
             return dict(agent)
 
-    def trigger_agent(self, name: str, *, task_note: str = "") -> Dict[str, Any]:
+    def trigger_agent(self, name: str, *, task_note: str = "", result_summary: str = "") -> Dict[str, Any]:
         clean_name = re.sub(r"[^a-z0-9_-]+", "_", str(name or "").strip().lower()).strip("_")
+        now_iso = _utc_now_iso()
+        note_clean = str(task_note or "manual_trigger").strip()
+        res_clean = str(result_summary or f"Completed: {note_clean}").strip()
         with cross_process_file_lock(self.lock_path):
             data = self._load()
             for agent in data["agents"]:
                 if agent.get("name") == clean_name:
                     agent["run_count"] = int(agent.get("run_count", 0)) + 1
-                    agent["last_run_at"] = _utc_now_iso()
-                    agent["last_task_note"] = str(task_note or "manual_trigger").strip()
-                    agent["updated_at"] = _utc_now_iso()
+                    agent["last_run_at"] = now_iso
+                    agent["last_task_note"] = note_clean
+                    agent["last_result"] = res_clean
+                    hist = list(agent.get("history") or [])
+                    hist.append({
+                        "run_at": now_iso,
+                        "task": note_clean,
+                        "result": res_clean,
+                        "status": "DONE",
+                    })
+                    agent["history"] = hist[-12:]
+                    agent["updated_at"] = now_iso
                     self._save(data)
                     return dict(agent)
         raise KeyError(f"Agent '{clean_name}' not found.")
+
+    def run_agent_task(self, name: str, *, task_text: str) -> Dict[str, Any]:
+        """Execute a concrete local task through a created specialist agent and log its output."""
+        clean_name = re.sub(r"[^a-z0-9_-]+", "_", str(name or "").strip().lower()).strip("_")
+        task_clean = str(task_text or "").strip()
+        if not task_clean:
+            raise ValueError("Task instruction cannot be empty.")
+
+        agents_data = self.list_agents()["agents"]
+        target = next((a for a in agents_data if a.get("name") == clean_name), None)
+        if not target:
+            raise KeyError(f"Agent '{clean_name}' not found.")
+
+        blob = f"{clean_name} {target.get('role', '')} {task_clean}".lower()
+        output_text = ""
+
+        if any(k in blob for k in ("gmail", "mail", "email", "outreach", "client", "lead", "customer", "prospect", "shortlist")):
+            from .marketing_engine import ClientOutreachEngine
+            eng = ClientOutreachEngine(self.ws)
+            m_find = re.search(r"(?:find|search)\s+(?:clients?|customers?|leads?|prospects?)\s*[:\-]?\s*(.+?)(?:\s+in\s+(.+))?$", task_clean, re.IGNORECASE)
+            if m_find:
+                niche = m_find.group(1).strip()
+                region = (m_find.group(2) or "local").strip()
+                disc = eng.discover_website_prospects(niche=niche, region=region, limit=5)
+                output_text = f"Found {disc['discovered_count']} business prospect(s) for '{niche}' ({region}); {disc['emails_found_count']} email(s) captured."
+            elif "shortlist" in task_clean.lower():
+                sl = eng.get_shortlisted_leads()
+                output_text = f"{len(sl)} shortlisted warm lead(s) ready for your call."
+            else:
+                st = eng.get_status()
+                output_text = (
+                    f"Outreach ready: {st.get('prospects_discovered_count', 0)} prospects, "
+                    f"{st['leads_count']} email leads, {st['pending_drafts_count']} drafts awaiting approval, "
+                    f"{st.get('shortlisted_count', 0)} shortlisted."
+                )
+        elif any(k in blob for k in ("feature", "build", "code", "website", "site", "short", "video", "youtube")):
+            from ..self_dev.feature_builder import FeatureBuilderEngine
+            fb = FeatureBuilderEngine(self.ws).request_feature(description=f"[{target.get('role')}] {task_clean}", requested_by=f"agent:{clean_name}")
+            output_text = f"Staged '{fb['title']}' ({fb['feature_id']}) for your review."
+        elif any(k in blob for k in ("audit", "health", "error", "laptop", "file", "screen", "battery")):
+            from ..self_dev.self_healer import SelfHealerWatchdog
+            aud = SelfHealerWatchdog(self.ws).run_full_system_audit()
+            output_text = f"System check: {aud['status']} (Python OK={aud['python_compile_ok']}, UI OK={aud['ui_assets_present']})."
+        else:
+            from ..control_room.chat_service import MiloChatService
+            svc = MiloChatService(self.ws, lambda: {}, lambda _=None: {}, lambda *a, **k: {})
+            reply, _, _, _ = svc._route_reply(task_clean, confirm_goal_submit=False, allow_ai=False)
+            output_text = reply.strip()[:420]
+
+        updated = self.trigger_agent(clean_name, task_note=task_clean, result_summary=output_text)
+        return {"agent": updated, "output": output_text}
+
+    def delete_agent(self, name: str) -> Dict[str, Any]:
+        clean_name = re.sub(r"[^a-z0-9_-]+", "_", str(name or "").strip().lower()).strip("_")
+        with cross_process_file_lock(self.lock_path):
+            data = self._load()
+            before = len(data["agents"])
+            data["agents"] = [a for a in data["agents"] if a.get("name") != clean_name]
+            if len(data["agents"]) == before:
+                raise KeyError(f"Agent '{clean_name}' not found.")
+            self._save(data)
+        return {"deleted": clean_name, "remaining": len(data["agents"])}
 
     def list_agents(self) -> Dict[str, Any]:
         with cross_process_file_lock(self.lock_path):

@@ -1,13 +1,14 @@
 (() => {
   "use strict";
 
-  const VIEW_ORDER = ["chat", "day", "business", "activity", "system"];
+  const VIEW_ORDER = ["chat", "agents", "day", "business", "activity", "system"];
   const VIEW_LABELS = {
     chat: "Chat",
-    day: "Log Pose",
-    business: "Bounties",
-    activity: "Alerts",
-    system: "Advanced Settings",
+    agents: "Agents",
+    day: "Tasks",
+    business: "Business",
+    activity: "Activity",
+    system: "Settings",
   };
 
   const OP_THEMES = {
@@ -79,6 +80,7 @@
     selectedArchiveThreadId: null,
     chatMessages: [],
     overview: null,
+    agentsData: null,
     dayData: null,
     businessData: null,
     missions: null,
@@ -641,6 +643,41 @@
       bDay.classList.toggle("hidden", dc === 0);
     }
 
+    const bAgents = document.getElementById("badge-agents");
+    if (bAgents && state.agentsData) {
+      const ac = (state.agentsData.agents || []).length;
+      bAgents.textContent = String(ac);
+      bAgents.classList.toggle("hidden", ac === 0);
+    }
+
+    // Plain-English top-bar live status & AI capacity pill
+    const pill = document.getElementById("header-status-pill");
+    const pDot = document.getElementById("header-status-dot");
+    const pTxt = document.getElementById("header-status-text");
+    if (pill && pDot && pTxt) {
+      const econ = ov.economy || {};
+      const cons = econ.rolling_5h_consumption || {};
+      const usedTok = cons.tokens ?? 0;
+      const quotaResting = (counts.quota_recovery_active || 0) > 0 || rawLabel === "PAUSED_QUOTA";
+      const aiTag = quotaResting ? "AI Resting" : "AI Ready";
+      let stateTag = "Idle";
+      let dotCls = "status-dot ok";
+      if (actionablePend > 0) {
+        stateTag = `Needs You (${actionablePend})`;
+        dotCls = "status-dot warn";
+      } else if ((counts.active || 0) > 0 || rawLabel === "RUNNING") {
+        stateTag = `Working (${counts.active || 1})`;
+        dotCls = "status-dot ok";
+      } else if (ctrl.stopped_by_founder || ctrl.paused) {
+        stateTag = "Paused";
+        dotCls = "status-dot warn";
+      }
+      pDot.className = dotCls;
+      pTxt.textContent = `${stateTag} · ${aiTag}`;
+      pill.title = `${stateTag} · ${aiTag} · ${usedTok} tokens used (5h free window, $0.00)`;
+      pill.dataset.targetView = actionablePend > 0 ? "activity" : "system";
+    }
+
     syncLivePresenceMarks();
   }
 
@@ -1050,6 +1087,27 @@
 
   async function startNewConversation() {
     try {
+      const emptyExisting = (state.threads || []).find(
+        (t) =>
+          t.lane === "personal" &&
+          Number(t.message_count || 0) === 0 &&
+          /^New conversation$/i.test(String(t.title || "").trim())
+      );
+      if ((state.chatMessages || []).length === 0 && state.activeThreadId) {
+        await switchView("chat");
+        document.querySelector("textarea.composer-textarea")?.focus();
+        return;
+      }
+      if (emptyExisting) {
+        state.activeThreadId = emptyExisting.thread_id;
+        state.chatMessages = [];
+        state.composerDraft = "";
+        state.dictationReviewReady = false;
+        await loadChat();
+        await switchView("chat");
+        document.querySelector("textarea.composer-textarea")?.focus();
+        return;
+      }
       const created = await apiFetch("/api/chat/threads", {
         method: "POST",
         body: JSON.stringify({ title: "New conversation", lane: "personal" }),
@@ -1060,6 +1118,7 @@
       state.dictationReviewReady = false;
       await loadChat();
       await switchView("chat");
+      document.querySelector("textarea.composer-textarea")?.focus();
     } catch (err) {
       showToast(err.message, true);
     }
@@ -1604,6 +1663,41 @@
     head.appendChild(backBtn);
     pane.appendChild(head);
 
+    // Plain-English Status & AI Capacity summary right at top
+    const ov = state.overview || {};
+    const ovCounts = ov.counts || {};
+    const pendCount = (ovCounts.actionable_pending_proposals ?? ovCounts.pending_proposals ?? 0) + (ovCounts.pending_subtask_gates || 0);
+    const quotaResting = (ovCounts.quota_recovery_active || 0) > 0;
+    const statusCard = el("div", "surface");
+    statusCard.appendChild(el("h2", "surface-title", "Status & AI Capacity"));
+    const statusGrid = el("div", "stack-gap");
+    statusGrid.appendChild(
+      el(
+        "div",
+        "muted-copy",
+        pendCount > 0
+          ? `Current state: Waiting for you on ${pendCount} approval(s) in Activity.`
+          : (ovCounts.active || 0) > 0
+          ? `Current state: Working on ${ovCounts.active} background task(s).`
+          : "Current state: Idle and ready for your requests."
+      )
+    );
+    statusGrid.appendChild(
+      el(
+        "div",
+        "muted-copy",
+        `AI Capacity: ${quotaResting ? "Resting (cooldown)" : "Available"} · ${cons.tokens ?? 0} tokens used (5h free window) · $0.00 spent.`
+      )
+    );
+    statusCard.appendChild(statusGrid);
+    if (pendCount > 0) {
+      const goAct = el("button", "btn btn-accent btn-sm", `Open Activity (${pendCount})`);
+      goAct.type = "button";
+      goAct.addEventListener("click", () => switchView("activity"));
+      statusCard.appendChild(goAct);
+    }
+    pane.appendChild(statusCard);
+
     // 1. Clean General & Appearance Card (ChatGPT-style clean toggles)
     const appCard = el("div", "surface");
     const appHead = el("div", "surface-head");
@@ -1944,6 +2038,158 @@
     if (state.activeView === "chat") renderChat();
   }
 
+  /* 2. AGENTS (SPECIALIST AI WORKERS — INTERACT & SEE WHAT THEY DID) */
+  function renderAgents() {
+    const pane = document.getElementById("view-agents");
+    if (!pane) return;
+    clearNode(pane);
+    const data = state.agentsData || { agents: [] };
+    const agents = data.agents || [];
+
+    const head = el("div", "surface-head");
+    head.appendChild(el("h1", "section-heading", "Agents"));
+    const hint = el("span", "pill", `${agents.length} agent${agents.length === 1 ? "" : "s"}`);
+    head.appendChild(hint);
+    pane.appendChild(head);
+
+    // Create Agent Form
+    const createCard = el("form", "surface");
+    createCard.appendChild(el("h2", "surface-title", "Create a Specialist Agent"));
+    const formRow = el("div", "quick-add-row");
+    const nameIn = document.createElement("input");
+    nameIn.className = "input";
+    nameIn.placeholder = "Agent name (e.g. Gmail Outreach)";
+    nameIn.required = true;
+    const roleIn = document.createElement("input");
+    roleIn.className = "input";
+    roleIn.placeholder = "What should it do? (e.g. Find website clients & draft emails)";
+    roleIn.required = true;
+    const mkBtn = el("button", "btn btn-accent btn-sm", "Create Agent");
+    mkBtn.type = "submit";
+    formRow.appendChild(nameIn);
+    formRow.appendChild(roleIn);
+    formRow.appendChild(mkBtn);
+    createCard.appendChild(formRow);
+    createCard.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      if (!nameIn.value.trim()) return;
+      try {
+        await apiFetch("/api/agents", {
+          method: "POST",
+          body: JSON.stringify({ name: nameIn.value.trim(), role: roleIn.value.trim() }),
+        });
+        nameIn.value = "";
+        roleIn.value = "";
+        await loadAgents();
+        showToast("Agent created.");
+      } catch (err) {
+        showToast(err.message, true);
+      }
+    });
+    pane.appendChild(createCard);
+
+    if (!agents.length) {
+      const empty = el("div", "surface");
+      empty.appendChild(
+        el("div", "muted-copy", "No specialist agents created yet. Create one above or tell MILO in Chat (e.g. \"create an agent for my gmail outreach\").")
+      );
+      pane.appendChild(empty);
+      return;
+    }
+
+    const grid = el("div", "agents-grid");
+    for (const a of agents) {
+      const card = el("div", "surface agent-card");
+      const top = el("div", "row-between");
+      const titleWrap = el("div", "");
+      titleWrap.appendChild(el("strong", "", a.name));
+      titleWrap.appendChild(el("div", "muted-copy", a.role || "Specialist Agent"));
+      top.appendChild(titleWrap);
+
+      const rightTop = el("div", "row-gap");
+      rightTop.appendChild(el("span", "pill", `${a.run_count || 0} run${(a.run_count || 0) === 1 ? "" : "s"}`));
+      const delA = el("button", "btn btn-subtle btn-xs", "×");
+      delA.type = "button";
+      delA.title = "Remove agent";
+      delA.addEventListener("click", async () => {
+        try {
+          await apiFetch(`/api/agents/${encodeURIComponent(a.name)}`, { method: "DELETE" });
+          await loadAgents();
+          showToast("Agent removed.");
+        } catch (err) {
+          showToast(err.message, true);
+        }
+      });
+      rightTop.appendChild(delA);
+      top.appendChild(rightTop);
+      card.appendChild(top);
+
+      // Activity / What it has done
+      const histWrap = el("div", "agent-history-list");
+      const hist = (a.history || []).slice(-4).reverse();
+      if (!hist.length && !a.last_task_note) {
+        histWrap.appendChild(el("div", "subtle-id", "No tasks run yet."));
+      } else if (hist.length) {
+        for (const h of hist) {
+          const item = el("div", "row-item");
+          item.appendChild(el("strong", "", h.task || "Task"));
+          if (h.result) item.appendChild(el("div", "muted-copy", h.result));
+          histWrap.appendChild(item);
+        }
+      } else {
+        const item = el("div", "row-item");
+        item.appendChild(el("strong", "", a.last_task_note));
+        if (a.last_result) item.appendChild(el("div", "muted-copy", a.last_result));
+        histWrap.appendChild(item);
+      }
+      card.appendChild(histWrap);
+
+      // Direct interaction bar
+      const runForm = el("form", "agent-run-row");
+      const taskIn = document.createElement("input");
+      taskIn.className = "input";
+      taskIn.placeholder = `Tell ${a.name} what to do...`;
+      const runBtn = el("button", "btn btn-accent btn-sm", "Run");
+      runBtn.type = "submit";
+      runForm.appendChild(taskIn);
+      runForm.appendChild(runBtn);
+      runForm.addEventListener("submit", async (e) => {
+        e.preventDefault();
+        const t = taskIn.value.trim();
+        if (!t) return;
+        runBtn.disabled = true;
+        runBtn.textContent = "Running...";
+        try {
+          await apiFetch(`/api/agents/${encodeURIComponent(a.name)}/run`, {
+            method: "POST",
+            body: JSON.stringify({ task: t }),
+          });
+          taskIn.value = "";
+          await loadAgents();
+          showToast(`${a.name} completed task.`);
+        } catch (err) {
+          showToast(err.message, true);
+        } finally {
+          runBtn.disabled = false;
+          runBtn.textContent = "Run";
+        }
+      });
+      card.appendChild(runForm);
+      grid.appendChild(card);
+    }
+    pane.appendChild(grid);
+  }
+
+  async function loadAgents() {
+    try {
+      state.agentsData = await apiFetch("/api/agents");
+    } catch {
+      state.agentsData = { agents: [] };
+    }
+    updateHeaderAndBadges(state.overview);
+    if (state.activeView === "agents") renderAgents();
+  }
+
   async function loadDay() {
     state.dayData = await apiFetch("/api/companion/day");
     updateHeaderAndBadges(state.overview);
@@ -1984,6 +2230,7 @@
   async function refreshActiveView() {
     const loaders = {
       chat: loadChat,
+      agents: loadAgents,
       day: loadDay,
       business: loadBusiness,
       activity: loadActivity,
@@ -2022,6 +2269,10 @@
       btn.addEventListener("click", () => switchView(btn.dataset.view));
     }
     document.getElementById("btn-home-brand").addEventListener("click", () => switchView("chat"));
+    const statusPill = document.getElementById("header-status-pill");
+    if (statusPill) {
+      statusPill.addEventListener("click", () => switchView(statusPill.dataset.targetView || "system"));
+    }
     document.getElementById("btn-new-chat").addEventListener("click", startNewConversation);
     const newProjBtn = document.getElementById("btn-new-project");
     if (newProjBtn) {
@@ -2330,7 +2581,7 @@
       if (tag === "input" || tag === "textarea" || tag === "select") return;
       if (e.key === "[") toggleSidebar();
       if (e.key.toLowerCase() === "f") toggleFocusMode();
-      if (e.key >= "1" && e.key <= "5") switchView(VIEW_ORDER[Number(e.key) - 1]);
+      if (e.key >= "1" && e.key <= "6") switchView(VIEW_ORDER[Number(e.key) - 1]);
     });
 
     document.getElementById("unlock-form").addEventListener("submit", async (e) => {
@@ -2343,7 +2594,7 @@
         });
         state.csrfToken = res.csrf_token;
         document.getElementById("unlock-overlay").classList.add("hidden");
-        await Promise.all([loadVoiceCapabilities(), loadDay().catch(() => null), refreshActiveAndOverview()]);
+        await Promise.all([loadVoiceCapabilities(), loadDay().catch(() => null), loadAgents().catch(() => null), refreshActiveAndOverview()]);
       } catch (err) {
         showToast(err.message, true);
       }
@@ -2354,7 +2605,7 @@
       state.csrfToken = sess.csrf_token || "";
       const hashView = window.location.hash.replace(/^#/, "");
       const target = hashView && VIEW_LABELS[hashView] ? hashView : "chat";
-      await Promise.all([loadVoiceCapabilities(), loadDay().catch(() => null)]);
+      await Promise.all([loadVoiceCapabilities(), loadDay().catch(() => null), loadAgents().catch(() => null)]);
       await switchView(target);
       await loadOverview();
     } catch {

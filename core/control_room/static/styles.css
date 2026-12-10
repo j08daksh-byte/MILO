@@ -3128,3 +3128,51 @@ body.op-calm-mode .op-water-flow {
   color: #f87171;
   background: rgba(248, 113, 113, 0.12);
 }
+
+.header-status-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 5px 11px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.08);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  color: #e2e8f0;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background 140ms ease, border-color 140ms ease;
+}
+
+.header-status-pill:hover {
+  background: rgba(255, 255, 255, 0.14);
+  border-color: rgba(255, 255, 255, 0.25);
+}
+
+.agents-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(320px, 1fr));
+  gap: 14px;
+}
+
+.agent-card {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.agent-history-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.agent-run-row {
+  display: flex;
+  gap: 8px;
+  margin-top: auto;
+}
+
+.agent-run-row .input {
+  flex: 1 1 auto;
+}
