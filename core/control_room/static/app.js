@@ -91,6 +91,9 @@
     chatMessages: [],
     overview: null,
     agentsData: null,
+    activeAgentChatName: null,
+    agentChatData: null,
+    agentChatInFlight: false,
     dayData: null,
     businessData: null,
     missions: null,
@@ -1102,7 +1105,9 @@
         const openAgBtn = el("button", "btn btn-accent btn-sm", "Open Agents & Run");
         openAgBtn.type = "button";
         openAgBtn.addEventListener("click", () => {
+          state.activeAgentChatName = m.metadata.name;
           switchView("agents");
+          openAgentChat(m.metadata.name);
         });
         agCard.appendChild(openAgBtn);
         turn.appendChild(agCard);
@@ -2909,8 +2914,30 @@
 
     const head = el("div", "surface-head");
     head.appendChild(el("h1", "section-heading", "Agents"));
-    const hint = el("span", "pill", `${agents.length} agent${agents.length === 1 ? "" : "s"}`);
-    head.appendChild(hint);
+    const headRight = el("div", "row-gap");
+    const hasOutreachAg = agents.some((a) => a.name === "client_outreach_agent");
+    if (!hasOutreachAg) {
+      const quickOutBtn = el("button", "btn btn-accent btn-sm", "+ Client Outreach Agent");
+      quickOutBtn.type = "button";
+      quickOutBtn.addEventListener("click", async () => {
+        try {
+          await apiFetch("/api/agents", {
+            method: "POST",
+            body: JSON.stringify({
+              name: "client_outreach_agent",
+              role: "Dedicated Client Outreach & Reply Manager",
+              capabilities: ["prospect_discovery", "personalized_cold_email", "reply_triage", "shortlist_followup"],
+            }),
+          });
+          await loadAgents();
+          await openAgentChat("client_outreach_agent");
+          showToast("Dedicated Client Outreach Agent ready.");
+        } catch (err) { showToast(err.message, true); }
+      });
+      headRight.appendChild(quickOutBtn);
+    }
+    headRight.appendChild(el("span", "pill", `${agents.length} agent${agents.length === 1 ? "" : "s"}`));
+    head.appendChild(headRight);
     pane.appendChild(head);
 
     // Create Agent Form
@@ -2968,6 +2995,10 @@
       top.appendChild(titleWrap);
 
       const rightTop = el("div", "row-gap");
+      const chatAgBtn = el("button", "btn btn-accent btn-xs", "Open Chat");
+      chatAgBtn.type = "button";
+      chatAgBtn.addEventListener("click", () => openAgentChat(a.name));
+      rightTop.appendChild(chatAgBtn);
       rightTop.appendChild(el("span", "pill", `${a.run_count || 0} run${(a.run_count || 0) === 1 ? "" : "s"}`));
       const delA = el("button", "btn btn-subtle btn-xs", "×");
       delA.type = "button";
@@ -3059,7 +3090,125 @@
       card.appendChild(runForm);
       grid.appendChild(card);
     }
+    if (state.activeAgentChatName && state.agentChatData && state.agentChatData.agent?.name === state.activeAgentChatName) {
+      const acd = state.agentChatData;
+      const agObj = acd.agent || {};
+      const mem = acd.memory || {};
+      const ost = acd.outreach_status || {};
+      const chatPanel = el("div", "surface agent-chat-panel stack-gap");
+      const cpHead = el("div", "surface-head");
+      const cpTitleWrap = el("div", "");
+      cpTitleWrap.appendChild(el("h2", "surface-title", `Dedicated Chat · ${agObj.name}`));
+      cpTitleWrap.appendChild(
+        el(
+          "div",
+          "subtle-id",
+          `Sender: ${mem.sender_name || "Daksh Jain"} · Region: ${mem.target_region || "Indore"} · ${ost.prospects_discovered_count || 0} prospects · ${ost.pending_drafts_count || 0} drafts · ${ost.shortlisted_count || 0} warm replies`
+        )
+      );
+      cpHead.appendChild(cpTitleWrap);
+      const cpBtns = el("div", "row-gap");
+      const closeCp = el("button", "btn btn-subtle btn-xs", "Close Chat");
+      closeCp.type = "button";
+      closeCp.addEventListener("click", () => {
+        state.activeAgentChatName = null;
+        state.agentChatData = null;
+        renderAgents();
+      });
+      cpBtns.appendChild(closeCp);
+      cpHead.appendChild(cpBtns);
+      chatPanel.appendChild(cpHead);
+
+      const quickStrip = el("div", "chat-followup-chips");
+      for (const [qLbl, qMsg] of [
+        ["Check Replies", "koi reply aaya? check replies"],
+        ["Find Clothing & Namkeen", "find 20 clothing brand and namkeen prospects in Indore"],
+        ["Approve & Send Drafts", "i APPROVE send them emails"],
+      ]) {
+        const qb = el("button", "chat-followup-chip", qLbl);
+        qb.type = "button";
+        qb.addEventListener("click", () => sendAgentChatMessage(agObj.name, qMsg));
+        quickStrip.appendChild(qb);
+      }
+      chatPanel.appendChild(quickStrip);
+
+      const msgStream = el("div", "agent-chat-stream");
+      const msgs = acd.messages || [];
+      if (!msgs.length) {
+        msgStream.appendChild(
+          el(
+            "div",
+            "muted-copy",
+            "Tell this agent your exact pitch rules (sender name, target niches, WhatsApp/call CTA), ask it to find clients, send cold emails, or ask 'koi reply aaya?'."
+          )
+        );
+      } else {
+        for (const cm of msgs) {
+          const bbl = el("div", `turn ${cm.role === "founder" ? "turn-founder" : "turn-milo"}`);
+          const bMeta = el("div", "turn-meta");
+          bMeta.appendChild(el("span", "turn-sender", cm.role === "founder" ? "Daksh" : agObj.name));
+          bMeta.appendChild(el("span", "subtle-id", formatTime(cm.created_at)));
+          bbl.appendChild(bMeta);
+          const bBody = el("div", "turn-body");
+          renderRichText(bBody, cm.content);
+          bbl.appendChild(bBody);
+          msgStream.appendChild(bbl);
+        }
+      }
+      chatPanel.appendChild(msgStream);
+
+      const acForm = el("form", "agent-run-row");
+      const acIn = document.createElement("input");
+      acIn.className = "input";
+      acIn.placeholder = `Talk to ${agObj.name} (e.g. "Mera naam Daksh Jain rakho", "koi reply aaya?", "i APPROVE")...`;
+      acIn.disabled = Boolean(state.agentChatInFlight);
+      const acSend = el("button", "btn btn-accent btn-sm", state.agentChatInFlight ? "Working..." : "Send");
+      acSend.type = "submit";
+      acSend.disabled = Boolean(state.agentChatInFlight);
+      acForm.appendChild(acIn);
+      acForm.appendChild(acSend);
+      acForm.addEventListener("submit", async (e) => {
+        e.preventDefault();
+        const val = acIn.value.trim();
+        if (!val || state.agentChatInFlight) return;
+        acIn.value = "";
+        await sendAgentChatMessage(agObj.name, val);
+      });
+      chatPanel.appendChild(acForm);
+      pane.appendChild(chatPanel);
+      requestAnimationFrame(() => {
+        msgStream.scrollTop = msgStream.scrollHeight;
+      });
+    }
     pane.appendChild(grid);
+  }
+
+  async function openAgentChat(agentName) {
+    state.activeAgentChatName = agentName;
+    try {
+      state.agentChatData = await apiFetch(`/api/agents/${encodeURIComponent(agentName)}/chat`);
+      if (state.activeView === "agents") renderAgents();
+    } catch (err) {
+      showToast(err.message, true);
+    }
+  }
+
+  async function sendAgentChatMessage(agentName, text) {
+    if (state.agentChatInFlight) return;
+    state.agentChatInFlight = true;
+    if (state.activeView === "agents") renderAgents();
+    try {
+      await apiFetch(`/api/agents/${encodeURIComponent(agentName)}/chat`, {
+        method: "POST",
+        body: JSON.stringify({ message: text, allow_ai: Boolean(state.allowAi) }),
+      });
+      await Promise.all([openAgentChat(agentName), loadAgents()]);
+    } catch (err) {
+      showToast(err.message, true);
+    } finally {
+      state.agentChatInFlight = false;
+      if (state.activeView === "agents") renderAgents();
+    }
   }
 
   async function loadAgents() {

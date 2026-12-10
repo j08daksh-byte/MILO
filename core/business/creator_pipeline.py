@@ -252,6 +252,15 @@ class AgentOrchestrator:
                 "last_task_note": None,
                 "last_result": None,
                 "history": [],
+                "memory": {
+                    "sender_name": "Daksh Jain",
+                    "pitch_instructions": "",
+                    "target_niches": [],
+                    "target_region": "Indore",
+                    "excluded_niches": ["medical store", "pharmacy", "photocopy"],
+                    "contact_cta": "Reply to connect on call or WhatsApp",
+                    "chat_history": [],
+                },
                 "created_at": _utc_now_iso(),
                 "updated_at": _utc_now_iso(),
             }
@@ -360,4 +369,239 @@ class AgentOrchestrator:
             "total": len(agents),
             "active": sum(1 for a in agents if a.get("status") == "ACTIVE"),
             "agents": agents,
+        }
+
+    def get_agent_chat(self, name: str) -> Dict[str, Any]:
+        clean_name = re.sub(r"[^a-z0-9_-]+", "_", str(name or "").strip().lower()).strip("_")
+        with cross_process_file_lock(self.lock_path):
+            data = self._load()
+            agent = next((a for a in data["agents"] if a.get("name") == clean_name), None)
+            if not agent:
+                raise KeyError(f"Agent '{clean_name}' not found.")
+            mem = dict(agent.get("memory") or {})
+        from .marketing_engine import ClientOutreachEngine
+        from ..security.local_credential_store import LocalCredentialStore
+        out_status = ClientOutreachEngine(self.ws).get_status()
+        mail_cfg = LocalCredentialStore(self.ws).get_mail_config(include_secret=False)
+        return {
+            "agent": dict(agent),
+            "memory": mem,
+            "messages": list(mem.get("chat_history") or []),
+            "outreach_status": out_status,
+            "mail_config": mail_cfg,
+        }
+
+    def chat_with_agent(self, name: str, *, message: str, allow_ai: bool = False) -> Dict[str, Any]:
+        """Conversational dedicated workspace for a specialist agent with persistent memory."""
+        clean_name = re.sub(r"[^a-z0-9_-]+", "_", str(name or "").strip().lower()).strip("_")
+        msg_clean = " ".join(str(message or "").strip().split())
+        if not msg_clean:
+            raise ValueError("Message cannot be empty.")
+        low = msg_clean.lower()
+        now_iso = _utc_now_iso()
+
+        with cross_process_file_lock(self.lock_path):
+            data = self._load()
+            agent = next((a for a in data["agents"] if a.get("name") == clean_name), None)
+            if not agent:
+                raise KeyError(f"Agent '{clean_name}' not found.")
+            mem = agent.setdefault("memory", {
+                "sender_name": "Daksh Jain",
+                "pitch_instructions": "",
+                "target_niches": [],
+                "target_region": "Indore",
+                "excluded_niches": ["medical store", "pharmacy", "photocopy"],
+                "contact_cta": "Reply to connect on call or WhatsApp",
+                "chat_history": [],
+            })
+            hist = list(mem.get("chat_history") or [])
+            hist.append({"role": "founder", "content": msg_clean, "created_at": now_iso})
+
+            # Learn persistent rules/preferences from Daksh's message automatically
+            learned_notes: List[str] = []
+            m_name = re.search(r"(?:my\s+name\s+(?:is|add)|in\s+my\s+name\s+add|sender\s*name\s*[:=])\s+([A-Z][a-z]+(?:\s+[A-Z][a-z]+)?)", msg_clean)
+            if m_name:
+                mem["sender_name"] = m_name.group(1).strip()
+                learned_notes.append(f"Sender name = **{mem['sender_name']}**")
+            if any(k in low for k in ("freelancer team", "freelance", "no need for agency", "digital presence", "competitor", "compeltiters", "minimal cost", "no website and nothing")):
+                mem["pitch_instructions"] = msg_clean[:500]
+                learned_notes.append("Saved custom freelancer-team pitch & no-link/no-number rule")
+            if any(k in low for k in ("call or wp", "whatsapp", "connect with call", "reply to this")):
+                mem["contact_cta"] = "Reply to connect on call or WhatsApp"
+                learned_notes.append("CTA = **Reply to connect on call or WhatsApp**")
+
+            found_niches = [n for n in ("clothing brand", "clothing", "namkeen", "sweets", "snacks", "bakery", "jewellery", "fashion", "apparel", "handicraft", "furniture") if n in low]
+            if found_niches:
+                mem["target_niches"] = list(dict.fromkeys(list(mem.get("target_niches") or []) + found_niches))[:8]
+                learned_notes.append(f"Target niches = **{', '.join(mem['target_niches'])}**")
+            if any(x in low for x in ("not medical", "no medical", "avoid medical", "medical store and boutique will not")):
+                ex = list(mem.get("excluded_niches") or [])
+                for item in ("medical store", "pharmacy", "boutique"):
+                    if item in low and item not in ex:
+                        ex.append(item)
+                mem["excluded_niches"] = ex
+                learned_notes.append(f"Excluded = {', '.join(ex)}")
+            m_reg = re.search(r"\b(?:in|of|around)\s+(indore|jaipur|pune|mumbai|delhi|bangalore|ahmedabad|surat|india|global)\b", low)
+            if m_reg:
+                mem["target_region"] = "global" if m_reg.group(1) == "global" else m_reg.group(1).title()
+
+            is_outreach_agent = any(
+                k in f"{clean_name} {agent.get('role', '')} {' '.join(agent.get('capabilities') or [])}".lower()
+                for k in ("outreach", "client", "mail", "email", "lead", "prospect", "sales")
+            )
+
+            reply_text = ""
+            if is_outreach_agent:
+                from .marketing_engine import ClientOutreachEngine
+                from ..connectors.remote_and_mail_bridge import ImapInboxWatcher
+                from ..security.local_credential_store import LocalCredentialStore
+
+                eng = ClientOutreachEngine(self.ws)
+                mail_cfg = LocalCredentialStore(self.ws).get_mail_config(include_secret=False)
+                st = eng.get_status()
+                sender = str(mem.get("sender_name") or "Daksh Jain")
+
+                is_check_replies = bool(re.search(r"\b(reply|replies|inbox|shortlist|warm|kiska\s+reply|koi\s+reply)\b", low)) and not ("approve" in low or "send" in low)
+                is_approve_send = bool(re.search(r"\b(i\s+approve|approve|send\s+(?:them|emails?|mails?|drafts?)|cold\s*mail\s+(?:kar|bhejo|send))\b", low))
+                is_find_ask = bool(re.search(r"\b(find|search|scan|dhund|nikal|prospects?|leads?|30)\b", low)) and not is_approve_send
+
+                if is_check_replies:
+                    poll_err = ""
+                    if mail_cfg.get("configured"):
+                        try:
+                            poll_res = ImapInboxWatcher(self.ws).poll_live_imap(limit=15)
+                        except Exception as imap_exc:
+                            poll_res = {"status": "IMAP_ERROR", "results": []}
+                            poll_err = str(imap_exc)[:160]
+                    else:
+                        poll_res = {"status": "AWAITING_IMAP_CONFIG", "results": []}
+                    warm = eng.get_shortlisted_leads()
+                    pending_d = st.get("pending_drafts") or []
+                    lines = ["**Inbox & Shortlist Update:**"]
+                    if poll_err:
+                        lines.append(f"- Gmail IMAP check hit an auth/connection error (`{poll_err}`). Please verify your 16-char App Password in **Business -> Gmail Auto-Send Setup**.")
+                    elif poll_res.get("status") == "AWAITING_IMAP_CONFIG":
+                        lines.append("- Gmail IMAP abhi connect nahi hai (`Business -> Gmail Auto-Send Setup` mein App Password save karte hi main live replies read kar paunga).")
+                    else:
+                        lines.append(f"- Live Gmail inbox checked (`{poll_res.get('processed_count', 0)}` new message(s) processed).")
+                    if warm:
+                        lines.append(f"- **Warm Replies ({len(warm)}):** Inka reply aaya hai — ab inke saath call/WhatsApp schedule kar sakte hain:")
+                        for w in warm[:8]:
+                            lines.append(f"  - **{w.get('company') or w.get('email')}** (`{w.get('email')}`) — `{w.get('classification')}`")
+                    else:
+                        lines.append("- Abhi tak koi positive client reply shortlist nahi hua hai.")
+                    if pending_d:
+                        lines.append(f"- **Ready to Cold Mail ({len(pending_d)}):** Yeh drafts send karne ke liye ready hain — bolo **`i APPROVE`** to main Gmail se bhej dunga:")
+                        for dr in pending_d[:5]:
+                            lines.append(f"  - `{dr.get('to_email')}` — *{dr.get('subject')}*")
+                    reply_text = "\n".join(lines)
+                elif is_approve_send:
+                    # Update any pending drafts with Daksh's saved sender name & pitch rules, then send!
+                    pending_d = list(st.get("pending_drafts") or [])
+                    if not pending_d:
+                        leads_dict = eng._load_json_dict(eng.leads_file)
+                        for em_key, l_rec in list(leads_dict.items())[:10]:
+                            try:
+                                custom_body = (
+                                    f"Hi {l_rec.get('company', 'Team')},\n\n"
+                                    f"We are a freelancer team helping local businesses build their online presence and stand out cleanly against competitors on Google.\n\n"
+                                    f"If you'd like, just reply to this email to connect on call or WhatsApp — happy to share a quick plan.\n\n"
+                                    f"Best,\n{sender}"
+                                )
+                                d_new = eng.draft_cold_email(lead_email=em_key, value_proposition="digital presence & competitor edge")
+                                # Update body with personalized pitch rules
+                                q_all = eng._load_json_dict(eng.queue_file)
+                                if d_new["draft_id"] in q_all:
+                                    q_all[d_new["draft_id"]]["body"] = custom_body
+                                    _atomic_write_json(eng.queue_file, q_all)
+                                pending_d.append(q_all[d_new["draft_id"]])
+                            except Exception:
+                                pass
+                    if not pending_d:
+                        reply_text = (
+                            "Abhi queue mein koi verified email address wala lead nahi hai (jo prospects mile unme se zyadatar ne public email list nahi kiya).\n\n"
+                            "- **Kya karein:** Mujhe bolo **`find clothing brands in Indore with email`** ya koi email paste karo, main turant personalized draft banakar send kar dunga."
+                        )
+                    elif not mail_cfg.get("configured"):
+                        reply_text = (
+                            f"**{len(pending_d)} draft(s) personalized with `{sender}`** ready hain, par aapka **Gmail App Password** abhi save nahi hai.\n\n"
+                            "- **Ek baar setup karo:** **Business -> Client Outreach & Leads -> Gmail Auto-Send Setup** mein apna Gmail + 16-char App Password save karo, phir yahin **`send`** bolna — main sabhi email leads ko automatic bhej dunga!"
+                        )
+                    else:
+                        sent_ok, failed_cnt = 0, 0
+                        for dr in pending_d[:15]:
+                            try:
+                                r_send = eng.approve_and_send_draft(dr["draft_id"], founder_approved=True)
+                                if r_send.get("sent"):
+                                    sent_ok += 1
+                                else:
+                                    failed_cnt += 1
+                            except Exception:
+                                failed_cnt += 1
+                        reply_text = (
+                            f"**Done — `{sent_ok}` email(s) Gmail se bhej diye!**"
+                            + (f" ({failed_cnt} could not send right now.)" if failed_cnt else "")
+                            + "\n\nMain replies monitor karunga aur jo log reply karenge unhe yahin **Shortlisted** mein dikha dunga."
+                        )
+                elif is_find_ask:
+                    niches = mem.get("target_niches") or ["clothing brands", "namkeen & food brands"]
+                    niche_str = ", ".join(niches[:3])
+                    region = str(mem.get("target_region") or "Indore")
+                    m_cnt = re.search(r"\b(\d{1,2})\b", low)
+                    lim = max(8, min(30, int(m_cnt.group(1)))) if m_cnt else 15
+                    disc = eng.discover_website_prospects(
+                        niche=niche_str,
+                        region=region,
+                        scope="international" if region.lower() == "global" else "local",
+                        limit=lim,
+                    )
+                    staged = 0
+                    for p in disc.get("prospects", []):
+                        for em in (p.get("public_emails") or [])[:1]:
+                            try:
+                                eng.register_leads([{"company": p["company"], "email": em, "source": f"agent:{clean_name}"}])
+                                d_obj = eng.draft_cold_email(lead_email=em, value_proposition=f"digital presence & growth for {p['company']}")
+                                q_all = eng._load_json_dict(eng.queue_file)
+                                if d_obj["draft_id"] in q_all:
+                                    q_all[d_obj["draft_id"]]["body"] = (
+                                        f"Hi {p['company']} Team,\n\n"
+                                        f"We are a freelancer team helping growing {niche_str} brands build a strong digital presence so customers find you ahead of competitors.\n\n"
+                                        f"Reply to this email if you'd like to connect on call or WhatsApp — happy to share a quick sample.\n\n"
+                                        f"Best,\n{sender}"
+                                    )
+                                    _atomic_write_json(eng.queue_file, q_all)
+                                staged += 1
+                            except Exception:
+                                pass
+                    lines = [f"**Scanned `{disc['discovered_count']}` `{niche_str}` prospect(s) in `{region}`** (`{disc['emails_found_count']}` with public email, `{staged}` personalized draft(s) saved as `{sender}`):"]
+                    for idx_p, p in enumerate(disc.get("prospects", [])[:10], 1):
+                        ct = (p.get("public_emails") or [p.get("phone") or p.get("url") or "no email exposed"])[0]
+                        lines.append(f"{idx_p}. **{p['company']}** · `{p['site_gap']}` (`{ct}`)")
+                    lines.append("\n- Ab bolo **`i APPROVE`** to jin leads ke emails mile hain unko Gmail se bhej dunga, ya **`check replies`** bolo to inbox check karunga!")
+                    reply_text = "\n".join(lines)
+                else:
+                    reply_text = (
+                        (f"**Memory updated:** {'; '.join(learned_notes)}.\n\n" if learned_notes else "")
+                        + f"**Current Settings (`{clean_name}`):**\n"
+                        f"- **Sender:** {sender}\n"
+                        f"- **Target Niches:** {', '.join(mem.get('target_niches') or ['clothing brands, namkeen, e-commerce'])}\n"
+                        f"- **Region:** {mem.get('target_region') or 'Indore'}\n"
+                        f"- **Pipeline:** {st['prospects_discovered_count']} prospects · {st['leads_count']} email leads · {st['pending_drafts_count']} drafts ready · {st['shortlisted_count']} warm replies\n\n"
+                        "Bolo: **`find clothing and namkeen brands in Indore`**, **`i APPROVE`**, ya **`koi reply aaya?`**!"
+                    )
+            else:
+                res = self.run_agent_task(clean_name, task_text=msg_clean, allow_ai=allow_ai)
+                reply_text = res.get("output") or f"Completed: {msg_clean}"
+
+            hist.append({"role": "agent", "content": reply_text, "created_at": _utc_now_iso()})
+            mem["chat_history"] = hist[-60:]
+            agent["memory"] = mem
+            agent["updated_at"] = _utc_now_iso()
+            self._save(data)
+
+        return {
+            "agent": dict(agent),
+            "reply": reply_text,
+            "messages": list(mem["chat_history"]),
+            "memory": dict(mem),
         }

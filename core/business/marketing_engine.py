@@ -541,19 +541,20 @@ class ClientOutreachEngine:
             # 1. Real local physical businesses via OpenStreetMap Nominatim (free, $0.00, no CAPTCHA)
             nom_terms = []
             low_niche = clean_niche.lower()
-            for kw in ("boutique", "store", "shop", "bakery", "cafe", "restaurant", "clinic", "jewellery", "furniture", "salon", "studio", "electronics"):
+            for kw in ("clothing", "fashion", "apparel", "namkeen", "sweets", "snacks", "bakery", "jewellery", "handicraft", "boutique", "furniture", "electronics", "cafe", "restaurant", "clinic", "store", "shop"):
                 if kw in low_niche and kw not in nom_terms:
                     nom_terms.append(kw)
             if not nom_terms:
-                nom_terms = ["boutique", "store", "shop", "cafe"]
+                nom_terms = ["clothing", "bakery", "boutique", "store"]
+            skip_medical = not any(m in low_niche for m in ("medical", "clinic", "dental", "doctor", "pharmacy", "hospital"))
             for term in nom_terms[:3]:
                 if len(items) >= max_results:
                     break
                 try:
-                    nom_q = f"{term} {clean_region}" if clean_region.lower() != "local" else term
+                    nom_q = f"{term} {clean_region}" if clean_region.lower() not in ("local", "global", "worldwide") else term
                     nr = requests.get(
                         "https://nominatim.openstreetmap.org/search",
-                        params={"q": nom_q, "format": "json", "extratags": 1, "limit": min(12, max_results)},
+                        params={"q": nom_q, "format": "json", "extratags": 1, "limit": min(15, max_results)},
                         headers={"User-Agent": "MILO-Outreach-Discovery/1.0"},
                         timeout=6.0,
                     )
@@ -561,6 +562,9 @@ class ClientOutreachEngine:
                         for row in nr.json():
                             disp = str(row.get("display_name") or "").strip()
                             cname = disp.split(",")[0].strip()
+                            low_c = f"{cname} {disp}".lower()
+                            if skip_medical and any(bad in low_c for bad in ("medical", "pharmacy", "chemist", "photocopy", "photo copy", "mutton")):
+                                continue
                             if not cname or cname.lower() in seen_keys:
                                 continue
                             seen_keys.add(cname.lower())

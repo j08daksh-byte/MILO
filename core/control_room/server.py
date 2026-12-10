@@ -141,6 +141,11 @@ class AgentRunBody(BaseModel):
     allow_ai: bool = False
 
 
+class AgentChatBody(BaseModel):
+    message: str = Field(..., min_length=1, max_length=4000)
+    allow_ai: bool = False
+
+
 class PortalIntakeBody(BaseModel):
     client_name: str = Field(..., min_length=1, max_length=120)
     company_name: str = Field(..., min_length=1, max_length=120)
@@ -649,6 +654,26 @@ def create_app(
             return AgentOrchestrator(service.ws).run_agent_task(
                 _assert_safe_id(name, "agent"),
                 task_text=body.task.strip(),
+                allow_ai=body.allow_ai,
+            )
+        except Exception as exc:
+            raise _map_domain_error(exc)
+
+    @app.get("/api/agents/{name}/chat")
+    def api_agents_chat_get(name: str):
+        try:
+            from ..business.creator_pipeline import AgentOrchestrator
+            return AgentOrchestrator(service.ws).get_agent_chat(_assert_safe_id(name, "agent"))
+        except Exception as exc:
+            raise _map_domain_error(exc)
+
+    @app.post("/api/agents/{name}/chat")
+    def api_agents_chat_post(name: str, body: AgentChatBody):
+        try:
+            from ..business.creator_pipeline import AgentOrchestrator
+            return AgentOrchestrator(service.ws).chat_with_agent(
+                _assert_safe_id(name, "agent"),
+                message=body.message.strip(),
                 allow_ai=body.allow_ai,
             )
         except Exception as exc:

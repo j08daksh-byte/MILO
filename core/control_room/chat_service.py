@@ -1065,23 +1065,25 @@ class MiloChatService:
                 except Exception:
                     pass
             if not is_capability_ask_only and not is_intro_role and (
-                (has_outreach_goal and has_action_verb and (cand_loc or "dont have website" in lower or "no website" in lower or "on google" in lower or "gmail" in lower or req_limit > 8))
+                (has_outreach_goal and has_action_verb and (cand_loc or "globally" in lower or "worldwide" in lower or "dont have website" in lower or "no website" in lower or "on google" in lower or "gmail" in lower or req_limit > 8))
                 or ("automate" in lower and "on its own" in lower and ctx_is_outreach)
             ):
-                m_nat_outreach = cand_loc or ctx_region or "Indore"
+                if "globally" in lower or "worldwide" in lower or "global" in lower:
+                    m_nat_outreach = "global"
+                else:
+                    m_nat_outreach = cand_loc or ctx_region or "Indore"
         if m_find_clients or m_nat_outreach:
             from ..business.marketing_engine import ClientOutreachEngine
             if m_find_clients:
                 niche = m_find_clients.group(1).strip()
                 region = (m_find_clients.group(2) or "local").strip()
             else:
-                region = str(m_nat_outreach).strip().title()
-                if any(w in lower for w in ("e commers", "e-commerce", "ecommerce", "ecommers", "online store")):
-                    niche = "retail boutiques and local stores needing e-commerce"
-                elif any(w in lower for w in ("clinic", "dental", "doctor", "hospital")):
-                    niche = "clinics and healthcare practices"
-                elif any(w in lower for w in ("restaurant", "cafe", "bakery")):
-                    niche = "restaurants and cafes"
+                region = "global" if str(m_nat_outreach).lower() == "global" else str(m_nat_outreach).strip().title()
+                matched_niches = [k for k in ("clothing", "namkeen", "sweets", "snacks", "bakery", "jewellery", "fashion", "apparel", "ecommerce", "e-commerce", "clinic", "dental", "restaurant", "cafe") if k in lower]
+                if matched_niches:
+                    niche = ", ".join(matched_niches[:4])
+                elif any(w in lower for w in ("e commers", "e-commerce", "ecommerce", "ecommers", "online store")):
+                    niche = "clothing brands, retail stores, and local businesses needing e-commerce"
                 else:
                     niche = "local boutiques, shops, and businesses needing websites"
             scope = "international" if any(w in region.lower() for w in ("usa", "uk", "dubai", "global", "international", "europe", "canada")) else "local"
@@ -1192,10 +1194,42 @@ class MiloChatService:
                 res,
             )
 
+        # Route outreach pitch customization, approvals, and dedicated-agent instructions into persistent Client Outreach Agent
+        is_outreach_agent_directive = bool(
+            re.search(r"\b(?:in\s+my\s+name|freelancer\s+team|i\s+approve|send\s+them\s+emails?|manage\s+replies|only\s+shortlisted|koi\s+reply|cold\s*mail\s+kar)\b", lower)
+            or (
+                any(w in lower for w in ("client", "cold mail", "outreach", "shortlisted", "reply"))
+                and any(w in lower for w in ("write", "add ", "personaliz", "approve", "send", "wp", "whatsapp"))
+            )
+        )
+        if is_outreach_agent_directive:
+            from ..business.creator_pipeline import AgentOrchestrator
+            orch = AgentOrchestrator(self.ws)
+            ag = orch.spawn_agent(
+                name="client_outreach_agent",
+                role="Dedicated Client Outreach & Reply Manager",
+                capabilities=["prospect_discovery", "personalized_cold_email", "reply_triage", "shortlist_followup"],
+            )
+            chat_res = orch.chat_with_agent("client_outreach_agent", message=cleaned, allow_ai=allow_ai)
+            return (
+                chat_res["reply"],
+                "deterministic_agent_created",
+                0,
+                {
+                    "agent_id": ag["agent_id"],
+                    "name": "client_outreach_agent",
+                    "milo_status": "done",
+                    "suggested_actions": [
+                        {"label": "Open Dedicated Outreach Agent Chat", "view": "agents"},
+                        {"label": "Open Business & Gmail Setup", "view": "business"},
+                    ],
+                },
+            )
+
         if re.search(
             r"(?:\b(?:find|get|search)\b.*\b(?:clients?|customers?|costomers|suromers|leads?|prospects?)\b|\b(?:cold\s*e?mail|cold\s*mail|wmail|freelanc\w*)\b.*\b(?:clients?|customers?|costomers|suromers|website|ebsite|shortlist)\b)",
             lower,
-        ):
+        ) and not re.search(r"\b(?:in\s+my\s+name|i\s+approve|freelancer\s+team)\b", lower):
             from ..business.marketing_engine import ClientOutreachEngine
             st = ClientOutreachEngine(self.ws).get_status()
             return (

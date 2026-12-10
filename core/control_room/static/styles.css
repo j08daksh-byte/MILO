@@ -3518,3 +3518,23 @@ body.op-light-glass .chat-followup-chip:hover {
   0%, 100% { opacity: 0.95; }
   50% { opacity: 0.25; }
 }
+
+.agent-chat-panel {
+  margin-bottom: 16px;
+}
+
+.agent-chat-stream {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  max-height: 360px;
+  overflow-y: auto;
+  padding: 10px;
+  border-radius: 12px;
+  border: 1px solid var(--border-hairline);
+  background: rgba(0, 0, 0, 0.22);
+}
+
+body.op-light-glass .agent-chat-stream {
+  background: rgba(255, 255, 255, 0.55);
+}

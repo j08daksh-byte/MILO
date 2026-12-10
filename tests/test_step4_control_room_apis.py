@@ -236,3 +236,24 @@ def test_natural_outreach_agent_creation_and_json_unwrap(tmp_path: Path) -> None
     diag_py = SelfHealerWatchdog(tmp_path).diagnose_and_solve_error("name 'assert_dev_path_contained' is not defined")
     assert "Python" in diag_py["root_cause"] or "NameError" in diag_py["recommended_solution"] or "stack" in diag_py["recommended_solution"]
     assert "app.js" not in diag_py["recommended_solution"]
+
+    # 8. Dedicated Client Outreach Agent chat remembers Daksh Jain, custom pitch, and checks replies without hijack
+    r_cust = chat_svc.handle_user_message(
+        "in my name add Daksh Jain we are a freelancer team helping brands grow digital presence reply to connect on call or wp i APPROVE",
+        allow_ai=False,
+    )
+    assert r_cust["assistant_message"]["mode"] == "deterministic_agent_created"
+    assert r_cust["assistant_message"]["metadata"].get("name") == "client_outreach_agent"
+
+    r_ag_get = cl.get("/api/agents/client_outreach_agent/chat", headers=hdrs)
+    assert r_ag_get.status_code == 200
+    assert r_ag_get.json()["memory"]["sender_name"] == "Daksh Jain"
+
+    r_ag_rep = cl.post("/api/agents/client_outreach_agent/chat", headers=hdrs, json={"message": "koi reply aaya?"})
+    assert r_ag_rep.status_code == 200
+    assert "Inbox & Shortlist Update" in r_ag_rep.json()["reply"]
+
+    # 9. "globally" sets region="global" rather than falling back to Indore
+    with patch.object(ClientOutreachEngine, "discover_website_prospects", return_value=fake_discovery) as mock_glob:
+        chat_svc.handle_user_message("find e-commerce clients globally and draft cold emails", allow_ai=False)
+    assert mock_glob.call_args.kwargs["region"] == "global"
