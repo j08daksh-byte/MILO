@@ -25,6 +25,17 @@ from .models import ContentCalendarItem, ContentFormat, MarketingCampaign
 logger = logging.getLogger("milo.business.marketing")
 
 
+def _is_usable_email(raw_em: str) -> bool:
+    """Reject image/asset filenames, placeholders, and noreply/system addresses."""
+    em_l = str(raw_em or "").strip().lower()
+    if not em_l or "@" not in em_l:
+        return False
+    if em_l.endswith((".png", ".jpg", ".jpeg", ".svg", ".webp", ".gif", ".css", ".js", ".woff", ".woff2")):
+        return False
+    bad_sub = ("noreply", "no-reply", "donotreply", "sentry.", "wixpress.com", "schema.org", "u003e", "example.org", "your@email", "email@email")
+    return not any(b in em_l for b in bad_sub)
+
+
 def _atomic_write_json(path: Path, data: Any) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".mkt_", suffix=".tmp")
@@ -701,7 +712,7 @@ class ClientOutreachEngine:
                             site_gap = "WEAK_OR_UNOPTIMIZED_SITE"
                     for em in email_re.findall(html + " " + snippet):
                         em_low = em.lower()
-                        if not em_low.endswith((".png", ".jpg", ".svg", ".webp")) and em_low not in found_emails:
+                        if _is_usable_email(em_low) and em_low not in found_emails:
                             found_emails.append(em_low)
                     if not found_emails and html:
                         m_contact = _re.search(r"""href=["']([^"']*(?:contact|about|reach)[^"']*)["']""", html, _re.IGNORECASE)
@@ -711,12 +722,12 @@ class ClientOutreachEngine:
                                 sub_f = fetcher(contact_url)
                                 for em in email_re.findall(str(sub_f.get("html") or "")):
                                     em_low = em.lower()
-                                    if not em_low.endswith((".png", ".jpg", ".svg", ".webp")) and em_low not in found_emails:
+                                    if _is_usable_email(em_low) and em_low not in found_emails:
                                         found_emails.append(em_low)
 
                 for em in email_re.findall(snippet):
                     em_low = em.lower()
-                    if em_low not in found_emails:
+                    if _is_usable_email(em_low) and em_low not in found_emails:
                         found_emails.append(em_low)
 
                 fit_score = 90 if site_gap == "NO_WEBSITE" else (82 if site_gap == "BROKEN_WEBSITE" else 74)
@@ -861,6 +872,7 @@ class ClientOutreachEngine:
         """
         clean_email = from_email.strip().lower()
         low = str(incoming_message or "").lower()
+
         with self._lock, cross_process_file_lock(self.lock_file):
             leads = self._load_json_dict(self.leads_file)
             comp = company or str((leads.get(clean_email) or {}).get("company") or clean_email.split("@")[0])

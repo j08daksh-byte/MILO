@@ -677,21 +677,80 @@ class AgentOrchestrator:
                 mail_cfg = LocalCredentialStore(self.ws).get_mail_config(include_secret=False)
                 eng = ClientOutreachEngine(self.ws)
                 before_warm = len(eng.get_shortlisted_leads())
-                note = "Checked outreach queue (Gmail not connected yet)."
+                sender_name = str(mem.get("sender_name") or "Daksh Jain")
+                niches = list(mem.get("target_niches") or ["clothing brand", "namkeen", "fashion", "ecommerce"])
+                region = str(mem.get("target_region") or "India")
+                status_now = eng.get_status()
+                sent_batch = 0
+                staged_batch = 0
+
+                # Step 1: Discover fresh desired email leads & draft Daksh Jain's trained pitch when queue is low
+                if status_now["pending_drafts_count"] == 0 and status_now["sent_today"] < status_now["daily_cap"]:
+                    try:
+                        disc = eng.discover_website_prospects(
+                            niche=", ".join(niches[:3]),
+                            region=region,
+                            scope="international" if region.lower() == "global" else "local",
+                            limit=15,
+                        )
+                        existing_queue_emails = {
+                            str(d.get("to_email") or "").strip().lower()
+                            for d in eng._load_json_dict(eng.queue_file).values()
+                        }
+                        for p in disc.get("prospects") or []:
+                            for em in (p.get("public_emails") or [])[:1]:
+                                em_l = str(em).strip().lower()
+                                if not em_l or em_l in existing_queue_emails:
+                                    continue
+                                try:
+                                    eng.register_leads([{"company": p["company"], "email": em_l, "source": f"autopilot:{agent.get('name')}"}])
+                                    d_obj = eng.draft_cold_email(lead_email=em_l, value_proposition=f"online growth for {p['company']}")
+                                    q_all = eng._load_json_dict(eng.queue_file)
+                                    if d_obj["draft_id"] in q_all:
+                                        q_all[d_obj["draft_id"]]["subject"] = f"Quick question for {p['company']}"
+                                        q_all[d_obj["draft_id"]]["body"] = (
+                                            f"Hi {p['company']} Team,\n\n"
+                                            f"We are a freelancer team helping businesses build a strong digital presence so customers find you ahead of competitors.\n\n"
+                                            f"If you'd like to explore this, just reply to this email to connect on call or WhatsApp — happy to share a quick plan.\n\n"
+                                            f"Best,\n{sender_name}"
+                                        )
+                                        _atomic_write_json(eng.queue_file, q_all)
+                                    existing_queue_emails.add(em_l)
+                                    staged_batch += 1
+                                except Exception:
+                                    pass
+                    except Exception:
+                        pass
+
+                # Step 2: Send up to 5 queued desired cold emails per tick when founder authorized autopilot sending
+                if mem.get("auto_send_approved") and mail_cfg.get("configured"):
+                    st_after_draft = eng.get_status()
+                    for dr in (st_after_draft.get("pending_drafts") or [])[:5]:
+                        if dr.get("kind") in ("cold_email", "website_pitch", "cold_outreach"):
+                            try:
+                                r_send = eng.approve_and_send_draft(dr["draft_id"], founder_approved=True)
+                                if r_send.get("sent"):
+                                    sent_batch += 1
+                            except Exception:
+                                pass
+
+                # Step 3: Poll Gmail inbox (noreply & unrelated personal mail strictly filtered) & auto-reply to schedule call
+                note = f"Autopilot ready (staged {staged_batch} draft(s); Gmail not connected yet)."
                 if mail_cfg.get("configured"):
                     try:
                         poll_res = ImapInboxWatcher(self.ws).poll_live_imap(limit=15)
-                        # Triage any newly fetched incoming email bodies through ClientOutreachEngine
                         for item in poll_res.get("results") or []:
+                            if item.get("intent") in ("IGNORED_AUTOMATED", "IGNORED_NON_LEAD", "NOT_INTERESTED"):
+                                continue
                             frm = str(item.get("from_email") or "").strip()
                             body_s = str(item.get("body") or item.get("subject") or "").strip()
                             if frm and body_s:
                                 tr = eng.triage_prospect_reply(
                                     from_email=frm,
                                     incoming_message=body_s,
-                                    sender_name=str(mem.get("sender_name") or "Daksh Jain"),
+                                    sender_name=sender_name,
                                 )
-                                if tr.get("shortlisted") and tr.get("reply_draft"):
+                                if tr.get("shortlisted") and tr.get("reply_draft") and mem.get("auto_reply_calls", True):
                                     try:
                                         eng.approve_and_send_draft(tr["reply_draft"]["draft_id"], founder_approved=True)
                                     except Exception:
@@ -699,10 +758,17 @@ class AgentOrchestrator:
                         after_warm = len(eng.get_shortlisted_leads())
                         new_warm = max(0, after_warm - before_warm)
                         warm_hits += new_warm
-                        note = f"Polled Gmail ({poll_res.get('processed_count', 0)} new); {after_warm} warm shortlisted."
+                        note = (
+                            f"Autopilot tick: staged {staged_batch}, sent {sent_batch} cold email(s), "
+                            f"checked Gmail ({poll_res.get('processed_count', 0)} scanned); {after_warm} warm client(s)."
+                        )
+                        if sent_batch > 0 or new_warm > 0:
+                            hist = list(mem.get("chat_history") or [])
+                            hist.append({"role": "agent", "content": note, "created_at": now_iso})
+                            mem["chat_history"] = hist[-60:]
                         if new_warm > 0 and mem.get("stop_when_client_found", True):
                             mem["auto_loop_enabled"] = False
-                            note = f"Client replied! {new_warm} new warm lead(s) shortlisted & call reply queued/sent — auto-loop paused for you."
+                            note = f"Client replied! {new_warm} new warm lead(s) shortlisted & call reply sent — auto-loop paused for you."
                             hist = list(mem.get("chat_history") or [])
                             hist.append({"role": "agent", "content": note, "created_at": now_iso})
                             mem["chat_history"] = hist[-60:]

@@ -304,3 +304,63 @@ def test_natural_outreach_agent_creation_and_json_unwrap(tmp_path: Path) -> None
     # 12. Dismiss draft endpoint removes queued draft cleanly
     d_rm = ClientOutreachEngine(tmp_path).draft_cold_email(lead_email="reallead@brand.example", value_proposition="website")
     assert cl.delete(f"/api/outreach/drafts/{d_rm['draft_id']}", headers=hdrs).status_code == 200
+
+
+def test_outreach_email_filter_and_autopilot_tick(tmp_path, monkeypatch):
+    from core.business.marketing_engine import ClientOutreachEngine, _is_usable_email
+    from core.business.creator_pipeline import AgentOrchestrator
+    from core.connectors.remote_and_mail_bridge import ImapInboxWatcher
+    from core.security.local_credential_store import LocalCredentialStore
+
+    assert _is_usable_email("hello@indorenamkeen.example") is True
+    assert _is_usable_email("logo@2x.png") is False
+    assert _is_usable_email("abc@o123.ingest.sentry.io") is False
+    assert _is_usable_email("noreply@shop.example") is False
+
+    eng = ClientOutreachEngine(tmp_path)
+    res = eng.discover_website_prospects(
+        niche="clothing brand",
+        region="India",
+        limit=2,
+        search_fn=lambda q, lim: [{"title": "Indore Threads", "url": "https://indorethreads.example", "snippet": "Contact us"}],
+        fetch_fn=lambda url: {"html": "<html><body>hero@2x.png abc@o123.ingest.sentry.io founders@indorethreads.example</body></html>"},
+    )
+    assert res["leads_added"] == 1
+    assert res["prospects"][0]["public_emails"] == ["founders@indorethreads.example"]
+
+    orch = AgentOrchestrator(tmp_path)
+    orch.spawn_agent(name="client_outreach_agent", role="Outreach")
+    data = orch._load()
+    ag = next(a for a in data["agents"] if a["name"] == "client_outreach_agent")
+    mem = ag.setdefault("memory", {})
+    mem["sender_name"] = "Daksh Jain"
+    mem["target_niches"] = ["clothing brand"]
+    mem["auto_loop_enabled"] = True
+    mem["auto_send_approved"] = True
+    mem["last_auto_tick_at"] = None
+    orch._save(data)
+
+    monkeypatch.setattr(
+        LocalCredentialStore,
+        "get_mail_config",
+        lambda self, include_secret=False: {"configured": True, "email": "daksh@example.com"},
+    )
+    monkeypatch.setattr(
+        ClientOutreachEngine,
+        "discover_website_prospects",
+        lambda self, *a, **kw: {
+            "leads_added": 1,
+            "prospects": [{"company": "Indore Namkeen Co", "public_emails": ["hello@indorenamkeen.example"]}],
+        },
+    )
+    sent_ids = []
+    monkeypatch.setattr(
+        ClientOutreachEngine,
+        "approve_and_send_draft",
+        lambda self, draft_id, founder_approved=False: sent_ids.append((draft_id, founder_approved)) or {"sent": True, "draft_id": draft_id},
+    )
+    monkeypatch.setattr(ImapInboxWatcher, "poll_live_imap", lambda self, limit=15: {"processed_count": 0, "results": []})
+
+    tick = orch.tick_outreach_auto_loop()
+    assert "client_outreach_agent" in tick["ticked_agents"]
+    assert len(sent_ids) >= 1 and sent_ids[0][1] is True
