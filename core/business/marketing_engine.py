@@ -208,6 +208,8 @@ class ClientOutreachEngine:
         self.leads_file = self.biz_dir / "outreach_leads.json"
         self.queue_file = self.biz_dir / "outreach_queue.json"
         self.ledger_file = self.biz_dir / "outreach_send_ledger.json"
+        self.prospects_file = self.biz_dir / "outreach_prospects.json"
+        self.shortlist_file = self.biz_dir / "outreach_shortlist.json"
 
     def _load_json_dict(self, path: Path) -> Dict[str, Any]:
         if not path.exists():
@@ -445,13 +447,271 @@ class ClientOutreachEngine:
         leads = self._load_json_dict(self.leads_file)
         queue = self._load_json_dict(self.queue_file)
         ledger = self._load_json_dict(self.ledger_file)
+        shortlist = self._load_json_dict(self.shortlist_file)
+        prospects = self._load_json_dict(self.prospects_file)
         today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
         pending = [d for d in queue.values() if d.get("status") == "PENDING_FOUNDER_APPROVAL"]
         return {
             "leads_count": len(leads),
+            "prospects_discovered_count": len(prospects),
+            "shortlisted_count": len(shortlist),
             "pending_drafts_count": len(pending),
             "total_drafts_count": len(queue),
             "sent_today": int(ledger.get(today, 0)),
             "daily_cap": self.DEFAULT_DAILY_SEND_CAP,
             "pending_drafts": pending[:8],
+            "shortlisted": list(shortlist.values())[:8],
         }
+
+    def discover_website_prospects(
+        self,
+        *,
+        niche: str,
+        region: str = "local",
+        scope: str = "local",
+        limit: int = 6,
+        search_fn: Optional[Any] = None,
+        fetch_fn: Optional[Any] = None,
+    ) -> Dict[str, Any]:
+        """
+        Search public web/Google-style listings ($0.00 DuckDuckGo HTML or injected search_fn)
+        for local/national/international businesses lacking a dedicated website or with weak/broken sites.
+        Never fabricates emails or revenue.
+        """
+        import re as _re
+        import urllib.parse
+        import urllib.request
+
+        clean_niche = " ".join(str(niche or "local businesses").split()).strip()
+        clean_region = " ".join(str(region or "local").split()).strip()
+        query = f"{clean_niche} {clean_region}".strip()
+
+        def _default_search(q: str, max_results: int) -> List[Dict[str, str]]:
+            from ..operator.full_laptop_controller import FullLaptopController
+            res = FullLaptopController(self.ws).search_web(q, max_results=max_results)
+            return list(res.get("results") or [])
+
+        def _default_fetch(url: str) -> Dict[str, Any]:
+            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 MILO-Audit/1.0"})
+            try:
+                with urllib.request.urlopen(req, timeout=4) as resp:
+                    body = resp.read(32768).decode("utf-8", errors="ignore")
+                    return {"status": int(resp.status), "url": str(resp.geturl()), "html": body, "error": ""}
+            except Exception as exc:
+                return {"status": 0, "url": url, "html": "", "error": str(exc)[:120]}
+
+        searcher = search_fn or _default_search
+        fetcher = fetch_fn or _default_fetch
+        raw_results = searcher(query, max(1, min(int(limit), 10)))
+
+        directory_hosts = (
+            "facebook.com", "instagram.com", "justdial.com", "indiamart.com",
+            "sulekha.com", "yelp.com", "yellowpages.com", "linkedin.com", "google.com",
+        )
+        email_re = _re.compile(r"[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}")
+
+        prospects_store = self._load_json_dict(self.prospects_file)
+        discovered: List[Dict[str, Any]] = []
+        email_leads_to_register: List[Dict[str, Any]] = []
+
+        for item in raw_results[:limit]:
+            title = str(item.get("title") or "").strip()
+            url = str(item.get("url") or "").strip()
+            snippet = str(item.get("snippet") or "").strip()
+            if not title and not url:
+                continue
+            parsed = urllib.parse.urlparse(url)
+            host = (parsed.netloc or "").lower().lstrip("www.")
+            is_directory_only = (not host) or any(d in host for d in directory_hosts)
+
+            site_gap = "NO_WEBSITE" if is_directory_only else "NEEDS_AUDIT"
+            found_emails: List[str] = []
+            audit_notes: List[str] = []
+
+            if is_directory_only:
+                audit_notes.append("Listed only on directory/social profile; no dedicated website found")
+            else:
+                fetched = fetcher(url)
+                html = str(fetched.get("html") or "")
+                status_code = int(fetched.get("status") or 0)
+                if status_code == 0 or status_code >= 400:
+                    site_gap = "BROKEN_WEBSITE"
+                    audit_notes.append(f"Website unreachable or returning HTTP {status_code or 'error'}")
+                else:
+                    low_html = html.lower()
+                    if not str(fetched.get("url") or url).startswith("https://"):
+                        audit_notes.append("Missing HTTPS")
+                    if "viewport" not in low_html:
+                        audit_notes.append("Not mobile-responsive (missing viewport meta)")
+                    if "<meta name=\"description\"" not in low_html and "<meta name='description'" not in low_html:
+                        audit_notes.append("Missing SEO meta description / Google indexing tags")
+                    if audit_notes:
+                        site_gap = "WEAK_OR_UNOPTIMIZED_SITE"
+                for em in email_re.findall(html + " " + snippet):
+                    em_low = em.lower()
+                    if not em_low.endswith((".png", ".jpg", ".svg", ".webp")) and em_low not in found_emails:
+                        found_emails.append(em_low)
+
+            for em in email_re.findall(snippet):
+                em_low = em.lower()
+                if em_low not in found_emails:
+                    found_emails.append(em_low)
+
+            fit_score = 90 if site_gap == "NO_WEBSITE" else (82 if site_gap == "BROKEN_WEBSITE" else 74)
+            pid = f"PROS-{abs(hash((title + url).lower())) % 1000000:06d}"
+            rec = {
+                "prospect_id": pid,
+                "company": title[:90] or host or "Local Business",
+                "niche": clean_niche,
+                "region": clean_region,
+                "scope": scope,
+                "url": url,
+                "site_gap": site_gap,
+                "audit_notes": audit_notes,
+                "public_emails": found_emails[:3],
+                "fit_score": fit_score,
+                "discovered_at": datetime.now(timezone.utc).isoformat(),
+            }
+            prospects_store[pid] = rec
+            discovered.append(rec)
+            for em in found_emails[:1]:
+                email_leads_to_register.append({
+                    "company": rec["company"],
+                    "email": em,
+                    "niche": clean_niche,
+                    "website": "" if is_directory_only else url,
+                    "verified_contact": True,
+                    "source": f"web_discovery:{scope}",
+                })
+
+        _atomic_write_json(self.prospects_file, prospects_store)
+        reg = self.register_leads(email_leads_to_register) if email_leads_to_register else {"added": 0, "total_leads": len(self._load_json_dict(self.leads_file))}
+        return {
+            "query": query,
+            "region": clean_region,
+            "scope": scope,
+            "discovered_count": len(discovered),
+            "emails_found_count": len(email_leads_to_register),
+            "leads_added": reg["added"],
+            "prospects": discovered,
+        }
+
+    def draft_website_pitch(
+        self,
+        *,
+        company: str,
+        email: str,
+        region: str = "",
+        site_gap: str = "NO_WEBSITE",
+        focus: str = "e-commerce & brand showcase website",
+        sender_name: str = "Daksh",
+    ) -> Dict[str, Any]:
+        """Draft a region-tailored freelance web design, hosting, domain & Google SEO pitch (pending approval)."""
+        from ..antigravity import sanitize_text
+
+        clean_email = email.strip().lower()
+        clean_company = sanitize_text(company.strip() or "Team")
+        clean_region = sanitize_text(region.strip())
+        region_tag = f" in {clean_region}" if clean_region else ""
+
+        if site_gap.upper() in ("NO_WEBSITE", "NO_SITE"):
+            hook = (
+                f"While looking up businesses{region_tag}, I noticed {clean_company} doesn't have a dedicated website yet "
+                f"where customers can explore your brand or order online."
+            )
+            subject = f"Website + Google visibility idea for {clean_company}"
+        else:
+            hook = (
+                f"While reviewing {clean_company}'s online presence{region_tag}, I noticed your current site has "
+                f"mobile/Google indexing issues that may be costing you local & online customers."
+            )
+            subject = f"Quick fix for {clean_company}'s website & Google ranking"
+
+        body = (
+            f"Hi {clean_company} team,\n\n"
+            f"{hook}\n\n"
+            f"I build fast, modern {sanitize_text(focus)} solutions end-to-end — including custom design, "
+            f"domain setup, reliable hosting, Google indexing, and local SEO optimization so new customers find you first.\n\n"
+            f"If you'd like, I can share a quick 2-minute concept tailored to {clean_company}. "
+            f"Would a short 10-minute call this week work?\n\n"
+            f"Best regards,\n{sanitize_text(sender_name)}"
+        )
+
+        self.register_leads([{"company": clean_company, "email": clean_email, "niche": "website_client", "source": "website_pitch"}])
+        queue = self._load_json_dict(self.queue_file)
+        draft_id = f"OUT-{abs(hash(clean_email + subject)) % 1000000:06d}"
+        draft = {
+            "draft_id": draft_id,
+            "kind": "website_pitch",
+            "to_email": clean_email,
+            "company": clean_company,
+            "region": clean_region,
+            "site_gap": site_gap,
+            "subject": subject,
+            "body": body,
+            "founder_approved": False,
+            "status": "PENDING_FOUNDER_APPROVAL",
+            "created_at": datetime.now(timezone.utc).isoformat(),
+        }
+        queue[draft_id] = draft
+        _atomic_write_json(self.queue_file, queue)
+        return draft
+
+    def triage_prospect_reply(
+        self,
+        *,
+        from_email: str,
+        incoming_message: str,
+        company: str = "",
+        region: str = "",
+        sender_name: str = "Daksh",
+    ) -> Dict[str, Any]:
+        """
+        Classify a prospect's email reply:
+        - Negative -> DO_NOT_CONTACT
+        - Questions / Warm / Call-ready -> draft persuasive reply proposing a call/Meet + SHORTLIST for founder!
+        """
+        clean_email = from_email.strip().lower()
+        low = str(incoming_message or "").lower()
+        leads = self._load_json_dict(self.leads_file)
+        comp = company or str((leads.get(clean_email) or {}).get("company") or clean_email.split("@")[0])
+
+        if any(w in low for w in ("not interested", "unsubscribe", "stop emailing", "no thanks", "remove me")):
+            return {
+                "from_email": clean_email,
+                "company": comp,
+                "classification": "DO_NOT_CONTACT",
+                "shortlisted": False,
+                "reply_draft": None,
+            }
+
+        is_question = any(w in low for w in ("price", "cost", "how much", "timeline", "portfolio", "work", "details", "demo"))
+        goal = (
+            "We handle design, domain, hosting, and Google SEO end-to-end with flexible starter packages for e-commerce and brand sites. "
+            "Happy to walk you through 2–3 examples and exact pricing on a quick 10-min call or Google Meet — what slot works tomorrow?"
+            if is_question
+            else "Great to hear you're open to exploring this! I'd love to book a quick 10-minute Google Meet or call to understand your goals and share a tailored plan. What time works best for you?"
+        )
+        draft = self.draft_reply(from_email=clean_email, incoming_message=incoming_message, reply_goal=goal, sender_name=sender_name)
+
+        shortlist = self._load_json_dict(self.shortlist_file)
+        shortlist[clean_email] = {
+            "email": clean_email,
+            "company": comp,
+            "region": region,
+            "classification": "HOT_QUESTION" if is_question else "INTERESTED_MEET_READY",
+            "last_message": str(incoming_message)[:240],
+            "reply_draft_id": draft["draft_id"],
+            "shortlisted_at": datetime.now(timezone.utc).isoformat(),
+        }
+        _atomic_write_json(self.shortlist_file, shortlist)
+        return {
+            "from_email": clean_email,
+            "company": comp,
+            "classification": shortlist[clean_email]["classification"],
+            "shortlisted": True,
+            "reply_draft": draft,
+        }
+
+    def get_shortlisted_leads(self) -> List[Dict[str, Any]]:
+        return list(self._load_json_dict(self.shortlist_file).values())

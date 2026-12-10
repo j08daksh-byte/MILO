@@ -734,11 +734,11 @@
         rightMeta.appendChild(el("span", "subtle-id turn-detail-only", m.mode.replace(/^deterministic_/, "")));
       }
       if (m.role !== "founder" && m.content) {
-        const spkBtn = el("button", "btn btn-subtle btn-xs voice-btn", "Speak");
+        const spkBtn = el("button", "btn btn-subtle btn-xs voice-btn turn-hover-speak", "Speak");
         spkBtn.type = "button";
         spkBtn.title = "Listen to MILO (screened via local voice security)";
         spkBtn.addEventListener("click", () => speakText(m.content));
-        rightMeta.appendChild(spkBtn);
+        turn.appendChild(spkBtn);
       }
       meta.appendChild(rightMeta);
       turn.appendChild(meta);

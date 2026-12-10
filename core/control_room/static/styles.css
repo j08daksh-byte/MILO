@@ -2218,8 +2218,8 @@ body.focus-mode .focus-hide {
   bottom: 0;
   width: 100%;
   margin-top: auto;
-  padding: 12px 0 4px;
-  background: linear-gradient(180deg, rgba(8, 10, 13, 0) 0%, rgba(8, 10, 13, 0.9) 28%, rgba(8, 10, 13, 0.98) 100%);
+  padding: 8px 0 14px;
+  background: transparent;
   z-index: 8;
 }
 
@@ -2306,8 +2306,31 @@ body.focus-mode .focus-hide {
 }
 
 .turn {
+  position: relative;
   animation: turnSlideIn 220ms cubic-bezier(0.22, 1, 0.36, 1);
   transition: border-color 160ms ease, box-shadow 180ms ease, transform 160ms ease;
+}
+
+.turn-meta {
+  display: none;
+}
+
+body.show-turn-details .turn-meta {
+  display: flex;
+}
+
+.turn-hover-speak {
+  position: absolute;
+  top: 8px;
+  right: 10px;
+  opacity: 0;
+  transition: opacity 150ms ease;
+  z-index: 2;
+}
+
+.turn-milo:hover .turn-hover-speak,
+.turn-hover-speak:focus-visible {
+  opacity: 0.92;
 }
 
 .turn-milo:hover {

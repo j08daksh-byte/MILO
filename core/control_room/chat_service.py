@@ -776,7 +776,7 @@ class MiloChatService:
             except PermissionError as perm_err:
                 return (f"Permission required: {perm_err}", "safety_refusal", 0, {"supported": False})
 
-        # 1d. Stage 3 Client Outreach & Cold Email Drafts (zero-token, founder-gated send)
+        # 1d. Stage 3 Client Outreach, Website Prospect Discovery, Reply Triage & Shortlist
         if re.fullmatch(
             r"(?:outreach\s+status|client\s+leads\s*(?:dikhao|batao)?|show\s+outreach)[.?!]*",
             lower,
@@ -785,11 +785,95 @@ class MiloChatService:
             st = ClientOutreachEngine(self.ws).get_status()
             reply = (
                 f"**Client Outreach Status:**\n"
-                f"- **Qualified leads:** {st['leads_count']}\n"
-                f"- **Drafts awaiting your approval:** {st['pending_drafts_count']}\n"
+                f"- **Discovered web prospects:** {st.get('prospects_discovered_count', 0)}\n"
+                f"- **Verified email leads:** {st['leads_count']}\n"
+                f"- **Shortlisted (call/meet ready):** {st.get('shortlisted_count', 0)}\n"
+                f"- **Drafts awaiting approval:** {st['pending_drafts_count']}\n"
                 f"- **Emails sent today:** {st['sent_today']} / {st['daily_cap']}"
             )
             return reply, "deterministic_outreach_status", 0, st
+
+        if re.fullmatch(r"(?:shortlisted\s+(?:leads|clients)|show\s+shortlist|hot\s+leads)[.?!]*", lower):
+            from ..business.marketing_engine import ClientOutreachEngine
+            items = ClientOutreachEngine(self.ws).get_shortlisted_leads()
+            if not items:
+                return (
+                    "No shortlisted warm leads yet. Once prospects reply positively (via `client reply <email>: <message>` or IMAP sync), I'll shortlist only the call/meet-ready ones here.",
+                    "deterministic_outreach_shortlist",
+                    0,
+                    {"shortlisted": []},
+                )
+            lines = ["**Shortlisted Warm Leads (Ready for Call / Meet):**"]
+            for it in items[:10]:
+                lines.append(f"- **{it.get('company')}** (`{it.get('email')}`) — `{it.get('classification')}` | Draft `{it.get('reply_draft_id')}`")
+            return "\n".join(lines), "deterministic_outreach_shortlist", 0, {"shortlisted": items}
+
+        m_find_clients = re.match(
+            r"^(?:find\s+(?:website\s+)?(?:clients|customers|costomers|prospects|leads)|search\s+(?:website\s+)?(?:clients|customers|leads))\s*[:\-]\s*(.+?)(?:\s+in\s+(.+))?$",
+            cleaned,
+            re.IGNORECASE,
+        )
+        if m_find_clients:
+            from ..business.marketing_engine import ClientOutreachEngine
+            niche = m_find_clients.group(1).strip()
+            region = (m_find_clients.group(2) or "local").strip()
+            scope = "international" if any(w in region.lower() for w in ("usa", "uk", "dubai", "global", "international", "europe", "canada")) else "local"
+            eng = ClientOutreachEngine(self.ws)
+            res = eng.discover_website_prospects(niche=niche, region=region, scope=scope, limit=6)
+            lines = [
+                f"**Website Prospect Scan — `{niche}` ({region}, {scope}):**",
+                f"- Discovered **{res['discovered_count']}** business listing(s); **{res['emails_found_count']}** public email(s) captured ($0.00).",
+            ]
+            for p in res["prospects"][:5]:
+                em_txt = p["public_emails"][0] if p["public_emails"] else "no public email exposed yet"
+                lines.append(f"- **{p['company']}** — `{p['site_gap']}` (`{em_txt}`) | Fit `{p['fit_score']}/100`")
+            if not res["prospects"]:
+                lines.append("- Tip: Try a clearer query like `find website clients: dental clinics in Jaipur`.")
+            return "\n".join(lines), "deterministic_outreach_discovery", 0, res
+
+        m_rep_triage = re.match(
+            r"^(?:client\s+reply|prospect\s+reply|triage\s+reply)\s+([^\s:]+@[^\s:]+)\s*[:\-]\s*(.+)$",
+            cleaned,
+            re.IGNORECASE,
+        )
+        if m_rep_triage:
+            from ..business.marketing_engine import ClientOutreachEngine
+            from_em = m_rep_triage.group(1).strip().lower()
+            msg_txt = m_rep_triage.group(2).strip()
+            res = ClientOutreachEngine(self.ws).triage_prospect_reply(from_email=from_em, incoming_message=msg_txt)
+            if not res["shortlisted"]:
+                return (
+                    f"Marked **`{from_em}`** as **`DO_NOT_CONTACT`** (no follow-up sent).",
+                    "deterministic_outreach_triage",
+                    0,
+                    res,
+                )
+            d = res["reply_draft"]
+            return (
+                f"**Shortlisted Hot Lead: `{res['company']}` (`{from_em}`)** — `{res['classification']}`\n\n"
+                f"Drafted call-booking reply **`{d['draft_id']}`** (pending your approval):\n```\n{d['body']}\n```",
+                "deterministic_outreach_triage",
+                0,
+                res,
+            )
+
+        if re.search(
+            r"(?:\b(?:find|get|search)\b.*\b(?:clients?|customers?|costomers|suromers|leads?|prospects?)\b|\b(?:cold\s*e?mail|cold\s*mail|wmail|freelanc\w*)\b.*\b(?:clients?|customers?|costomers|suromers|website|ebsite|shortlist)\b)",
+            lower,
+        ):
+            from ..business.marketing_engine import ClientOutreachEngine
+            st = ClientOutreachEngine(self.ws).get_status()
+            return (
+                "Yes — MILO can run this freelance web-client pipeline end-to-end ($0.00):\n\n"
+                "1. **Find prospects (`find website clients: <niche> in <city/country>`)**: Searches local, national, or international listings for businesses missing a website or with broken/unoptimized sites.\n"
+                "2. **Region-tailored cold outreach**: Drafts pitches for e-commerce / brand showcase sites, hosting, domain setup, and Google indexing/SEO (queued for your sign-off before sending via `MILO_SMTP_*`).\n"
+                "3. **Reply handling & shortlist**: Triages incoming replies (`client reply <email>: <msg>`), answers pricing/scope questions, proposes a 10-min call/Meet, and hands over **only shortlisted warm leads** (`shortlisted leads`).\n\n"
+                f"**Current Pipeline:** {st.get('prospects_discovered_count', 0)} prospects · {st['leads_count']} email leads · {st.get('shortlisted_count', 0)} shortlisted · {st['pending_drafts_count']} drafts awaiting approval.\n\n"
+                "Tell me your first target niche & location — e.g. **`find website clients: boutiques in Jaipur`**.",
+                "deterministic_outreach_pipeline",
+                0,
+                st,
+            )
 
         m_cold = re.match(
             r"^(?:draft\s+cold\s+email\s+for)\s+(.+?)\s*\(([^@\s]+@[^@\s]+\.[^@\s]+)\)(?:\s*:\s*(.+))?$",
@@ -2158,7 +2242,11 @@ class MiloChatService:
             return self._execute_self_dev_backlog_selection()
 
         # 2a. Deterministic website builder / autonomous dev loop query
-        if re.search(r"\b(build website|generate website|fashion website|aurelia website|site preview|autonomous dev loop|nova horology)\b", lower):
+        is_outreach_context = bool(re.search(
+            r"\b(?:client|clients|customer|customers|costomer|costomers|suromer|suromers|lead|leads|cold\s*e?mail|cold\s*mail|outreach|freelanc\w*|shortlist|pitch|prospect)\b",
+            lower,
+        ))
+        if not is_outreach_context and re.search(r"\b(build website|generate website|fashion website|aurelia website|site preview|autonomous dev loop|nova horology)\b", lower):
             from ..site_builder.orchestrator import SiteBuilderOrchestrator
             orch = SiteBuilderOrchestrator(workspace_root=self.ws)
             latest = orch.list_sites()

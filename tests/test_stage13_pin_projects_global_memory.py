@@ -53,6 +53,8 @@ def test_chatgpt_minimal_composer_and_no_clutter() -> None:
     assert "Today's Log Pose" not in js and "Today's Log Pose" not in html
     assert "centered-chatgpt" in css
     assert "max-width: 720px" in css
+    assert ".turn-meta {\n  display: none;\n}" in css
+    assert "background: transparent;" in css
     assert "body.op-light-glass .surface" in css
     assert "body.op-light-glass .toggle-row" in css
     assert "body.op-light-glass .composer-send-circle" in css
