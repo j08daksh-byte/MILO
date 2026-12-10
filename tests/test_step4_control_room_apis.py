@@ -24,9 +24,10 @@ def test_step4_all_exposed_companion_and_business_apis(tmp_path: Path) -> None:
     client = TestClient(app, base_url="http://127.0.0.1:8770")
     hdrs = _csrf_headers(tok)
 
-    # 1. Unlock session cookie
+    # 1. Unlock session cookie persists across window restarts (Max-Age set)
     r_unlock = client.post("/api/auth/unlock", json={"token": tok})
     assert r_unlock.status_code == 200
+    assert "max-age=" in (r_unlock.headers.get("set-cookie") or "").lower()
 
     # 2. Compact overview returns concise polling payload vs full overview
     r_full = client.get("/api/overview", headers=hdrs)

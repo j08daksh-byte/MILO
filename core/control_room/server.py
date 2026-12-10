@@ -431,6 +431,7 @@ def create_app(
         resp.set_cookie(
             key="milo_cr_session",
             value=token,
+            max_age=30 * 86400,
             httponly=True,
             samesite="strict",
             path="/",

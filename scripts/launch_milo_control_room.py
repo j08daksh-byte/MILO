@@ -415,7 +415,16 @@ def main(argv: Optional[list[str]] = None) -> int:
         return 2
 
     if args.serve_only:
-        tok = os.environ.get("MILO_CR_SESSION_TOKEN") or secrets.token_urlsafe(32)
+        tok = os.environ.get("MILO_CR_SESSION_TOKEN") or ""
+        if not tok and not args.rotate_token:
+            sf = assert_dev_path_contained(ws / "data" / "control_room" / "session.json", ws)
+            if sf.exists():
+                try:
+                    tok = str(json.loads(sf.read_text(encoding="utf-8")).get("token") or "").strip()
+                except Exception:
+                    tok = ""
+        if not tok:
+            tok = secrets.token_urlsafe(32)
         return run_server_blocking(ws, args.port, tok)
 
     info = launch_control_room(
