@@ -289,6 +289,7 @@ def test_natural_outreach_agent_creation_and_json_unwrap(tmp_path: Path) -> None
     imap_res = watcher.process_incoming_messages(
         [
             {"from_email": "no-reply@accounts.google.com", "subject": "Terms of Service", "body": "Important update"},
+            {"from_email": "security@mail.instagram.com", "subject": "New login", "body": "We noticed a login"},
             {"from_email": "friend@personal.example", "subject": "Dinner tonight?", "body": "Are we meeting?"},
             {"from_email": "reallead@brand.example", "subject": "Re: Brand website", "body": "Interested! How much does it cost?"},
         ],
@@ -296,5 +297,10 @@ def test_natural_outreach_agent_creation_and_json_unwrap(tmp_path: Path) -> None
     )
     intents = {r["from_email"]: r["intent"] for r in imap_res["results"]}
     assert intents["no-reply@accounts.google.com"] == "IGNORED_AUTOMATED"
+    assert intents["security@mail.instagram.com"] == "IGNORED_AUTOMATED"
     assert intents["friend@personal.example"] == "IGNORED_NON_LEAD"
     assert intents["reallead@brand.example"] == "ASK_PRICE"
+
+    # 12. Dismiss draft endpoint removes queued draft cleanly
+    d_rm = ClientOutreachEngine(tmp_path).draft_cold_email(lead_email="reallead@brand.example", value_proposition="website")
+    assert cl.delete(f"/api/outreach/drafts/{d_rm['draft_id']}", headers=hdrs).status_code == 200

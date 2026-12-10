@@ -3217,8 +3217,21 @@
         sendAllBtn.addEventListener("click", () => sendAgentChatMessage(agObj.name, "i APPROVE send them emails"));
         qHead.appendChild(sendAllBtn);
         qBox.appendChild(qHead);
-        for (const qd of qDrafts.slice(0, 4)) {
-          qBox.appendChild(el("div", "subtle-id", `${qd.to_email} · ${qd.subject || qd.draft_id}`));
+        for (const qd of qDrafts.slice(0, 6)) {
+          const qRow = el("div", "row-between");
+          qRow.appendChild(el("div", "subtle-id", `${qd.to_email} · ${qd.subject || qd.draft_id}`));
+          const rmDraftBtn = el("button", "btn btn-subtle btn-xs", "×");
+          rmDraftBtn.type = "button";
+          rmDraftBtn.title = "Remove draft from queue";
+          rmDraftBtn.addEventListener("click", async () => {
+            try {
+              await apiFetch(`/api/outreach/drafts/${encodeURIComponent(qd.draft_id)}`, { method: "DELETE" });
+              await openAgentChat(agObj.name);
+              showToast(`Removed draft for ${qd.to_email}.`);
+            } catch (err) { showToast(err.message, true); }
+          });
+          qRow.appendChild(rmDraftBtn);
+          qBox.appendChild(qRow);
         }
         chatPanel.appendChild(qBox);
       }

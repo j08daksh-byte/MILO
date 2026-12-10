@@ -153,7 +153,7 @@ class ImapInboxWatcher:
         return "GENERAL_REPLY"
 
     _AUTOMATED_SENDER_RE = re.compile(
-        r"(?i)(?:no[-_.]?reply|do[-_.]?not[-_.]?reply|mailer[-_]daemon|postmaster|notifications?@|updates?@|alerts?@|security@|billing@|receipts?@|accounts\.google\.com|googlecommunityteam|facebookmail\.com|instagram\.com|linkedin\.com)"
+        r"(?i)(?:no[-_.]?reply|do[-_.]?not[-_.]?reply|mailer[-_]daemon|postmaster|notifications?@|updates?@|alerts?@|security@|support@|billing@|receipts?@|newsletter@|accounts\.google\.com|googlecommunityteam|@google\.com$|mail\.instagram\.com|facebookmail\.com|instagram\.com|linkedin\.com|github\.com|amazon\.)"
     )
 
     def process_incoming_messages(
@@ -190,7 +190,8 @@ class ImapInboxWatcher:
             intent = self.classify_reply(body)
             s_dom = sender.split("@", 1)[1] if "@" in sender else ""
             is_known = (sender in known_emails) or (bool(s_dom) and s_dom in known_domains)
-            if require_known_lead and not is_known and intent not in ("INTERESTED", "ASK_PRICE"):
+            is_outreach_reply = subject.lower().startswith("re:") and any(w in f"{subject} {body}".lower() for w in ("website", "e-commerce", "ecommerce", "brand", "site"))
+            if require_known_lead and not is_known and not is_outreach_reply:
                 processed.append({"from_email": sender, "intent": "IGNORED_NON_LEAD", "draft_id": None})
                 continue
             draft_id = None

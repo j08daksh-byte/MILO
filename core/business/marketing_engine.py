@@ -516,6 +516,16 @@ class ClientOutreachEngine:
             "shortlisted": shortlisted_enriched,
         }
 
+    def dismiss_draft(self, draft_id: str) -> Dict[str, Any]:
+        """Remove an unwanted queued draft from the outreach queue."""
+        with self._lock, cross_process_file_lock(self.lock_file):
+            queue = self._load_json_dict(self.queue_file)
+            if draft_id not in queue:
+                raise KeyError(f"Draft '{draft_id}' not found.")
+            removed = queue.pop(draft_id)
+            _atomic_write_json(self.queue_file, queue)
+        return {"deleted": draft_id, "to_email": removed.get("to_email", "")}
+
     def discover_website_prospects(
         self,
         *,

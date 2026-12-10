@@ -974,6 +974,15 @@ def create_app(
         except Exception as exc:
             raise _map_domain_error(exc)
 
+    @app.delete("/api/outreach/drafts/{draft_id}")
+    def api_outreach_dismiss_draft(draft_id: str):
+        try:
+            from ..business.marketing_engine import ClientOutreachEngine
+
+            return ClientOutreachEngine(service.ws).dismiss_draft(_assert_safe_id(draft_id, "draft_id"))
+        except Exception as exc:
+            raise _map_domain_error(exc)
+
     @app.post("/api/outreach/triage")
     def api_outreach_triage(body: OutreachTriageBody):
         try:
