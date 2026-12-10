@@ -3108,6 +3108,45 @@
       );
       cpHead.appendChild(cpTitleWrap);
       const cpBtns = el("div", "row-gap");
+      const loopOn = Boolean(mem.auto_loop_enabled);
+      const loopIv = Number(mem.auto_loop_interval_minutes || 15);
+      const ivSel = document.createElement("select");
+      ivSel.className = "select";
+      ivSel.title = "Auto-check interval";
+      for (const mins of [5, 15, 30, 60]) {
+        const op = document.createElement("option");
+        op.value = String(mins);
+        op.textContent = `Every ${mins}m`;
+        if (mins === loopIv) op.selected = true;
+        ivSel.appendChild(op);
+      }
+      ivSel.addEventListener("change", async () => {
+        try {
+          await apiFetch(`/api/agents/${encodeURIComponent(agObj.name)}/auto-loop`, {
+            method: "POST",
+            body: JSON.stringify({ enabled: loopOn, interval_minutes: Number(ivSel.value), stop_when_client_found: true }),
+          });
+          await openAgentChat(agObj.name);
+        } catch (err) { showToast(err.message, true); }
+      });
+      const loopBtn = el(
+        "button",
+        `btn btn-xs ${loopOn ? "btn-accent" : "btn-subtle"}`,
+        loopOn ? `Auto-Loop ON (${loopIv}m) · Stop` : `Start Auto-Loop (${loopIv}m)`
+      );
+      loopBtn.type = "button";
+      loopBtn.addEventListener("click", async () => {
+        try {
+          await apiFetch(`/api/agents/${encodeURIComponent(agObj.name)}/auto-loop`, {
+            method: "POST",
+            body: JSON.stringify({ enabled: !loopOn, interval_minutes: Number(ivSel.value), stop_when_client_found: true }),
+          });
+          await openAgentChat(agObj.name);
+          showToast(!loopOn ? `Auto-Loop started (every ${ivSel.value}m until client found).` : "Auto-Loop stopped.");
+        } catch (err) { showToast(err.message, true); }
+      });
+      cpBtns.appendChild(ivSel);
+      cpBtns.appendChild(loopBtn);
       const closeCp = el("button", "btn btn-subtle btn-xs", "Close Chat");
       closeCp.type = "button";
       closeCp.addEventListener("click", () => {
@@ -3118,6 +3157,53 @@
       cpBtns.appendChild(closeCp);
       cpHead.appendChild(cpBtns);
       chatPanel.appendChild(cpHead);
+      if (mem.last_auto_summary) {
+        chatPanel.appendChild(el("div", "subtle-id", `Auto-Loop: ${mem.last_auto_summary}`));
+      }
+
+      // Live Final Warm Leads & Reply-Back Tracker (shows who replied + what agent replied to schedule call)
+      const warmList = ost.shortlisted || [];
+      const trackerBox = el("div", "surface stack-gap");
+      const trkHead = el("div", "row-between");
+      trkHead.appendChild(el("strong", "", `Final Warm Leads & Replies (${warmList.length})`));
+      trkHead.appendChild(
+        el("span", "pill", `${ost.sent_today || 0} sent today · ${ost.pending_drafts_count || 0} drafts queued`)
+      );
+      trackerBox.appendChild(trkHead);
+      if (!warmList.length) {
+        trackerBox.appendChild(
+          el("div", "subtle-id", "No warm replies yet. Click Check Replies or Start Auto-Loop — shortlisted call-ready leads appear here with their reply & our scheduled-call response.")
+        );
+      } else {
+        for (const wl of warmList) {
+          const wItem = el("div", "row-item stack-gap");
+          const wTop = el("div", "row-between");
+          wTop.appendChild(el("strong", "", `${wl.company || wl.email} (${wl.email})`));
+          wTop.appendChild(el("span", "tag tag-ok", wl.classification || "WARM_LEAD"));
+          wItem.appendChild(wTop);
+          wItem.appendChild(el("div", "muted-copy", `They replied: "${wl.last_message || ""}"`));
+          if (wl.reply_draft_body) {
+            wItem.appendChild(el("div", "subtle-id", `Agent call-booking reply (${wl.reply_draft_status || "READY"}): ${wl.reply_draft_body.slice(0, 180)}`));
+          }
+          if (wl.reply_draft_id && wl.reply_draft_status !== "SENT") {
+            const sendCallBtn = el("button", "btn btn-accent btn-xs", "Approve & Send Call Reply");
+            sendCallBtn.type = "button";
+            sendCallBtn.addEventListener("click", async () => {
+              try {
+                const out = await apiFetch(`/api/outreach/drafts/${encodeURIComponent(wl.reply_draft_id)}/approve-send`, {
+                  method: "POST",
+                  body: JSON.stringify({ confirm: true }),
+                });
+                await openAgentChat(agObj.name);
+                showToast(out.sent ? "Call-booking reply sent!" : `Status: ${out.status}`);
+              } catch (err) { showToast(err.message, true); }
+            });
+            wItem.appendChild(sendCallBtn);
+          }
+          trackerBox.appendChild(wItem);
+        }
+      }
+      chatPanel.appendChild(trackerBox);
 
       const quickStrip = el("div", "chat-followup-chips");
       for (const [qLbl, qMsg] of [

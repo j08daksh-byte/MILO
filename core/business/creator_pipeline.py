@@ -461,11 +461,27 @@ class AgentOrchestrator:
                 st = eng.get_status()
                 sender = str(mem.get("sender_name") or "Daksh Jain")
 
+                is_loop_start = bool(re.search(r"\b(?:start\s+(?:auto[\s-]*)?loop|auto[\s-]*check\s+start|chalu\s+karo|resume\s+loop)\b", low))
+                is_loop_stop = bool(re.search(r"\b(?:stop\s+(?:auto[\s-]*)?loop|band\s+karo|ruko|pause\s+loop|stop\s+outreach)\b", low))
                 is_check_replies = bool(re.search(r"\b(reply|replies|inbox|shortlist|warm|kiska\s+reply|koi\s+reply)\b", low)) and not ("approve" in low or "send" in low)
                 is_approve_send = bool(re.search(r"\b(i\s+approve|approve|send\s+(?:them|emails?|mails?|drafts?)|cold\s*mail\s+(?:kar|bhejo|send))\b", low))
                 is_find_ask = bool(re.search(r"\b(find|search|scan|dhund|nikal|prospects?|leads?|30)\b", low)) and not is_approve_send
 
-                if is_check_replies:
+                if is_loop_start:
+                    m_min = re.search(r"\b(\d{1,3})\s*(?:min|mins|minutes?)\b", low)
+                    if m_min:
+                        mem["auto_loop_interval_minutes"] = max(1, min(120, int(m_min.group(1))))
+                    mem["auto_loop_enabled"] = True
+                    mem["stop_when_client_found"] = True
+                    iv = int(mem.get("auto_loop_interval_minutes") or 15)
+                    reply_text = (
+                        f"**Auto-Loop Started (`{iv}m` interval):** Main har **{iv} minute** mein aapka Gmail inbox check karunga, "
+                        "warm replies ko call/WhatsApp schedule reply dunga, aur jab tak aapko client nahi milta ya aap **`stop`** nahi bolte, yeh chalta rahega!"
+                    )
+                elif is_loop_stop:
+                    mem["auto_loop_enabled"] = False
+                    reply_text = "**Auto-Loop Stopped:** Maine automatic checking rok di hai. Jab dobara chalu karna ho to **`start auto loop`** bol dena ya upar **Start Auto-Loop** click kar dena."
+                elif is_check_replies:
                     poll_err = ""
                     if mail_cfg.get("configured"):
                         try:
@@ -605,3 +621,113 @@ class AgentOrchestrator:
             "messages": list(mem["chat_history"]),
             "memory": dict(mem),
         }
+
+    def set_auto_loop(
+        self,
+        name: str,
+        *,
+        enabled: bool,
+        interval_minutes: Optional[int] = None,
+        stop_when_client_found: Optional[bool] = None,
+    ) -> Dict[str, Any]:
+        """Enable or stop the recurring outreach polling/reply loop for a specialist agent."""
+        clean_name = re.sub(r"[^a-z0-9_-]+", "_", str(name or "").strip().lower()).strip("_")
+        with cross_process_file_lock(self.lock_path):
+            data = self._load()
+            agent = next((a for a in data["agents"] if a.get("name") == clean_name), None)
+            if not agent:
+                raise KeyError(f"Agent '{clean_name}' not found.")
+            mem = agent.setdefault("memory", {})
+            mem["auto_loop_enabled"] = bool(enabled)
+            if interval_minutes is not None:
+                mem["auto_loop_interval_minutes"] = max(1, min(120, int(interval_minutes)))
+            elif "auto_loop_interval_minutes" not in mem:
+                mem["auto_loop_interval_minutes"] = 15
+            if stop_when_client_found is not None:
+                mem["stop_when_client_found"] = bool(stop_when_client_found)
+            elif "stop_when_client_found" not in mem:
+                mem["stop_when_client_found"] = True
+            mem["last_auto_summary"] = (
+                f"Auto-loop {'started' if enabled else 'stopped'} ({mem['auto_loop_interval_minutes']}m)."
+            )
+            agent["updated_at"] = _utc_now_iso()
+            self._save(data)
+            return {"agent": dict(agent), "memory": dict(mem)}
+
+    def tick_outreach_auto_loop(self) -> Dict[str, Any]:
+        """Run one safe, non-blocking poll/reply tick for any agent with auto_loop_enabled=True."""
+        from .marketing_engine import ClientOutreachEngine
+        from ..connectors.remote_and_mail_bridge import ImapInboxWatcher
+        from ..security.local_credential_store import LocalCredentialStore
+
+        now_dt = datetime.now(timezone.utc)
+        now_iso = now_dt.isoformat()
+        ticked: List[str] = []
+        warm_hits = 0
+
+        with cross_process_file_lock(self.lock_path):
+            data = self._load()
+            agents = data.get("agents") or []
+            changed = False
+            for agent in agents:
+                mem = agent.get("memory") or {}
+                if not mem.get("auto_loop_enabled"):
+                    continue
+                iv_sec = max(60, int(mem.get("auto_loop_interval_minutes") or 15) * 60)
+                last_s = mem.get("last_auto_tick_at")
+                if last_s:
+                    try:
+                        elapsed = (now_dt - datetime.fromisoformat(str(last_s).replace("Z", "+00:00"))).total_seconds()
+                        if elapsed < iv_sec:
+                            continue
+                    except Exception:
+                        pass
+
+                mem["last_auto_tick_at"] = now_iso
+                changed = True
+                ticked.append(str(agent.get("name")))
+                mail_cfg = LocalCredentialStore(self.ws).get_mail_config(include_secret=False)
+                eng = ClientOutreachEngine(self.ws)
+                before_warm = len(eng.get_shortlisted_leads())
+                note = "Checked outreach queue (Gmail not connected yet)."
+                if mail_cfg.get("configured"):
+                    try:
+                        poll_res = ImapInboxWatcher(self.ws).poll_live_imap(limit=15)
+                        # Triage any newly fetched incoming email bodies through ClientOutreachEngine
+                        for item in poll_res.get("results") or []:
+                            frm = str(item.get("from_email") or "").strip()
+                            body_s = str(item.get("body") or item.get("subject") or "").strip()
+                            if frm and body_s:
+                                tr = eng.triage_prospect_reply(
+                                    from_email=frm,
+                                    incoming_message=body_s,
+                                    sender_name=str(mem.get("sender_name") or "Daksh Jain"),
+                                )
+                                if tr.get("shortlisted") and tr.get("reply_draft"):
+                                    try:
+                                        eng.approve_and_send_draft(tr["reply_draft"]["draft_id"], founder_approved=True)
+                                    except Exception:
+                                        pass
+                        after_warm = len(eng.get_shortlisted_leads())
+                        new_warm = max(0, after_warm - before_warm)
+                        warm_hits += new_warm
+                        note = f"Polled Gmail ({poll_res.get('processed_count', 0)} new); {after_warm} warm shortlisted."
+                        if new_warm > 0 and mem.get("stop_when_client_found", True):
+                            mem["auto_loop_enabled"] = False
+                            note = f"Client replied! {new_warm} new warm lead(s) shortlisted & call reply queued/sent — auto-loop paused for you."
+                            hist = list(mem.get("chat_history") or [])
+                            hist.append({"role": "agent", "content": note, "created_at": now_iso})
+                            mem["chat_history"] = hist[-60:]
+                            try:
+                                from ..self_dev.audio_notifier import play_three_beeps_sync
+                                play_three_beeps_sync()
+                            except Exception:
+                                pass
+                    except Exception as exc:
+                        note = f"Auto-poll error: {str(exc)[:120]}"
+                mem["last_auto_summary"] = note
+                agent["memory"] = mem
+                agent["updated_at"] = now_iso
+            if changed:
+                self._save(data)
+        return {"ticked_count": len(ticked), "ticked_agents": ticked, "new_warm_leads": warm_hits}

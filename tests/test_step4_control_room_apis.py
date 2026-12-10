@@ -257,3 +257,26 @@ def test_natural_outreach_agent_creation_and_json_unwrap(tmp_path: Path) -> None
     with patch.object(ClientOutreachEngine, "discover_website_prospects", return_value=fake_discovery) as mock_glob:
         chat_svc.handle_user_message("find e-commerce clients globally and draft cold emails", allow_ai=False)
     assert mock_glob.call_args.kwargs["region"] == "global"
+
+    # 10. Auto-loop start/stop API + natural commands + enriched shortlisted reply_draft_body
+    r_loop_on = cl.post("/api/agents/client_outreach_agent/auto-loop", headers=hdrs, json={"enabled": True, "interval_minutes": 15, "stop_when_client_found": True})
+    assert r_loop_on.status_code == 200
+    assert r_loop_on.json()["memory"]["auto_loop_enabled"] is True
+
+    r_loop_stop = cl.post("/api/agents/client_outreach_agent/chat", headers=hdrs, json={"message": "stop auto loop"})
+    assert r_loop_stop.status_code == 200
+    assert r_loop_stop.json()["memory"]["auto_loop_enabled"] is False
+
+    r_loop_start = cl.post("/api/agents/client_outreach_agent/chat", headers=hdrs, json={"message": "start auto loop every 10 min"})
+    assert r_loop_start.status_code == 200
+    assert r_loop_start.json()["memory"]["auto_loop_enabled"] is True
+    assert r_loop_start.json()["memory"]["auto_loop_interval_minutes"] == 10
+
+    ClientOutreachEngine(tmp_path).triage_prospect_reply(
+        from_email="warm@indoreshop.example",
+        incoming_message="Yes interested, what is your pricing?",
+        company="Indore Shop",
+    )
+    ag_chat_now = cl.get("/api/agents/client_outreach_agent/chat", headers=hdrs).json()
+    assert len(ag_chat_now["outreach_status"]["shortlisted"]) >= 1
+    assert ag_chat_now["outreach_status"]["shortlisted"][0]["reply_draft_body"]

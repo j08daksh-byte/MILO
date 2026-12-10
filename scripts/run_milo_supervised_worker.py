@@ -877,6 +877,10 @@ def run_bounded_pass(
                     hb_res = ProactiveHeartbeatEngine(ws).evaluate_due_rules()
                     if hb_res.get("executed_count", 0) > 0:
                         run_logger.info(f"Proactive heartbeat evaluated {hb_res['executed_count']} rule(s)")
+                    from core.business.creator_pipeline import AgentOrchestrator
+                    auto_tick = AgentOrchestrator(ws).tick_outreach_auto_loop()
+                    if auto_tick.get("ticked_count", 0) > 0:
+                        run_logger.info(f"Outreach auto-loop tick: {auto_tick}")
                 except Exception as gh_err:
                     run_logger.warning(f"Error during GitHub Inbox polling: {gh_err}")
 

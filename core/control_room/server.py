@@ -146,6 +146,12 @@ class AgentChatBody(BaseModel):
     allow_ai: bool = False
 
 
+class AgentAutoLoopBody(BaseModel):
+    enabled: bool = True
+    interval_minutes: int = Field(default=15, ge=1, le=120)
+    stop_when_client_found: bool = True
+
+
 class PortalIntakeBody(BaseModel):
     client_name: str = Field(..., min_length=1, max_length=120)
     company_name: str = Field(..., min_length=1, max_length=120)
@@ -675,6 +681,19 @@ def create_app(
                 _assert_safe_id(name, "agent"),
                 message=body.message.strip(),
                 allow_ai=body.allow_ai,
+            )
+        except Exception as exc:
+            raise _map_domain_error(exc)
+
+    @app.post("/api/agents/{name}/auto-loop")
+    def api_agents_auto_loop(name: str, body: AgentAutoLoopBody):
+        try:
+            from ..business.creator_pipeline import AgentOrchestrator
+            return AgentOrchestrator(service.ws).set_auto_loop(
+                _assert_safe_id(name, "agent"),
+                enabled=body.enabled,
+                interval_minutes=body.interval_minutes,
+                stop_when_client_found=body.stop_when_client_found,
             )
         except Exception as exc:
             raise _map_domain_error(exc)

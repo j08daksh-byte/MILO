@@ -495,6 +495,14 @@ class ClientOutreachEngine:
         prospects = self._load_json_dict(self.prospects_file)
         today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
         pending = [d for d in queue.values() if d.get("status") == "PENDING_FOUNDER_APPROVAL"]
+        sent_drafts = [d for d in queue.values() if d.get("status") == "SENT"][-10:]
+        shortlisted_enriched: List[Dict[str, Any]] = []
+        for item in list(shortlist.values())[:12]:
+            rec = dict(item)
+            rd = queue.get(rec.get("reply_draft_id")) or {}
+            rec.setdefault("reply_draft_body", rd.get("body", ""))
+            rec["reply_draft_status"] = rd.get("status", "PENDING_FOUNDER_APPROVAL")
+            shortlisted_enriched.append(rec)
         return {
             "leads_count": len(leads),
             "prospects_discovered_count": len(prospects),
@@ -504,7 +512,8 @@ class ClientOutreachEngine:
             "sent_today": int(ledger.get(today, 0)),
             "daily_cap": self.DEFAULT_DAILY_SEND_CAP,
             "pending_drafts": pending[:8],
-            "shortlisted": list(shortlist.values())[:8],
+            "sent_drafts": list(reversed(sent_drafts)),
+            "shortlisted": shortlisted_enriched,
         }
 
     def discover_website_prospects(
@@ -865,6 +874,7 @@ class ClientOutreachEngine:
                 "classification": "HOT_QUESTION" if is_question else "INTERESTED_MEET_READY",
                 "last_message": str(incoming_message)[:240],
                 "reply_draft_id": draft["draft_id"],
+                "reply_draft_body": draft["body"],
                 "shortlisted_at": datetime.now(timezone.utc).isoformat(),
             }
             _atomic_write_json(self.shortlist_file, shortlist)
